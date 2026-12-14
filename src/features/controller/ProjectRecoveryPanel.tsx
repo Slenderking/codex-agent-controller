@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  connectWorkspace, discoverProjects, enqueueProject, getProjectQueue, getProjectSources,
+  connectWorkspace, discoverProjects, enqueueProject, getDiscoveryProviders, getProjectQueue, getProjectSources,
   recoverProject, saveProjectSources, updateProjectQueue,
 } from "@services/tauri";
 import { subscribeProjectQueue } from "@services/events";
@@ -14,7 +14,7 @@ const sourceNames: Record<ProjectSource["kind"], string> = {
 const stateNames: Record<ProjectQueue["items"][number]["state"], string> = {
   pending: "Queued", running: "Active", completed: "Verified", needsAttention: "Needs attention", cancelled: "Stopped",
 };
-const sourceKey = (source: ProjectSource) => JSON.stringify([source.kind, source.location]);
+const sourceKey = (source: ProjectSource) => JSON.stringify([source.kind, source.location, source.account]);
 
 export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }) {
   const [opened, setOpened] = useState(false);
@@ -55,12 +55,16 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
     if (!sources) return;
     const form = event.currentTarget;
     const location = String(new FormData(form).get("location") ?? "").trim();
-    const source = { kind, location };
-    if (sources.some((item) => sourceKey(item) === sourceKey(source))) {
-      setError("This source already exists.");
-      return;
-    }
     void act(async () => {
+      const source: ProjectSource = { kind, location };
+      if (kind === "github") {
+        const { github } = await getDiscoveryProviders();
+        if ("Err" in github) throw new Error(github.Err);
+        const account = github.Ok.find((item) => item.active && item.state === "success");
+        if (!account) throw new Error("Connect and select a GitHub CLI account under Settings → Integrations.");
+        source.account = account.login;
+      }
+      if (sources.some((item) => sourceKey(item) === sourceKey(source))) throw new Error("This source already exists.");
       const next = [...sources, source];
       await saveProjectSources(next);
       setSources(next);
@@ -111,7 +115,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
           return (
             <section key={sourceKey(source)} className="controller-list" aria-label={`Discovery source ${source.location}`}>
               <div className="controller-list-row">
-                <div><strong>{sourceNames[source.kind]}</strong><div className="controller-path">{source.location}</div></div>
+                <div><strong>{sourceNames[source.kind]}</strong><div className="controller-path">{source.location} {source.account && `· ${source.account}`}</div></div>
                 <div className="controller-actions">
                   <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => scan(source))}>Scan</button>
                   <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {

@@ -292,6 +292,10 @@ pub fn run() {
             #[cfg(desktop)]
             controller::controller_edit_integration,
             #[cfg(desktop)]
+            controller::controller_providers,
+            #[cfg(desktop)]
+            controller::controller_edit_provider,
+            #[cfg(desktop)]
             controller::controller_sources,
             #[cfg(desktop)]
             controller::controller_save_sources,

@@ -2,12 +2,12 @@ import { useEffect, useState, type FormEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import {
-  connectWorkspace, editIntegration, getControllerEnvironment, getIntegrations,
+  connectWorkspace, editDiscoveryProvider, editIntegration, getControllerEnvironment, getDiscoveryProviders, getIntegrations,
   listWorkspaces, runCodexLogin, switchControllerWorkspace,
 } from "@services/tauri";
 import { subscribeAppServerEvents } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
-import type { ControllerEnvironment, IntegrationInventory, IntegrationKind } from "./types";
+import type { ControllerEnvironment, IntegrationInventory, IntegrationKind, ProviderEdit, ProviderStatus } from "./types";
 import "./controller.css";
 
 const groups: Array<[IntegrationKind, string]> = [
@@ -19,6 +19,7 @@ export function IntegrationsPage() {
   const [workspaceId, setWorkspaceId] = useState("");
   const [inventory, setInventory] = useState<IntegrationInventory | null>(null);
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
+  const [providers, setProviders] = useState<ProviderStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -34,9 +35,10 @@ export function IntegrationsPage() {
   useEffect(() => subscribeAppServerEvents((event) => {
     if (event.workspace_id !== workspaceId) return;
     const method = event.message.method;
-    if (method === "account/updated" || method === "account/login/completed") {
+    if (method === "account/updated" || method === "account/login/completed"
+      || method === "app/list/updated" || method === "skills/changed" || method === "mcpServer/oauthLogin/completed") {
       setInventory(null);
-      setEnvironment(null);
+      if (method.startsWith("account/")) setEnvironment(null);
     }
   }), [workspaceId]);
 
@@ -55,6 +57,20 @@ export function IntegrationsPage() {
     finally { setBusy(false); }
   };
   const session = environment?.accounts?.sessions.find((item) => item.sessionId === environment.accounts?.activeSessionId);
+  const refreshProviders = async () => setProviders(await getDiscoveryProviders());
+  const providerAction = (edit: ProviderEdit) => void act(async () => {
+    await editDiscoveryProvider(edit);
+    await refreshProviders();
+  });
+  const authorizeCloud = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    providerAction({
+      action: "cloudLogin",
+      kind: form.get("provider") === "drive" ? "drive" : "dropbox",
+      name: String(form.get("connection") ?? "").trim(),
+    });
+  };
   const addServer = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
@@ -110,6 +126,8 @@ export function IntegrationsPage() {
               const rows = inventory.items.filter((item) => item.kind === kind);
               return <section key={kind} aria-label={label} className="controller-list">
                 <h3>{label}</h3>
+                {kind === "app" && <button type="button" className="ghost"
+                  onClick={() => void act(() => openUrl("https://chatgpt.com/apps"))}>Manage in ChatGPT</button>}
                 {!rows.length && <p>No entries returned.</p>}
                 {rows.map((item, index) => <div key={item.id + ":" + index} className="controller-list-row">
                   <div><strong>{item.name}</strong>
@@ -142,6 +160,34 @@ export function IntegrationsPage() {
             </form>
           </>
         )}
+        <section className="controller-list" aria-label="Independent discovery connections">
+          <h3>Independent discovery connections</h3>
+          <p>Use these to browse approved backup folders and GitHub repositories. Their authorizations are managed by rclone and GitHub CLI.</p>
+          <div className="controller-actions">
+            <button type="button" className="ghost" disabled={busy} onClick={() => void act(refreshProviders)}>Check connections</button>
+            <button type="button" className="ghost" disabled={busy}
+              onClick={() => providerAction({ action: "githubLogin" })}>Authorize GitHub CLI</button>
+          </div>
+          <p className="settings-help">GitHub may ask you to paste the one-time code copied to the clipboard. Selecting an account changes the active account in GitHub CLI.</p>
+          {providers && ("Err" in providers.github
+            ? <p>{providers.github.Err}</p>
+            : providers.github.Ok.map((account) => <div key={account.login} className="controller-list-row">
+              <span>{account.login} · {account.state === "success" ? "Connected" : "Authorization needed"} {account.active && "· Active"}</span>
+              {!account.active && <button type="button" className="ghost" disabled={busy || account.state !== "success"}
+                onClick={() => providerAction({ action: "githubSwitch", login: account.login })}>Select account</button>}
+            </div>))}
+          {providers && (["drive", "dropbox"] as const).map((kind) => {
+            const result = providers[kind];
+            return <div key={kind}>{kind === "drive" ? "Google Drive" : "Dropbox"} · {
+              "Err" in result ? result.Err : result.Ok.length ? result.Ok.join(", ") : "No configured connections"
+            }</div>;
+          })}
+          <form className="controller-form" onSubmit={authorizeCloud}>
+            <label>Cloud provider <select name="provider"><option value="drive">Google Drive</option><option value="dropbox">Dropbox</option></select></label>
+            <label>New connection name <input name="connection" required maxLength={64} /></label>
+            <button type="submit" className="ghost" disabled={busy}>Authorize in browser</button>
+          </form>
+        </section>
       </div>
     </SettingsSection>
   );

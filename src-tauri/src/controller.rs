@@ -17,6 +17,7 @@ pub(crate) struct ControllerState {
     gate: tokio::sync::Mutex<()>,
     catalog_root: Option<PathBuf>,
     drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
+    provider_edit: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -74,6 +75,7 @@ pub(crate) fn setup(app: &AppHandle) {
         gate: tokio::sync::Mutex::new(()),
         catalog_root,
         drafts: tokio::sync::Mutex::new(HashMap::new()),
+        provider_edit: tokio::sync::Mutex::new(()),
     });
 }
 
@@ -84,6 +86,29 @@ fn queue_view(mut queue: ProjectQueue) -> ProjectQueue {
             crate::utils::normalize_windows_namespace_path(&job.repo.to_string_lossy()).into();
     }
     queue
+}
+
+#[tauri::command]
+pub(crate) async fn controller_providers() -> project_catalog::ProviderStatus {
+    project_catalog::providers().await
+}
+
+#[tauri::command]
+pub(crate) async fn controller_edit_provider(
+    edit: project_catalog::ProviderEdit,
+    controller: State<'_, ControllerState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let _guard = controller
+        .provider_edit
+        .try_lock()
+        .map_err(|_| "Another provider authorization is active.")?;
+    project_catalog::edit_provider(edit, |url| {
+        app.opener()
+            .open_url(url, None::<&str>)
+            .map_err(|_| "Cannot open the provider authorization page.".into())
+    })
+    .await
 }
 
 async fn workspace_session(
@@ -119,7 +144,7 @@ pub(crate) async fn controller_integrations(
     state: State<'_, AppState>,
 ) -> Result<integrations::Inventory, String> {
     let (cwd, server) = workspace_session(&state, &workspace_id).await?;
-    Ok(integrations::inventory(&server, &cwd).await)
+    Ok(integrations::inventory(&server, &cwd, true).await)
 }
 
 #[tauri::command]
@@ -193,6 +218,10 @@ pub(crate) async fn controller_discover(
     source: ProjectSource,
     controller: State<'_, ControllerState>,
 ) -> Result<Vec<ProjectAsset>, String> {
+    let _provider = controller
+        .provider_edit
+        .try_lock()
+        .map_err(|_| "Another provider operation is active.")?;
     if !read_sources(&controller)?.contains(&source) {
         return Err("Save the discovery source before scanning.".into());
     }
@@ -215,6 +244,10 @@ pub(crate) async fn controller_recover_project(
     controller: State<'_, ControllerState>,
     state: State<'_, AppState>,
 ) -> Result<DraftView, String> {
+    let _provider = controller
+        .provider_edit
+        .try_lock()
+        .map_err(|_| "Another provider operation is active.")?;
     let approved = read_sources(&controller)?;
     if !approved.contains(&source)
         || backups.len() > 4
@@ -324,10 +357,11 @@ pub(crate) async fn controller_queue_action(
     enabled: Option<bool>,
     remove: Option<String>,
     controller: State<'_, ControllerState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _guard = controller.gate.lock().await;
     let command = match (enabled, remove) {
-        (Some(enabled), None) => RunCommand::QueueEnabled(enabled),
+        (Some(enabled), None) => RunCommand::QueueEnabled(enabled, launch(&state).await),
         (None, Some(id)) => RunCommand::CancelQueued(id),
         _ => return Err("Choose one project queue action.".into()),
     };
@@ -358,8 +392,15 @@ pub(crate) async fn quit(app: &AppHandle) {
 pub(crate) fn check_shared_account(app: &AppHandle) -> Result<(), String> {
     if app
         .try_state::<ControllerState>()
-        .and_then(|state| state.handle.as_ref().ok().and_then(ControllerHandle::state))
-        .is_some_and(|run| run.intent == RunIntent::Running && !run.terminal())
+        .and_then(|state| {
+            state.handle.as_ref().ok().map(|handle| {
+                handle.queue().queued().is_some()
+                    || handle
+                        .state()
+                        .is_some_and(|run| run.intent == RunIntent::Running && !run.terminal())
+            })
+        })
+        .unwrap_or(false)
     {
         return Err(
             "Pause or stop the controller before changing the shared Codex account.".into(),

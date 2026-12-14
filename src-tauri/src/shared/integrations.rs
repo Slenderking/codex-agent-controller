@@ -49,8 +49,12 @@ pub(crate) struct Inventory {
     unavailable: Vec<&'static str>,
 }
 
-pub(crate) async fn inventory(server: &WorkspaceSession, cwd: &str) -> Inventory {
-    let (plugins, skills, status, apps, config) = tokio::join!(
+pub(crate) async fn inventory(
+    server: &WorkspaceSession,
+    cwd: &str,
+    include_apps: bool,
+) -> Inventory {
+    let (plugins, skills, status, config, apps) = tokio::join!(
         rpc(server, "plugin/installed", json!({"cwds":[cwd]})),
         rpc(server, "skills/list", json!({"cwds":[cwd]})),
         rpc(
@@ -58,8 +62,19 @@ pub(crate) async fn inventory(server: &WorkspaceSession, cwd: &str) -> Inventory
             "mcpServerStatus/list",
             json!({"limit":100, "detail":"toolsAndAuthOnly"})
         ),
-        rpc(server, "app/installed", json!({})),
         rpc(server, "config/read", json!({"cwd":cwd})),
+        async {
+            if !include_apps {
+                return None;
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                server.request_result("app/installed", json!({"forceRefresh":true})),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        },
     );
     let mut result = Inventory {
         items: Vec::new(),
@@ -146,16 +161,26 @@ pub(crate) async fn inventory(server: &WorkspaceSession, cwd: &str) -> Inventory
     if config.is_err() {
         result.unavailable.push("MCP configuration");
     }
+    if !include_apps {
+        return result;
+    }
     match apps {
-        Ok(v) if v["apps"].is_array() => result.items.extend(
-            v["apps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|a| row(a, "id", "app", false)),
-        ),
-        _ => match rpc(server, "app/list", json!({"limit":100})).await {
-            Ok(v) => {
+        Some(v) if v["apps"].as_array().is_some_and(|rows| !rows.is_empty()) => {
+            result.items.extend(
+                v["apps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| row(a, "id", "app", false)),
+            )
+        }
+        _ => match tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            server.request_result("app/list", json!({"limit":100})),
+        )
+        .await
+        {
+            Ok(Ok(v)) => {
                 result.items.extend(
                     v["data"]
                         .as_array()
@@ -168,7 +193,7 @@ pub(crate) async fn inventory(server: &WorkspaceSession, cwd: &str) -> Inventory
                     result.unavailable.push("additional apps");
                 }
             }
-            Err(_) => result.unavailable.push("connected apps"),
+            _ => result.unavailable.push("connected apps"),
         },
     }
     result
@@ -242,7 +267,7 @@ pub(crate) async fn edit(
 ) -> Result<Option<String>, String> {
     match edit {
         IntegrationEdit::Toggle { kind, id, enabled } => {
-            let items = inventory(server, cwd).await.items;
+            let items = inventory(server, cwd, false).await.items;
             if !items
                 .iter()
                 .any(|row| row.kind == kind && row.id == id && row.editable)
@@ -311,7 +336,7 @@ pub(crate) async fn edit(
             .await?;
         }
         IntegrationEdit::Connect { name } => {
-            let items = inventory(server, cwd).await.items;
+            let items = inventory(server, cwd, false).await.items;
             if !items.iter().any(|row| {
                 row.kind == "mcp"
                     && row.id == name

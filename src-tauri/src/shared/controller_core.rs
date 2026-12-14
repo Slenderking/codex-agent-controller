@@ -34,7 +34,7 @@ pub(crate) enum RunCommand {
     Stop,
     Resume(Launch),
     Enqueue(ProjectJob, Launch),
-    QueueEnabled(bool),
+    QueueEnabled(bool, Launch),
     CancelQueued(String),
     Quit,
 }
@@ -303,12 +303,25 @@ impl Controller {
                 }
                 Ok(())
             }
-            RunCommand::QueueEnabled(enabled) => self.save_queue(|queue| queue.enabled = enabled),
-            RunCommand::CancelQueued(id) => self.save_queue(|queue| {
-                queue
-                    .items
-                    .retain(|job| job.id != id || job.state == JobState::Running);
-            }),
+            RunCommand::QueueEnabled(enabled, launch) => {
+                self.save_queue(|queue| queue.enabled = enabled)?;
+                if self
+                    .run
+                    .as_ref()
+                    .is_none_or(|run| run.terminal() || run.phase == RunPhase::Blocked)
+                {
+                    self.launch = launch;
+                }
+                Ok(())
+            }
+            RunCommand::CancelQueued(id) => {
+                self.reconcile_queue()?;
+                self.save_queue(|queue| {
+                    queue
+                        .items
+                        .retain(|job| job.id != id || job.state == JobState::Running);
+                })
+            }
             RunCommand::Pause | RunCommand::Stop | RunCommand::Quit => {
                 let queue_saved = if self.queue.enabled {
                     self.save_queue(|queue| queue.enabled = false)
@@ -466,6 +479,7 @@ impl Controller {
             if let Err(error) = self.start_run(id.clone(), job, self.launch.clone()).await {
                 self.save_queue(|queue| queue.set_state(&id, JobState::NeedsAttention, error))?;
             }
+            self.reconcile_queue()?;
         }
         Ok(())
     }
@@ -493,6 +507,22 @@ impl Controller {
                 Ok(()) => {}
                 Err(AttachError::Blocked(error)) => self.block(error).await,
                 Err(AttachError::Retry(error)) => self.retry(error).await,
+                Err(AttachError::ScopeChanged) => {
+                    if self
+                        .queue
+                        .items
+                        .iter()
+                        .any(|job| self.run.as_ref().is_some_and(|run| job.id == run.id))
+                    {
+                        if let Err(error) = self.save_queue(|queue| queue.enabled = false) {
+                            self.queue.enabled = false;
+                            self.publish_queue.send_replace(self.queue.clone());
+                            self.block(error).await;
+                            return;
+                        }
+                    }
+                    self.block("The Codex account, workspace or profile changed. Select the authorized context before resuming.".into()).await;
+                }
             }
             return;
         }
@@ -539,9 +569,7 @@ impl Controller {
             .as_ref()
             .is_some_and(|previous| previous != &owner)
         {
-            return Err(AttachError::Blocked(
-                "The Codex account, workspace or profile changed.".into(),
-            ));
+            return Err(AttachError::ScopeChanged);
         }
         if run.owner.is_none() {
             self.save(|run| run.owner = Some(owner))
@@ -897,6 +925,7 @@ impl Controller {
 pub(crate) enum AttachError {
     Blocked(String),
     Retry(String),
+    ScopeChanged,
 }
 
 pub(crate) async fn rpc(
@@ -934,6 +963,7 @@ pub(crate) async fn queue_owner(
         .map(|(owner, _)| owner)
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::Retry(s) => s,
+            AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
         })
 }
 
@@ -1147,13 +1177,15 @@ mod tests {
     fn fixture_controller(root: PathBuf) -> (Controller, mpsc::Receiver<(u64, Notice)>) {
         let store = RunStore::open(root).unwrap();
         let run = store.load().unwrap();
+        let queue = store.load_queue().unwrap();
         let (publish, _) = watch::channel(run.clone());
+        let (publish_queue, _) = watch::channel(queue.clone());
         let (events, rx) = mpsc::channel(16);
         (
             Controller {
                 run,
-                queue: ProjectQueue::default(),
-                publish_queue: watch::channel(ProjectQueue::default()).0,
+                queue,
+                publish_queue,
                 store,
                 launch: Launch {
                     bin: None,
@@ -1167,6 +1199,76 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn queue_waits_for_usage_across_restart_and_advances_past_blocked_and_verified_runs() {
+        let root = std::env::temp_dir().join(format!("controller-queue-{}", uuid::Uuid::new_v4()));
+        let private = root.join("private");
+        let (mut original, _) = fixture_controller(private.clone());
+        let launch = original.launch.clone();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let repo = root.join(format!("project-{index}"));
+            std::fs::create_dir(&repo).unwrap();
+            let git = git2::Repository::init(&repo).unwrap();
+            let tree = git
+                .find_tree(git.index().unwrap().write_tree().unwrap())
+                .unwrap();
+            let user = git2::Signature::now("Fixture", "test@example.invalid").unwrap();
+            let base = git
+                .commit(Some("HEAD"), &user, &user, "Initialize fixture", &tree, &[])
+                .unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            ids.push(id.clone());
+            original
+                .apply(RunCommand::Enqueue(
+                    ProjectJob {
+                        id,
+                        repo,
+                        base: base.to_string(),
+                        spec: RunSpec {
+                            objective: "Finish the fixture".into(),
+                            criteria: "The fixture check succeeds".into(),
+                            verification_command: vec!["check-fixture".into()],
+                            token_budget: 5000,
+                        },
+                        context: Some("original owner".into()),
+                        state: JobState::Pending,
+                        detail: String::new(),
+                    },
+                    launch.clone(),
+                ))
+                .await
+                .unwrap();
+        }
+        original.advance_queue().await.unwrap();
+        assert!(original.run.is_none());
+        original
+            .apply(RunCommand::QueueEnabled(true, launch))
+            .await
+            .unwrap();
+        original.advance_queue().await.unwrap();
+        assert_eq!(original.run().unwrap().id, ids[0]);
+        original.wait_for_usage().await.unwrap();
+        drop(original);
+        let (mut resumed, _) = fixture_controller(private);
+        resumed.advance_queue().await.unwrap();
+        assert_eq!(resumed.run().unwrap().id, ids[0]);
+        assert_eq!(resumed.run().unwrap().phase, RunPhase::WaitingForUsage);
+        resumed.block("Permission required.".into()).await;
+        resumed.advance_queue().await.unwrap();
+        assert_eq!(resumed.queue.items[0].state, JobState::NeedsAttention);
+        assert_eq!(resumed.run().unwrap().id, ids[1]);
+        resumed.save(|run| run.phase = RunPhase::Completed).unwrap();
+        resumed.advance_queue().await.unwrap();
+        assert_eq!(resumed.queue.items[1].state, JobState::Completed);
+        assert_eq!(resumed.run().unwrap().id, ids[2]);
+        resumed.apply(RunCommand::Pause).await.unwrap();
+        assert!(!resumed.queue.enabled);
+        assert_eq!(resumed.run().unwrap().phase, RunPhase::Paused);
+        drop(resumed);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

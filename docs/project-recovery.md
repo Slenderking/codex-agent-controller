@@ -1,0 +1,30 @@
+# Project recovery on Windows
+
+Open **Settings → Integrations** to inspect the installed plugins, skills, MCP servers and account-bound ChatGPT apps in the selected Codex project. Open **Project recovery and queue** on the project home to register a discovery source, review recovered files and schedule objectives.
+
+| Source | Authorization | What the scanner reads |
+|---|---|---|
+| Local folder | Explicit absolute path | Primary Git repositories, ZIP archives and named conversation backups within two nested directories |
+| Google Drive or Dropbox | Existing rclone remote or browser consent launched from Integrations | Files in a named remote and folder, to a depth of three |
+| GitHub | Existing GitHub CLI account or browser consent launched from Integrations | The approved owner's 100 most recently pushed repositories, excluding archived repositories, using the default branch's commit ID |
+
+Install current versions of rclone or GitHub CLI on PATH if you need independent cloud discovery. The optional CLI programs are separate from the installer. In Integrations, use **Check connections** to list existing named remotes and GitHub CLI accounts. Select the intended GitHub CLI account before adding its discovery source. Its login stays bound to that source. Changing the active account in GitHub CLI requires explicit action. Repository Git authentication continues to use its existing configuration. For Google Drive and Dropbox, choose a new connection name for browser authorization or use an existing connection name. A successful scan checks that the saved folder is accessible through that remote. The Google Drive setup asks for read-only access. Review the vendor's grant and organization policy during authorization. [GitHub CLI authentication](https://cli.github.com/manual/gh_auth) · [rclone configuration](https://rclone.org/commands/rclone_config_create/) · [Google Drive scopes](https://rclone.org/drive/) · [Dropbox backend](https://rclone.org/dropbox/)
+
+## Codex connections
+
+Codex owns local plugin and skill storage, MCP configuration and MCP OAuth. The Integrations page uses the existing Codex home and project session to surface installed capabilities and effective availability. It can enable or disable configurable entries, add a named HTTPS MCP server and begin OAuth for an eligible server. The page uses supported Codex sign-in and active-session workspace switching. ChatGPT app authorization and enterprise policy stay with ChatGPT. See [integration ownership and reuse](integration-manager.md) for the account boundaries.
+
+Use an existing Codex plugin or connected app in an interactive Codex thread when that app has access to a backup. Save the selected files in the local recovery folder and scan it. The pinned app-server exposes installed connector metadata and callable status. Downloading arbitrary data through an OpenAI connected app requires the app's tool flow, current identity and any required approval in a Codex session. Automatic discovery can use independently authorized rclone and GitHub CLI connections. It uses API operations for listing and reading and stores no provider passwords, OAuth tokens or OpenAI authentication state. [Codex app-server protocol](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server-protocol/src/protocol/common.rs) · [Installed personal and workspace apps](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server-protocol/src/protocol/v2/apps.rs)
+
+## Review and execution
+
+1. Select the newest appropriate source using its timestamp or Git revision. For competing archives, review the candidates before choosing one. GitHub snapshots are downloaded by immutable commit ID. ZIP archives get a new local Git baseline under `.codex-recovered-projects` beside the selected staging workspace. Local repositories keep their existing Git history. Repository code runs only later in the isolated worktree.
+2. Select related conversation backups and choose **Review project**. The importer looks for explicit objective, decision and unfinished-work markers in Markdown, text, Codex JSONL and ChatGPT JSON exports within the supported size limit. It includes the current ChatGPT conversation branch and omits tool output. Newer selected notes take precedence for the objective. Evidence names and the source revision appear in the review. Add missing context or resolve inconsistencies before approval.
+3. Review the objective, set acceptance criteria and approve a verification command. The source baseline must still match when queued and when execution begins. The existing supervisor places a single native Codex goal at a time in its restricted worktree. Autonomous execution keeps the existing repository-only, approval and network restrictions.
+4. Choose **Run queue**. A run that passes verification advances the queue. A run that needs intervention preserves its worktree, thread and status while the next approved job proceeds. A quota wait retains the current job. A forced exit restores queue and run state; use **Resume** after an intentional quit or pause. **Pause queue** prevents another project from starting. Pause or Stop in the objective panel also interrupts the active run.
+
+The scanner caps files, response sizes, depth and archive expansion. ZIP extraction rejects path escapes, links, device names, credential-related paths and nested Git metadata. Review imported code before approving execution and keep archives within the scope of the selected Codex workspace. The first release handles one chosen source revision per project. Automated reconciliation of competing source archives and large multi-conversation exports remains on the roadmap.
+
+## Verification
+
+Windows CI covers the Rust supervisor and queue, deterministic protocol fixtures, archive safety, frontend checks and installer smoke tests. Live sign-in, enterprise workspace changes and real provider backups require appropriate external accounts and consent. The Windows CI account uses fixtures and provides no evidence for those provider flows.

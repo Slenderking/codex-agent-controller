@@ -28,6 +28,8 @@ pub(crate) enum SourceKind {
 pub(crate) struct ProjectSource {
     pub kind: SourceKind,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +91,7 @@ impl ProjectSource {
     pub(crate) fn validate(&self) -> Result<(), String> {
         let valid = match self.kind {
             SourceKind::Local => Path::new(&self.location).is_absolute(),
-            SourceKind::Github => slug(&self.location),
+            SourceKind::Github => slug(&self.location) && self.account.as_deref().is_some_and(slug),
             SourceKind::Drive | SourceKind::Dropbox => self
                 .location
                 .split_once(':')
@@ -105,24 +107,28 @@ impl ProjectSource {
 
 // Bytes from the provider go only to this reader. Credentials remain with
 // the provider tool and no provider diagnostics are sent to the webview.
+fn provider_command(program: &str) -> tokio::process::Command {
+    let mut command = tokio_command(program);
+    command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if program == "gh" {
+        command
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_HOST", "github.com")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN");
+    }
+    command
+}
+
 async fn capture(program: &str, args: &[&str], max: u64) -> Result<Vec<u8>, String> {
     let task = async {
-        let mut command = tokio_command(program);
-        command
-            .args(args)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped());
-        if program == "gh" {
-            command
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GH_HOST", "github.com")
-                .env_remove("GH_TOKEN")
-                .env_remove("GITHUB_TOKEN")
-                .env_remove("GH_ENTERPRISE_TOKEN")
-                .env_remove("GITHUB_ENTERPRISE_TOKEN");
-        }
+        let mut command = provider_command(program);
+        command.args(args).stdout(Stdio::piped());
         let mut child = command
             .spawn()
             .map_err(|_| format!("Install {program} and add it to PATH to use this source."))?;
@@ -144,6 +150,204 @@ async fn capture(program: &str, args: &[&str], max: u64) -> Result<Vec<u8>, Stri
     tokio::time::timeout(Duration::from_secs(90), task)
         .await
         .map_err(|_| "The provider did not respond in time.")?
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GithubAccount {
+    login: String,
+    active: bool,
+    state: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ProviderStatus {
+    github: Result<Vec<GithubAccount>, String>,
+    drive: Result<Vec<String>, String>,
+    dropbox: Result<Vec<String>, String>,
+}
+
+async fn github_accounts() -> Result<Vec<GithubAccount>, String> {
+    let bytes = capture(
+        "gh",
+        &[
+            "auth",
+            "status",
+            "--hostname",
+            "github.com",
+            "--json",
+            "hosts",
+            "--jq",
+            "(.hosts[\"github.com\"] // []) | map({login,active,state})",
+        ],
+        LIST_BYTES,
+    )
+    .await?;
+    let accounts: Vec<GithubAccount> =
+        serde_json::from_slice(&bytes).map_err(|_| "Cannot read GitHub CLI accounts.")?;
+    Ok(accounts
+        .into_iter()
+        .filter(|account| slug(&account.login))
+        .collect())
+}
+
+async fn list_remotes(kind: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = vec!["listremotes", "--source", "file"];
+    if let Some(kind) = kind {
+        args.extend(["--type", kind]);
+    }
+    let bytes = capture("rclone", &args, LIST_BYTES).await?;
+    Ok(String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(':'))
+        .filter(|name| slug(name))
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(crate) async fn providers() -> ProviderStatus {
+    let (github, drive, dropbox) = tokio::join!(
+        github_accounts(),
+        list_remotes(Some("drive")),
+        list_remotes(Some("dropbox"))
+    );
+    ProviderStatus {
+        github,
+        drive,
+        dropbox,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub(crate) enum ProviderEdit {
+    GithubLogin,
+    GithubSwitch { login: String },
+    CloudLogin { kind: SourceKind, name: String },
+}
+
+pub(crate) async fn edit_provider(
+    edit: ProviderEdit,
+    mut open_browser: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    match edit {
+        ProviderEdit::GithubSwitch { login } => {
+            if !github_accounts()
+                .await?
+                .iter()
+                .any(|account| account.login == login)
+            {
+                return Err("Select a saved GitHub CLI account.".into());
+            }
+            capture(
+                "gh",
+                &[
+                    "auth",
+                    "switch",
+                    "--hostname",
+                    "github.com",
+                    "--user",
+                    &login,
+                ],
+                LIST_BYTES,
+            )
+            .await?;
+        }
+        ProviderEdit::GithubLogin => {
+            use tokio::io::AsyncBufReadExt;
+            let mut child = provider_command("gh")
+                .args([
+                    "auth",
+                    "login",
+                    "--web",
+                    "--clipboard",
+                    "--hostname",
+                    "github.com",
+                    "--skip-ssh-key",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|_| "Install GitHub CLI and add it to PATH.")?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or("Cannot start GitHub's authorization flow.")?;
+            let flow = async {
+                // Forward only the expected origin for GitHub's browser handoff.
+                // The CLI copies its one-time device code and owns token storage.
+                let mut lines = tokio::io::BufReader::new(stderr.take(16_384)).lines();
+                while let Some(line) = lines
+                    .next_line()
+                    .await
+                    .map_err(|_| "Cannot read GitHub's authorization status.")?
+                {
+                    if let Some(candidate) = line
+                        .split_whitespace()
+                        .find(|word| word.starts_with("https://github.com/login/"))
+                    {
+                        let url = reqwest::Url::parse(candidate)
+                            .map_err(|_| "GitHub returned an invalid authorization URL.")?;
+                        if url.host_str() == Some("github.com")
+                            && url.port().is_none()
+                            && url.username().is_empty()
+                            && matches!(url.path(), "/login/device" | "/login/oauth/authorize")
+                        {
+                            open_browser(url.as_str())?;
+                        }
+                    }
+                }
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| "GitHub sign-in did not finish.")
+            };
+            if !tokio::time::timeout(Duration::from_secs(300), flow)
+                .await
+                .map_err(|_| "GitHub sign-in timed out.")??
+                .success()
+            {
+                return Err("GitHub sign-in did not complete. Check the browser and retry.".into());
+            }
+        }
+        ProviderEdit::CloudLogin { kind, name } => {
+            let backend = match kind {
+                SourceKind::Drive => "drive",
+                SourceKind::Dropbox => "dropbox",
+                _ => return Err("Select Google Drive or Dropbox.".into()),
+            };
+            if !slug(&name)
+                || list_remotes(None)
+                    .await?
+                    .iter()
+                    .any(|item| item.eq_ignore_ascii_case(&name))
+            {
+                return Err("Choose a new rclone connection name.".into());
+            }
+            let mut command = provider_command("rclone");
+            command.args([
+                "config",
+                "create",
+                &name,
+                backend,
+                "config_is_local=true",
+                "--no-output",
+            ]);
+            if kind == SourceKind::Drive {
+                command.arg("scope=drive.readonly");
+            }
+            if !tokio::time::timeout(
+                Duration::from_secs(300),
+                command.stdout(Stdio::null()).status(),
+            )
+            .await
+            .map_err(|_| "Cloud authorization timed out.")?
+            .is_ok_and(|status| status.success())
+            {
+                return Err("Cloud authorization did not complete. Check the provider's browser consent screen.".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn verify_remote(source: &ProjectSource) -> Result<(), String> {
@@ -191,7 +395,7 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                 .map_err(|_| "Local scan stopped.")??
         }
         SourceKind::Github => {
-            let query = "query($owner:String!){repositoryOwner(login:$owner){repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{nameWithOwner isArchived pushedAt defaultBranchRef{target{oid}}}}}}";
+            let query = "query($owner:String!){viewer{login} repositoryOwner(login:$owner){repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{nameWithOwner isArchived pushedAt defaultBranchRef{target{oid}}}}}}";
             let output = capture(
                 "gh",
                 &[
@@ -209,6 +413,12 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
             .await?;
             let values: serde_json::Value =
                 serde_json::from_slice(&output).map_err(|_| "Invalid GitHub repository list.")?;
+            require_github_account(
+                source,
+                values
+                    .pointer("/data/viewer/login")
+                    .and_then(serde_json::Value::as_str),
+            )?;
             let rows = values
                 .pointer("/data/repositoryOwner/repositories/nodes")
                 .and_then(serde_json::Value::as_array)
@@ -228,7 +438,7 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                     Some(ProjectAsset {
                         kind: AssetKind::Archive,
                         name: name.into(),
-                        reference: name.into(),
+                        reference: format!("{name}@{revision}"),
                         revision: Some(revision.into()),
                         modified: timestamp(row["pushedAt"].as_str()),
                     })
@@ -296,6 +506,29 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
 
 fn valid_revision(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn require_github_account(source: &ProjectSource, active: Option<&str>) -> Result<(), String> {
+    if source
+        .account
+        .as_deref()
+        .zip(active)
+        .is_some_and(|(expected, active)| expected.eq_ignore_ascii_case(active))
+    {
+        Ok(())
+    } else {
+        Err("Select this source's authorized GitHub CLI account in Integrations.".into())
+    }
+}
+
+async fn github_current_login() -> Result<String, String> {
+    let bytes = capture(
+        "gh",
+        &["api", "--hostname", "github.com", "user", "--jq", ".login"],
+        1024,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
 fn timestamp(value: Option<&str>) -> i64 {
@@ -452,20 +685,27 @@ async fn retrieve(
             .await
         }
         SourceKind::Github => {
-            let (owner, repo) = asset
+            let (name, selected_revision) = asset
                 .reference
-                .split_once('/')
-                .ok_or("Invalid GitHub repository.")?;
+                .rsplit_once('@')
+                .ok_or("Select a GitHub commit.")?;
+            let (owner, repo) = name.split_once('/').ok_or("Invalid GitHub repository.")?;
             let revision = asset
                 .revision
                 .as_deref()
                 .filter(|v| valid_revision(v))
                 .ok_or("GitHub did not report an immutable revision.")?;
-            if !owner.eq_ignore_ascii_case(&source.location) || !slug(repo) {
+            if revision != selected_revision
+                || !owner.eq_ignore_ascii_case(&source.location)
+                || !slug(repo)
+            {
                 return Err("Repository is outside the selected GitHub owner.".into());
             }
             let route = format!("repos/{owner}/{repo}/zipball/{revision}");
-            capture("gh", &["api", "--hostname", "github.com", &route], max).await
+            require_github_account(source, Some(&github_current_login().await?))?;
+            let data = capture("gh", &["api", "--hostname", "github.com", &route], max).await?;
+            require_github_account(source, Some(&github_current_login().await?))?;
+            Ok(data)
         }
     }
 }
@@ -772,6 +1012,7 @@ fn codex_note(value: &serde_json::Value, lines: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn refuses_credential_paths_traversal_and_ambiguous_remote_syntax() {
@@ -782,5 +1023,77 @@ mod tests {
         assert!(!archive_path(Path::new("source/NUL.txt")));
         assert!(remote_path("backups/Project files"));
         assert!(!remote_path("backups/../private"));
+    }
+
+    fn zip_sample(path: &str) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive
+            .start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"sample source").unwrap();
+        archive.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn zip_import_builds_a_clean_repository_and_rejects_escaping_entries() {
+        let dir = std::env::temp_dir().join(format!("controller-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(import_archive(&dir, zip_sample("../outside.txt")).is_err());
+        assert!(import_archive(&dir, zip_sample("source/.env.local")).is_err());
+        assert!(!dir.join(".codex-recovered-projects").exists());
+        let repository = import_archive(&dir, zip_sample("source/src/main.txt")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repository.join("src/main.txt")).unwrap(),
+            "sample source"
+        );
+        let (repository, revision) = super::super::controller_repo::preflight(&repository).unwrap();
+        assert_eq!(revision.len(), 40);
+        assert!(repository.starts_with(dir.canonicalize().unwrap()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extracts_the_current_chatgpt_branch_and_latest_codex_goal() {
+        let mut draft = RecoveryDraft {
+            repository: PathBuf::new(),
+            source_revision: String::new(),
+            baseline: String::new(),
+            objective: String::new(),
+            decisions: Vec::new(),
+            unfinished: Vec::new(),
+            evidence: Vec::new(),
+        };
+        analyze_notes(
+            &mut draft,
+            r#"{
+          "current_node":"active",
+          "mapping":{
+            "root":{"message":{"author":{"role":"user"},"content":{"parts":["Objective: Old goal"]}}},
+            "alt":{"parent":"root","message":{"author":{"role":"user"},"content":{"parts":["Objective: Wrong branch"]}}},
+            "active":{"parent":"root","message":{"author":{"role":"assistant"},"content":{"parts":["Decision: Use Rust\nTODO: Add checks"]}}}
+          }
+        }"#,
+        );
+        assert_eq!(draft.objective, "Old goal");
+        analyze_notes(&mut draft, concat!(
+            "{\"payload\":{\"role\":\"tool\",\"content\":\"Decision: Ignore tool data\"}}\n",
+            "{\"payload\":{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Goal: Current goal\"}]}}",
+        ));
+        assert_eq!(draft.objective, "Current goal");
+        assert_eq!(draft.decisions, ["Decision: Use Rust"]);
+        assert_eq!(draft.unfinished, ["TODO: Add checks"]);
+    }
+
+    #[test]
+    fn a_github_source_requires_the_explicit_external_account() {
+        let source = ProjectSource {
+            kind: SourceKind::Github,
+            location: "ExampleOrg".into(),
+            account: Some("Alice".into()),
+        };
+        assert!(source.validate().is_ok());
+        assert!(require_github_account(&source, Some("alice")).is_ok());
+        assert!(require_github_account(&source, Some("Bob")).is_err());
+        assert!(require_github_account(&source, None).is_err());
     }
 }

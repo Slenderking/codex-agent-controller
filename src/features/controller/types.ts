@@ -63,7 +63,22 @@ export type IntegrationEdit =
   | { action: "addHttps"; name: string; url: string }
   | { action: "connect"; name: string };
 
-export type ProjectSource = { kind: "local" | "drive" | "dropbox" | "github"; location: string };
+export type GithubAccount = { login: string; active: boolean; state: string };
+type ProviderResult<T> = { Ok: T } | { Err: string };
+export type ProviderStatus = {
+  github: ProviderResult<GithubAccount[]>;
+  drive: ProviderResult<string[]>;
+  dropbox: ProviderResult<string[]>;
+};
+export type ProviderEdit =
+  | { action: "githubLogin" }
+  | { action: "githubSwitch"; login: string }
+  | { action: "cloudLogin"; kind: "drive" | "dropbox"; name: string };
+export type ProjectSource = {
+  kind: "local" | "drive" | "dropbox" | "github";
+  location: string;
+  account?: string;
+};
 export type ProjectAsset = {
   kind: "repository" | "archive" | "conversation";
   name: string;
