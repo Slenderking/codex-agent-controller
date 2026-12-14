@@ -631,9 +631,15 @@ impl Controller {
             }
             match result {
                 Ok(plan) => {
-                    job.spec.objective = plan.objective.clone();
-                    job.spec.criteria = plan.criteria.clone();
-                    let needs_review = plan.human_review || job.spec.validate().is_err();
+                    let proposed = RunSpec {
+                        objective: plan.objective.clone(),
+                        criteria: plan.criteria.clone(),
+                        ..job.spec.clone()
+                    };
+                    let needs_review = plan.human_review || proposed.validate().is_err();
+                    if !needs_review {
+                        job.spec = proposed;
+                    }
                     job.recovery_plan = Some(plan);
                     job.recovery = None;
                     job.next_recovery_at = None;

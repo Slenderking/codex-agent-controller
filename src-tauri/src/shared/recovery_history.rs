@@ -215,7 +215,9 @@ fn read_history(
                         .map_err(|_| "Invalid conversation JSON object.")?;
                     history.exported_chat(&value, project, scoped)?;
                 }
-                return parser.end().map_err(|_| "Incomplete conversation export.");
+                return parser
+                    .end()
+                    .map_err(|_| "Incomplete conversation export.".into());
             }
             if empty {
                 break;

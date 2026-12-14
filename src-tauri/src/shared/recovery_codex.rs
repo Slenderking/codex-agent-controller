@@ -329,7 +329,11 @@ async fn analysis_turns(
     for (index, evidence) in earlier.iter().enumerate() {
         check(server, home, launch, owner).await?;
         let prompt = format!("Summarize segment {} of the historical evidence. Keep concrete objectives, decisions, errors, unfinished work and relative ordering. Return under 900 characters, omitting secrets.\n\n{}", index + 1, evidence);
-        let summary = recovery_turn(server, &thread_params, &prompt, None).await?;
+        let summary = recovery_turn(server, &thread_params, &prompt, None).await;
+        if summary.is_err() {
+            check(server, home, launch, owner).await?;
+        }
+        let summary = summary?;
         if summaries.len().saturating_add(summary.len()) > 48_000 {
             return Err("Recovery notes exceeded the synthesis limit.".into());
         }
@@ -345,8 +349,9 @@ async fn analysis_turns(
         "unfinished":{"type":"array","items":{"type":"string"}},"humanReview":{"type":"boolean"}},
         "required":["objective","criteria","originalObjective","latestState","decisions","priorErrors","unfinished","humanReview"],
     });
-    let output = recovery_turn(server, &thread_params, &prompt, Some(schema)).await?;
+    let output = recovery_turn(server, &thread_params, &prompt, Some(schema)).await;
     check(server, home, launch, owner).await?;
+    let output = output?;
     let plan: RecoveryPlan =
         serde_json::from_str(&output).map_err(|_| "Codex returned an invalid recovery plan.")?;
     if plan.objective.trim().is_empty()
