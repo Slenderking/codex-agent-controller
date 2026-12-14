@@ -51,7 +51,8 @@ impl History {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let mut input = format!("\n{role}\n{cleaned}\n");
+        let record = format!("\n{role}\n{cleaned}\n");
+        let mut input = record.as_str();
         while !input.is_empty() {
             if self
                 .chunks
@@ -72,7 +73,7 @@ impl History {
                 end -= 1;
             }
             chunk.push_str(&input[..end]);
-            input.drain(..end);
+            input = &input[end..];
         }
         Ok(())
     }

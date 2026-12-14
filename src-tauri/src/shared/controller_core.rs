@@ -287,6 +287,7 @@ impl Controller {
                         base: String::new(),
                         spec,
                         source_revision: None,
+                        recovery_key: None,
                         recovery: None,
                         recovery_plan: None,
                         next_recovery_at: None,
@@ -311,6 +312,20 @@ impl Controller {
                         )
                 }) {
                     return Err("This repository already has a queued objective.".into());
+                }
+                if job.recovery_key.is_some()
+                    && self.queue.items.iter().any(|existing| {
+                        existing.context == job.context
+                            && existing.recovery_key == job.recovery_key
+                            && !matches!(
+                                existing.state,
+                                JobState::NeedsAttention | JobState::Cancelled
+                            )
+                    })
+                {
+                    return Err(
+                        "This set of source revisions is already in the project queue.".into(),
+                    );
                 }
                 self.save_queue(|queue| queue.items.push(job))?;
                 if self.run.as_ref().is_none_or(RunRecord::terminal) {
@@ -1404,6 +1419,7 @@ mod tests {
                             token_budget: 5000,
                         },
                         source_revision: None,
+                        recovery_key: None,
                         recovery: None,
                         recovery_plan: None,
                         next_recovery_at: None,

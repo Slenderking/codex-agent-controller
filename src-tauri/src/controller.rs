@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -21,6 +23,7 @@ pub(crate) struct ControllerState {
     drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
     provider_edit: tokio::sync::Mutex<()>,
     grouped: tokio::sync::Mutex<Option<(String, Vec<ProjectGroup>)>>,
+    batch_epoch: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -81,6 +84,7 @@ pub(crate) fn setup(app: &AppHandle) {
         drafts: tokio::sync::Mutex::new(HashMap::new()),
         provider_edit: tokio::sync::Mutex::new(()),
         grouped: tokio::sync::Mutex::new(None),
+        batch_epoch: AtomicU64::new(0),
     });
 }
 
@@ -88,6 +92,7 @@ fn queue_view(mut queue: ProjectQueue) -> ProjectQueue {
     for job in &mut queue.items {
         job.context = None;
         job.recovery = None;
+        job.recovery_key = None;
         job.repo =
             crate::utils::normalize_windows_namespace_path(&job.repo.to_string_lossy()).into();
     }
@@ -223,6 +228,7 @@ pub(crate) async fn controller_recover_groups(
         .parent()
         .ok_or("Choose a staging workspace with a parent folder.")?;
     let handle = controller.handle.as_ref().map_err(Clone::clone)?;
+    let batch_epoch = controller.batch_epoch.load(Ordering::Acquire);
     let mut outcomes = Vec::new();
     let use_native = groups.iter().any(|group| {
         group
@@ -236,6 +242,9 @@ pub(crate) async fn controller_recover_groups(
         None
     };
     for mut group in groups {
+        if controller.batch_epoch.load(Ordering::Acquire) != batch_epoch {
+            break;
+        }
         let name = group.name.clone();
         let result = async {
             let spec = RunSpec { objective: format!("Recover {name}"), criteria: "Codex will reconstruct the acceptance criteria.".into(),
@@ -254,13 +263,23 @@ pub(crate) async fn controller_recover_groups(
                 }
             }
             group.snapshots.sort_by(|a, b| b.asset.modified.cmp(&a.asset.modified).then_with(|| a.asset.reference.cmp(&b.asset.reference)));
+            let identity = serde_json::to_vec(&group).map_err(|_| "Cannot identify this set of backups.")?;
+            let recovery_key = format!("{:x}", Sha256::digest(identity));
+            if handle.queue().items.iter().any(|job| job.context.as_deref() == Some(&owner)
+                && job.recovery_key.as_deref() == Some(&recovery_key)
+                && !matches!(job.state, JobState::NeedsAttention | JobState::Cancelled)) {
+                return Err("This set of source revisions is already in the project queue.".into());
+            }
             let snapshot = recovery_batch::reconstruct(&group, parent, &public).await?;
+            if controller.batch_epoch.load(Ordering::Acquire) != batch_epoch {
+                return Err("Recovery paused. The staged project was preserved.".into());
+            }
             if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
             let detail = format!("{} files recovered. {} unique older files preserved.", snapshot.files, snapshot.retained);
             let source_revision = group.snapshots.first().and_then(|item| item.asset.revision.clone()).unwrap_or_else(|| snapshot.revision.clone());
             handle.command(RunCommand::Enqueue(ProjectJob {
                 id: uuid::Uuid::new_v4().to_string(), repo: snapshot.repository.clone(), base: snapshot.revision.clone(),
-                spec, source_revision: Some(source_revision), context: Some(owner.clone()),
+                spec, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()),
                 state: JobState::Pending, detail: detail.clone(), recovery: Some(RecoveryInput { group, snapshot }),
                 recovery_plan: None, next_recovery_at: None,
             }, launch.clone())).await?;
@@ -282,7 +301,9 @@ pub(crate) async fn controller_recover_groups(
     if let Some(native) = native {
         native.close().await;
     }
-    if outcomes.iter().any(|outcome| outcome.queued) {
+    if controller.batch_epoch.load(Ordering::Acquire) == batch_epoch
+        && outcomes.iter().any(|outcome| outcome.queued)
+    {
         handle
             .command(RunCommand::QueueEnabled(true, launch))
             .await?;
@@ -545,6 +566,7 @@ pub(crate) async fn controller_enqueue_project(
                 base,
                 spec,
                 source_revision: Some(draft.source_revision),
+                recovery_key: None,
                 recovery: None,
                 recovery_plan: None,
                 next_recovery_at: None,
@@ -566,7 +588,14 @@ pub(crate) async fn controller_queue_action(
     controller: State<'_, ControllerState>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _guard = controller.gate.lock().await;
+    if enabled == Some(false) {
+        controller.batch_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    let _guard = if enabled == Some(false) {
+        None
+    } else {
+        Some(controller.gate.lock().await)
+    };
     let command = match (enabled, remove) {
         (Some(enabled), None) => RunCommand::QueueEnabled(enabled, launch(&state).await),
         (None, Some(id)) => RunCommand::CancelQueued(id),
@@ -664,7 +693,14 @@ pub(crate) async fn controller_control(
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
-    let _guard = controller.gate.lock().await;
+    if matches!(action.as_str(), "pause" | "stop") {
+        controller.batch_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    let _guard = if action == "resume" {
+        Some(controller.gate.lock().await)
+    } else {
+        None
+    };
     let command = match action.as_str() {
         "pause" => RunCommand::Pause,
         "stop" => RunCommand::Stop,

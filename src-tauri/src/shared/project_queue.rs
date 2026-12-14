@@ -23,6 +23,8 @@ pub(crate) struct ProjectJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recovery: Option<RecoveryInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recovery_plan: Option<RecoveryPlan>,

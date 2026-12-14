@@ -14,6 +14,30 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/read":
       respond(id, { thread: { id: "fixture-thread", turns: [], status: { type: "idle" } } });
       break;
+    case "thread/start":
+      respond(id, { thread: { id: "fixture-recovery" }, modelProvider: "openai", approvalPolicy: params.approvalPolicy, sandbox: { type: "readOnly" } });
+      break;
+    case "mcpServerStatus/list":
+      respond(id, { data: [], nextCursor: null });
+      break;
+    case "thread/unsubscribe":
+      respond(id, {});
+      break;
+    case "turn/start":
+      if (!params.outputSchema) {
+        process.stdout.write(JSON.stringify({ id, error: { code: -32602 } }) + "\n");
+        break;
+      }
+      respond(id, { turn: { id: "fixture-analysis" } });
+      process.stdout.write(JSON.stringify({
+        method: "item/agentMessage/delta",
+        params: { threadId: "fixture-recovery", turnId: "fixture-analysis", delta: '{"objective":"Repair Atlas search"}' },
+      }) + "\n");
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: "fixture-recovery", turn: { id: "fixture-analysis", status: "completed" } },
+      }) + "\n");
+      break;
     case "thread/goal/get":
       respond(id, { goal: { status: goal, tokensUsed: 130 } });
       break;

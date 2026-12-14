@@ -97,6 +97,7 @@ export type GroupOutcome = { name: string; queued: boolean; detail: string };
 export type RecoveryPlan = {
   objective: string;
   criteria: string;
+  originalObjective?: string;
   decisions: string[];
   priorErrors: string[];
   unfinished: string[];

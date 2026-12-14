@@ -244,6 +244,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               {job.sourceRevision && <div className="settings-help">Source revision {job.sourceRevision.slice(0, 12)}</div>}
               {job.recoveryPlan && <details>
                 <summary>Recovery analysis</summary>
+                {job.recoveryPlan.originalObjective && <p>{job.recoveryPlan.originalObjective}</p>}
                 <p>{job.recoveryPlan.latestState}</p>
                 <p>{job.recoveryPlan.criteria}</p>
                 <ul>{[...job.recoveryPlan.decisions, ...job.recoveryPlan.priorErrors, ...job.recoveryPlan.unfinished].map((line, index) =>
