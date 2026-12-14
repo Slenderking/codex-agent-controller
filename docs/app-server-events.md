@@ -1,4 +1,4 @@
-# App-Server Events Reference (Codex `19702e190ebf16f789617ca5f16bfc373c238fe7`)
+# App-Server Events Reference (Codex `50c90d2e9294930c2a5ee77eb106498f1e2a096e`)
 
 This document helps agents quickly answer:
 - Which app-server events CodexMonitor supports right now.
@@ -74,6 +74,7 @@ subscriptions.
 - `item/reasoning/summaryTextDelta`
 - `item/reasoning/textDelta`
 - `item/started`
+- `skills/changed`
 - `thread/archived`
 - `thread/closed`
 - `thread/name/updated`
@@ -118,7 +119,7 @@ CodexMonitor status:
 ## Missing Events (Codex v2 Notifications)
 
 Compared against Codex app-server protocol v2 notifications, the following
-events are currently not routed:
+events are examples of methods the frontend does not route:
 
 - `configWarning`
 - `command/exec/outputDelta`
@@ -133,7 +134,8 @@ events are currently not routed:
 - `model/rerouted`
 - `rawResponseItem/completed`
 - `serverRequest/resolved`
-- `skills/changed`
+- `thread/goal/updated`
+- `thread/goal/cleared`
 - `thread/compacted` (deprecated; intentionally not routed)
 - `thread/realtime/closed`
 - `thread/realtime/error`
@@ -152,6 +154,7 @@ These are v2 request methods CodexMonitor currently sends to Codex app-server:
 - `thread/resume`
 - `thread/fork`
 - `thread/list`
+- `thread/read`
 - `thread/archive`
 - `thread/compact/start`
 - `thread/name/set`
@@ -170,6 +173,17 @@ These are v2 request methods CodexMonitor currently sends to Codex app-server:
 - `skills/list`
 - `app/list`
 
+The desktop objective supervisor uses the same stdio bridge with an owned session. In
+`src-tauri/src/shared/controller_core.rs`, it consumes `turn/started` and
+`turn/completed` for the bound thread, `item/started` for activity, and
+`account/updated` to recheck the account and workspace. It checks the nested
+status and error in `turn/completed`. The app reconciles goal state with
+`thread/goal/get` and changes state with `thread/goal/set`. It reads effective
+settings using `config/read` and uses `command/exec` for the operator's
+verification command inside the worktree sandbox. It uses no custom turn
+continuation request. The desktop account panel uses `accountSession/list`,
+`accountSession/switch` and `plugin/installed`.
+
 Notes:
 - `turn/start` now forwards the optional `serviceTier` override (`"fast"` for `/fast`, `null` for default/off) alongside `model`, `effort`, and `collaborationMode`.
 
@@ -178,13 +192,11 @@ Notes:
 Compared against Codex v2 request methods, CodexMonitor currently does not send:
 
 - `account/logout`
-- `command/exec`
 - `command/exec/resize`
 - `command/exec/terminate`
 - `command/exec/write`
 - `config/batchWrite`
 - `config/mcpServer/reload`
-- `config/read`
 - `config/value/write`
 - `configRequirements/read`
 - `externalAgentConfig/detect`
@@ -212,7 +224,6 @@ Compared against Codex v2 request methods, CodexMonitor currently does not send:
 - `thread/increment_elicitation`
 - `thread/loaded/list`
 - `thread/metadata/update`
-- `thread/read`
 - `thread/realtime/appendAudio`
 - `thread/realtime/appendText`
 - `thread/realtime/start`
@@ -232,6 +243,10 @@ Supported server requests:
 - `item/permissions/requestApproval`
 - `item/tool/requestUserInput`
 
+These are interactive workflows. The supervisor pauses a repository-only
+objective when its owned session receives a server request. App-only
+verification keeps bounded evidence fields and discards command output.
+
 Missing server requests:
 
 - `item/tool/call`
@@ -250,6 +265,8 @@ Useful follow-ups:
   - `../Codex/codex-rs/app-server/src/bespoke_event_handling.rs`
 - Human-readable protocol notes:
   - `../Codex/codex-rs/app-server/README.md`
+
+The pinned release registry is available in [Codex source](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server-protocol/src/protocol/common.rs).
 
 ## Quick Comparison Workflow
 

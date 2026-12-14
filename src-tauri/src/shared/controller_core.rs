@@ -960,6 +960,177 @@ async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvide
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::git_core::run_git_command;
+
+    fn fixture_controller(root: PathBuf) -> (Controller, mpsc::Receiver<(u64, Notice)>) {
+        let store = RunStore::open(root).unwrap();
+        let run = store.load().unwrap();
+        let (publish, _) = watch::channel(run.clone());
+        let (events, rx) = mpsc::channel(16);
+        (
+            Controller {
+                run,
+                store,
+                launch: Launch {
+                    bin: None,
+                    args: None,
+                },
+                publish,
+                events,
+                connection: 1,
+                server: None,
+                verification: None,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn worktree_checkpoint_repair_and_verification_across_restart() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let root =
+                std::env::temp_dir().join(format!("controller-objective-{}", uuid::Uuid::new_v4()));
+            let repo = root.join("numeric project ü");
+            let private = root.join("local data");
+            std::fs::create_dir_all(&repo).unwrap();
+            run_git_command(&repo, &["init"]).await.unwrap();
+            std::fs::write(repo.join("value.txt"), "starting value\n").unwrap();
+            run_git_command(&repo, &["add", "value.txt"]).await.unwrap();
+            run_git_command(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "Fixture base",
+                ],
+            )
+            .await
+            .unwrap();
+            let mut entry = WorkspaceEntry {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                path: repo.to_string_lossy().into_owned(),
+                kind: WorkspaceKind::Main,
+                parent_id: None,
+                settings: Default::default(),
+                worktree: None,
+            };
+            let (mut original, _) = fixture_controller(private.clone());
+            let launch = original.launch.clone();
+            original
+                .apply(RunCommand::Start(
+                    entry.clone(),
+                    RunSpec {
+                        objective: "Finish the fixture".into(),
+                        criteria: "The fixture check succeeds".into(),
+                        verification_command: vec!["check-fixture".into()],
+                        token_budget: 5000,
+                    },
+                    launch,
+                ))
+                .await
+                .unwrap();
+            original
+                .save(|run| run.thread_id = Some("fixture-thread".into()))
+                .unwrap();
+            original.wait_for_usage().await.unwrap();
+            assert!(original.run().unwrap().next_retry_at.unwrap() > now());
+            drop(original);
+
+            let (mut restarted, mut notices) = fixture_controller(private);
+            assert_eq!(restarted.run().unwrap().phase, RunPhase::WaitingForUsage);
+            assert_eq!(
+                restarted.run().unwrap().thread_id.as_deref(),
+                Some("fixture-thread")
+            );
+            let worktree = restarted.run().unwrap().worktree.clone();
+            entry.path = worktree.to_string_lossy().into_owned();
+            let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../scripts/fixtures/controller-app-server.mjs");
+            let args = shell_words::join([script.to_string_lossy().into_owned()]);
+            restarted.server = Some(
+                spawn_workspace_session(
+                    entry,
+                    Some("node".into()),
+                    Some(args),
+                    None,
+                    "fixture".into(),
+                    ControllerEvents(restarted.events.clone(), 1),
+                )
+                .await
+                .unwrap(),
+            );
+            restarted
+                .save(|run| {
+                    run.phase = RunPhase::Running;
+                    run.next_retry_at = None;
+                })
+                .unwrap();
+            for attempt in 0..2 {
+                restarted.observe().await.unwrap();
+                assert_eq!(restarted.run().unwrap().phase, RunPhase::Verifying);
+                let (connection, notice) = timeout(Duration::from_secs(8), notices.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(connection, 1);
+                restarted.notice(notice).await.unwrap();
+                if attempt == 0 {
+                    assert_eq!(restarted.run().unwrap().repairs, 1);
+                    assert_eq!(
+                        restarted
+                            .run()
+                            .unwrap()
+                            .evidence
+                            .as_ref()
+                            .unwrap()
+                            .exit_code,
+                        1
+                    );
+                }
+            }
+            assert_eq!(restarted.run().unwrap().phase, RunPhase::Completed);
+            assert_eq!(
+                restarted
+                    .run()
+                    .unwrap()
+                    .evidence
+                    .as_ref()
+                    .unwrap()
+                    .exit_code,
+                0
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo.join("value.txt")).unwrap(),
+                "starting value\n"
+            );
+            assert!(worktree.join("value.txt").is_file());
+            drop(restarted);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn turn_end_distinguishes_quota_failure_from_success() {
+        let (tx, mut rx) = mpsc::channel(4);
+        ControllerEvents(tx, 7).emit_app_server_event(AppServerEvent {
+            workspace_id: "fixture".into(),
+            message: json!({"method": "turn/completed", "params": {
+                "threadId": "thread", "turn": {"id": "turn", "status": "failed",
+                "error": {"codexErrorInfo": "usageLimitExceeded"}}
+            }}),
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            (7, Notice::TurnEnded { quota: true, .. })
+        ));
+    }
 
     #[test]
     fn a_profile_argument_cannot_widen_run_permissions() {

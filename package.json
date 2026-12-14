@@ -36,7 +36,7 @@
     "tauri:build:win": "npm run doctor:win && tauri build --config src-tauri/tauri.windows.conf.json"
   },
   "dependencies": {
-    "@pierre/diffs": "^1.0.6",
+    "@pierre/diffs": "1.0.6",
     "@sentry/react": "^10.36.0",
     "@tanstack/react-virtual": "^3.13.18",
     "@tauri-apps/api": "2.12.5",
@@ -71,6 +71,11 @@
     "jsdom": "^27.0.1",
     "typescript": "~5.8.3",
     "vite": "^7.0.4",
-    "vitest": "^3.2.4"
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "@pierre/diffs": {
+      "diff": "8.0.4"
+    }
   }
 }
