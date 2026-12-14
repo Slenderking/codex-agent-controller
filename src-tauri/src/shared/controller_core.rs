@@ -242,9 +242,12 @@ impl Controller {
                 spec.validate()?;
                 let (repo, base) = controller_repo::preflight(Path::new(&entry.path)).await?;
                 let id = uuid::Uuid::new_v4().to_string();
+                let worktree = controller_repo::worktree_path(&repo, &id).ok_or(
+                    "Select a repository with a parent directory for the isolated worktree.",
+                )?;
                 let run = RunRecord {
                     version: 1,
-                    worktree: self.store.root.join("worktrees").join(&id),
+                    worktree,
                     id,
                     workspace_id: entry.id,
                     repo,
@@ -410,6 +413,15 @@ impl Controller {
         )
         .await
         .map_err(AttachError::Blocked)?;
+        if config
+            .pointer("/config/sandboxMode")
+            .and_then(Value::as_str)
+            == Some("read-only")
+        {
+            return Err(AttachError::Blocked(
+                "The selected Codex profile is configured for read-only access.".into(),
+            ));
+        }
         let disabled_servers: serde_json::Map<String, Value> = config
             .pointer("/config/mcp_servers")
             .and_then(Value::as_object)
@@ -647,7 +659,6 @@ impl Controller {
         rpc(&server, "thread/goal/set", json!({
             "threadId": run.thread_id, "origin": "user", "status": "active",
             "objective": format!("{}\n\nIndependent verification exited with code {exit}. Reproduce the failure, correct it and recheck the same acceptance criteria.", run.spec.goal()),
-            "tokenBudget": budget,
         })).await?;
         self.save(|run| run.pending = None)
     }

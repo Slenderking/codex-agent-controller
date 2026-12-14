@@ -661,6 +661,31 @@ pub(crate) fn build_codex_path_env(codex_bin: Option<&str>) -> Option<String> {
         .map(|joined| joined.to_string_lossy().to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn installed_codex_desktop_cli() -> Option<PathBuf> {
+    let system = PathBuf::from(env::var_os("SystemRoot")?);
+    let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let output = crate::shared::process_core::std_command(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let installs = String::from_utf8(output.stdout).ok()?;
+    installs.lines().find_map(|line| {
+        let path = PathBuf::from(line.trim());
+        let executable = path.join("app").join("resources").join("codex.exe");
+        (path.is_absolute() && executable.is_file()).then_some(executable)
+    })
+}
+
 pub(crate) fn build_codex_command_with_bin(
     codex_bin: Option<String>,
     codex_args: Option<&str>,
@@ -678,7 +703,9 @@ pub(crate) fn build_codex_command_with_bin(
     #[cfg(target_os = "windows")]
     let mut command = {
         let bin_trimmed = bin.trim();
-        let resolved = resolve_windows_executable(bin_trimmed, path_env.as_deref());
+        let resolved = resolve_windows_executable(bin_trimmed, path_env.as_deref()).or_else(|| {
+            (bin_trimmed == "codex").then(installed_codex_desktop_cli).flatten()
+        });
         let resolved_path = resolved
             .as_deref()
             .unwrap_or_else(|| Path::new(bin_trimmed));

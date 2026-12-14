@@ -6,6 +6,11 @@ use sha2::{Digest, Sha256};
 use super::controller_store::RunRecord;
 use super::git_core::{run_git_command, run_git_command_bytes};
 
+pub(crate) fn worktree_path(repo: &Path, id: &str) -> Option<PathBuf> {
+    repo.parent()
+        .map(|directory| directory.join(".codex-agent-worktrees").join(id))
+}
+
 pub(crate) async fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
     let root = path
         .canonicalize()
@@ -53,13 +58,7 @@ pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
         .ok_or("The worktree has no parent directory.")?;
     std::fs::create_dir_all(parent)
         .map_err(|_| "Cannot create the controller worktree directory.")?;
-    if run.worktree.exists()
-        || parent.canonicalize().ok()
-            != parent
-                .parent()
-                .and_then(|root| root.canonicalize().ok())
-                .map(|root| root.join("worktrees"))
-    {
+    if run.worktree.exists() || parent.canonicalize().ok().as_deref() != Some(parent) {
         return Err("The controller worktree directory is occupied or redirected.".into());
     }
     let no_hooks = if cfg!(windows) {
@@ -85,6 +84,9 @@ pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
 }
 
 pub(crate) fn validate(run: &RunRecord) -> Result<(), String> {
+    if worktree_path(&run.repo, &run.id).as_ref() != Some(&run.worktree) {
+        return Err("The run worktree path changed.".into());
+    }
     let root = run
         .worktree
         .parent()
@@ -95,7 +97,13 @@ pub(crate) fn validate(run: &RunRecord) -> Result<(), String> {
         .worktree
         .canonicalize()
         .map_err(|_| "The run worktree is missing.")?;
-    if cwd != root.join(&run.id) || !cwd.starts_with(&root) {
+    if root
+        != run
+            .worktree
+            .parent()
+            .ok_or("The worktree has no parent directory.")?
+        || cwd != root.join(&run.id)
+    {
         return Err("The run worktree path changed.".into());
     }
     let main =
@@ -103,17 +111,21 @@ pub(crate) fn validate(run: &RunRecord) -> Result<(), String> {
     let registered = main
         .worktrees()
         .map_err(|_| "Cannot enumerate linked worktrees.")?;
-    if !registered.iter().flatten().any(|name| {
-        main.find_worktree(name)
-            .ok()
-            .is_some_and(|tree| tree.path().canonicalize().ok().as_ref() == Some(&cwd))
-    }) {
+    if !registered
+        .iter()
+        .filter_map(|entry| entry.ok().flatten())
+        .any(|name| {
+            main.find_worktree(name)
+                .ok()
+                .is_some_and(|tree| tree.path().canonicalize().ok().as_ref() == Some(&cwd))
+        })
+    {
         return Err("The run worktree is no longer linked to the original repository.".into());
     }
     let repo =
         git2::Repository::open(&cwd).map_err(|_| "The run worktree is not a Git repository.")?;
     let head = repo.head().map_err(|_| "Cannot read the run branch.")?;
-    if head.shorthand() != Some(branch(run).as_str())
+    if head.shorthand().ok() != Some(branch(run).as_str())
         || head.target().map(|oid| oid.to_string()).as_deref() != Some(run.base.as_str())
     {
         return Err(

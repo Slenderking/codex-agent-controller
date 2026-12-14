@@ -11,3 +11,12 @@ npm run tauri:build:win -- --bundles nsis --target x86_64-pc-windows-msvc
 ```
 
 The [implementation plan](docs/implementation-plan.md) describes the acceptance gates. The [roadmap](docs/roadmap.md) covers project recovery from connected services.
+
+## Run a coding objective
+
+1. Sign in through the official Codex application and configure its Windows sandbox. The controller discovers the installed CLI, uses the current Windows user's Codex home and checks the effective sandbox before activating a goal.
+2. Add a clean Git repository with an existing commit. Open **Autonomous objective** on its workspace page and enter the objective, testable acceptance criteria and token budget.
+3. Enter a verification executable on the first line and each argument on its own line. For a Node project, for example, use the local executable and the path to its test script. Use checks that can run with existing dependencies inside the isolated worktree.
+4. Grant worktree access and select **Start objective**. The panel shows progress, the separate worktree path and the verification exit code. Use **Pause**, **Resume** or **Stop** to manage the run.
+
+The controller keeps checkpoints in the current user's local application data. It creates `.codex-agent-worktrees` alongside the selected repository so the Windows sandbox can traverse the path when running project tools. Restarting after a crash reconciles the saved thread and permissions before any new work. A normal app exit pauses the run. The controller keeps source changes in the worktree for review and uses a repository-only execution policy. The interactive Codex views use the original profile and its authorized integrations.

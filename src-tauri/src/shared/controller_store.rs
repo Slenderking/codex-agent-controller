@@ -38,10 +38,10 @@ impl RunSpec {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.objective.trim().is_empty()
             || self.criteria.trim().is_empty()
-            || self.objective.len() + self.criteria.len() > 3500
+            || self.goal().len() > 3800
         {
             return Err(
-                "Enter an objective and criteria totaling at most 3,500 UTF-8 bytes.".into(),
+                "Enter an objective and criteria. The combined goal and verification command must fit in 3,800 UTF-8 bytes.".into(),
             );
         }
         if !(1_000..=5_000_000).contains(&self.token_budget) {
@@ -62,9 +62,10 @@ impl RunSpec {
 
     pub(crate) fn goal(&self) -> String {
         format!(
-            "{}\n\nAcceptance criteria\n{}\n\nWork in the supplied worktree. Leave edits for review. Do not commit, push or open pull requests. Run the operator's verification command and mark the goal complete only when the criteria are met.",
+            "{}\n\nAcceptance criteria\n{}\n\nVerification command (JSON argument array)\n{}\n\nWork in the supplied worktree. Leave edits for review. Run verification and mark the goal complete only when the criteria are met. Do not commit, push or open pull requests.",
             self.objective.trim(),
             self.criteria.trim(),
+            serde_json::json!(&self.verification_command),
         )
     }
 }
@@ -113,7 +114,7 @@ impl RunRecord {
 }
 
 pub(crate) struct RunStore {
-    pub root: PathBuf,
+    root: PathBuf,
     _lock: File,
 }
 
@@ -151,7 +152,8 @@ impl RunStore {
             .map_err(|_| "The active checkpoint is invalid.".to_string())?;
         if run.version != 1
             || uuid::Uuid::parse_str(&run.id).is_err()
-            || run.worktree != self.root.join("worktrees").join(&run.id)
+            || super::controller_repo::worktree_path(&run.repo, &run.id).as_ref()
+                != Some(&run.worktree)
             || !run.repo.is_absolute()
         {
             return Err("The active checkpoint does not describe a supported local run.".into());
@@ -207,6 +209,20 @@ fn storage_error(error: std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_includes_the_exact_verification_arguments() {
+        let spec = RunSpec {
+            objective: "Fix the check".into(),
+            criteria: "The test succeeds".into(),
+            verification_command: vec!["node.exe".into(), "scripts/check file.mjs".into()],
+            token_budget: 5000,
+        };
+        assert!(spec.validate().is_ok());
+        assert!(spec
+            .goal()
+            .contains(r#"["node.exe","scripts/check file.mjs"]"#));
+    }
 
     #[test]
     fn lock_is_released_and_partial_data_is_never_loaded() {
