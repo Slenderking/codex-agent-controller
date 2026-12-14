@@ -18,3 +18,5 @@ pub(crate) mod worktree_core;
 pub(crate) mod controller_store;
 #[cfg(desktop)]
 pub(crate) mod controller_repo;
+#[cfg(desktop)]
+pub(crate) mod controller_core;

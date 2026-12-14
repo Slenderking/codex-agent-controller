@@ -1,4 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ControllerEnvironment, ControllerRun, RunSpec } from "@/features/controller/types";
+
+export function getControllerRun() {
+  return invoke<ControllerRun | null>("controller_state");
+}
+
+export function startObjective(workspaceId: string, spec: RunSpec) {
+  return invoke<void>("controller_start", { workspaceId, spec });
+}
+
+export function controlObjective(action: "pause" | "stop" | "resume") {
+  return invoke<void>("controller_control", { action });
+}
+
+export function getControllerEnvironment(workspaceId: string) {
+  return invoke<ControllerEnvironment>("controller_environment", { workspaceId });
+}
+
+export function switchControllerWorkspace(workspaceId: string, sessionId: string, accountId: string) {
+  return invoke<void>("controller_switch_workspace", { workspaceId, sessionId, accountId });
+}
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { Options as NotificationOptions } from "@tauri-apps/plugin-notification";
 import type {

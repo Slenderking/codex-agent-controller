@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, 'implementation/**']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -40,6 +40,12 @@ jobs:
           }
           'LIBCLANG_PATH=C:/Program Files/LLVM/bin' >> $env:GITHUB_ENV
           'C:/Program Files/LLVM/bin' >> $env:GITHUB_PATH
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: windows-x64-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck

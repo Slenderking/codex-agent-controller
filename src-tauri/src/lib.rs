@@ -8,6 +8,8 @@ use tauri::WindowEvent;
 
 mod backend;
 mod codex;
+#[cfg(desktop)]
+mod controller;
 mod daemon_binary;
 mod dictation;
 mod event_sink;
@@ -57,6 +59,7 @@ fn keep_daemon_running_after_close(app_handle: &tauri::AppHandle) -> bool {
 
 #[cfg(desktop)]
 async fn stop_managed_daemons_for_exit(app_handle: tauri::AppHandle) {
+    controller::quit(&app_handle).await;
     let state = app_handle.state::<state::AppState>();
     let _ = tailscale::tailscale_daemon_stop(state).await;
 }
@@ -116,6 +119,8 @@ pub fn run() {
         .setup(|app| {
             let state = state::AppState::load(&app.handle());
             app.manage(state);
+            #[cfg(desktop)]
+            controller::setup(&app.handle());
             #[cfg(target_os = "macos")]
             {
                 let tray_state = app.state::<tray::TrayState>();
@@ -271,7 +276,17 @@ pub fn run() {
             tailscale::tailscale_daemon_command_preview,
             tailscale::tailscale_daemon_stop,
             tailscale::tailscale_daemon_status,
-            is_mobile_runtime
+            is_mobile_runtime,
+            #[cfg(desktop)]
+            controller::controller_state,
+            #[cfg(desktop)]
+            controller::controller_start,
+            #[cfg(desktop)]
+            controller::controller_control,
+            #[cfg(desktop)]
+            controller::controller_environment,
+            #[cfg(desktop)]
+            controller::controller_switch_workspace,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

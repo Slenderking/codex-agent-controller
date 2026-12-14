@@ -40,7 +40,9 @@ impl RunSpec {
             || self.criteria.trim().is_empty()
             || self.objective.len() + self.criteria.len() > 3500
         {
-            return Err("Enter an objective and criteria totaling at most 3,500 UTF-8 bytes.".into());
+            return Err(
+                "Enter an objective and criteria totaling at most 3,500 UTF-8 bytes.".into(),
+            );
         }
         if !(1_000..=5_000_000).contains(&self.token_budget) {
             return Err("Choose a budget between 1,000 and 5,000,000 tokens.".into());
@@ -48,7 +50,10 @@ impl RunSpec {
         if self.verification_command.is_empty()
             || self.verification_command.len() > 64
             || self.verification_command[0].trim().is_empty()
-            || self.verification_command.iter().any(|arg| arg.contains('\0') || arg.len() > 4096)
+            || self
+                .verification_command
+                .iter()
+                .any(|arg| arg.contains('\0') || arg.len() > 4096)
         {
             return Err("Supply a verification executable and up to 63 arguments.".into());
         }
@@ -125,7 +130,8 @@ impl RunStore {
             .write(true)
             .open(root.join("controller.lock"))
             .map_err(storage_error)?;
-        lock.try_lock().map_err(|_| "Another controller instance owns the run store.".to_string())?;
+        lock.try_lock()
+            .map_err(|_| "Another controller instance owns the run store.".to_string())?;
         Ok(Self { root, _lock: lock })
     }
 
@@ -141,8 +147,8 @@ impl RunStore {
             }
             Err(error) => return Err(storage_error(error)),
         };
-        let run: RunRecord =
-            serde_json::from_slice(&bytes).map_err(|_| "The active checkpoint is invalid.".to_string())?;
+        let run: RunRecord = serde_json::from_slice(&bytes)
+            .map_err(|_| "The active checkpoint is invalid.".to_string())?;
         if run.version != 1
             || uuid::Uuid::parse_str(&run.id).is_err()
             || run.worktree != self.root.join("worktrees").join(&run.id)
@@ -164,12 +170,22 @@ impl RunStore {
         }
         replace(&self.root, &active, &bytes)
     }
+
+    pub(crate) fn archive(&self, run: &RunRecord) -> Result<(), String> {
+        let archive = self.root.join("runs");
+        fs::create_dir_all(&archive).map_err(storage_error)?;
+        let bytes = serde_json::to_vec(run).map_err(|error| error.to_string())?;
+        replace(&archive, &archive.join(format!("{}.json", run.id)), &bytes)
+    }
 }
 
 fn replace(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

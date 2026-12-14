@@ -97,6 +97,8 @@ pub(crate) async fn resume_thread(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,
@@ -213,6 +215,8 @@ pub(crate) async fn fork_thread(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,
@@ -281,6 +285,8 @@ pub(crate) async fn archive_thread(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,
@@ -350,6 +356,8 @@ pub(crate) async fn send_user_message(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         let images = images.map(|paths| {
             paths
@@ -409,6 +417,8 @@ pub(crate) async fn turn_steer(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         let images = images.map(|paths| {
             paths
@@ -471,6 +481,8 @@ pub(crate) async fn turn_interrupt(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,
@@ -756,6 +768,8 @@ pub(crate) async fn codex_login(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    crate::controller::check_shared_account(&app)?;
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,

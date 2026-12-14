@@ -434,7 +434,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) struct WorkspaceSession {
     pub(crate) codex_args: Option<String>,
     pub(crate) child: Mutex<Child>,
-    pub(crate) stdin: Mutex<ChildStdin>,
+    pub(crate) stdin: Mutex<Option<ChildStdin>>,
     pub(crate) pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     pub(crate) request_context: Mutex<HashMap<u64, RequestContext>>,
     pub(crate) thread_workspace: Mutex<HashMap<String, String>>,
@@ -448,6 +448,14 @@ pub(crate) struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
+    pub(crate) async fn close_owned(&self) {
+        self.stdin.lock().await.take();
+        let mut child = self.child.lock().await;
+        if !matches!(timeout(Duration::from_secs(2), child.wait()).await, Ok(Ok(_))) {
+            kill_child_process_tree(&mut child).await;
+        }
+    }
+
     pub(crate) async fn register_workspace(&self, workspace_id: &str) {
         self.register_workspace_with_path(workspace_id, None).await;
     }
@@ -482,7 +490,8 @@ impl WorkspaceSession {
     }
 
     async fn write_message(&self, value: Value) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().await;
+        let mut stdin_guard = self.stdin.lock().await;
+        let stdin = stdin_guard.as_mut().ok_or("Codex session is closed")?;
         let mut line = serde_json::to_string(&value).map_err(|e| e.to_string())?;
         line.push('\n');
         stdin
@@ -775,6 +784,7 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
     if let Some(path) = codex_home.as_ref() {
         command.env("CODEX_HOME", path);
     }
+    command.kill_on_drop(true);
     command.stdin(std::process::Stdio::piped());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
@@ -787,7 +797,7 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
     let session = Arc::new(WorkspaceSession {
         codex_args,
         child: Mutex::new(child),
-        stdin: Mutex::new(stdin),
+        stdin: Mutex::new(Some(stdin)),
         pending: Mutex::new(HashMap::new()),
         request_context: Mutex::new(HashMap::new()),
         thread_workspace: Mutex::new(HashMap::new()),

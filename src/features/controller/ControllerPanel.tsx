@@ -1,0 +1,168 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { subscribeControllerRun } from "@services/events";
+import {
+  controlObjective,
+  getControllerEnvironment,
+  getControllerRun,
+  startObjective,
+  switchControllerWorkspace,
+} from "@services/tauri";
+import type { WorkspaceInfo } from "@/types";
+import type { ControllerEnvironment, ControllerRun, RunPhase } from "./types";
+import "./controller.css";
+
+const phaseLabels: Record<RunPhase, string> = {
+  preparing: "Preparing",
+  running: "Running",
+  waitingForUsage: "Waiting for usage",
+  reconnecting: "Reconnecting",
+  verifying: "Verifying",
+  paused: "Paused",
+  stopped: "Stopped",
+  completed: "Verified",
+  blocked: "Needs attention",
+};
+
+export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
+  const [run, setRun] = useState<ControllerRun | null>(null);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
+  const workspaceId = useRef(workspace.id);
+  workspaceId.current = workspace.id;
+  useEffect(() => {
+    let active = true;
+    let receivedEvent = false;
+    const unsubscribe = subscribeControllerRun((next) => {
+      receivedEvent = true;
+      setReady(true);
+      setRun(next);
+    });
+    void getControllerRun().then((next) => {
+      if (active && !receivedEvent) {
+        setReady(true);
+        setRun(next);
+      }
+    }).catch((failure) => {
+      if (active) setError(String(failure));
+    });
+    return () => { active = false; unsubscribe(); };
+  }, []);
+
+  useEffect(() => setEnvironment(null), [workspace.id]);
+
+  const live = run?.intent === "running";
+  const terminal = !run || run.phase === "completed" || run.phase === "stopped";
+  const session = environment?.accounts?.sessions.find(
+    (candidate) => candidate.sessionId === environment.accounts?.activeSessionId,
+  );
+  const execute = async (operation: () => Promise<void>) => {
+    setBusy(true);
+    setError("");
+    try {
+      await operation();
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const refreshEnvironment = async () => {
+    const id = workspace.id;
+    const current = await getControllerEnvironment(id);
+    if (workspaceId.current === id) setEnvironment(current);
+  };
+  const start = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const command = String(values.get("command") ?? "").split(/\r?\n/);
+    while (command.length > 1 && command[command.length - 1] === "") command.pop();
+    void execute(() => startObjective(workspace.id, {
+      objective: String(values.get("objective") ?? ""),
+      criteria: String(values.get("criteria") ?? ""),
+      verificationCommand: command,
+      tokenBudget: Number(values.get("budget")),
+    }));
+  };
+
+  return (
+    <details className="controller-panel" open={run != null && !terminal ? true : undefined}>
+      <summary>
+        <span>Autonomous objective</span>
+        {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
+      </summary>
+      <div className="controller-panel-body">
+        {run && (
+          <div className="controller-status" aria-live="polite">
+            <strong>{run.spec.objective}</strong>
+            <div>{run.detail}</div>
+            <div className="controller-path">{run.worktree}</div>
+            <div>{run.tokensUsed.toLocaleString()} of {run.spec.tokenBudget.toLocaleString()} tokens used</div>
+            {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleTimeString()}</div>}
+            {run.evidence && <div>Verification exit code {run.evidence.exitCode} on {run.evidence.head.slice(0, 8)}</div>}
+            {!terminal && (
+              <div className="controller-actions">
+                {live
+                  ? <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("pause"))}>Pause</button>
+                  : <button className="ghost" disabled={busy || Boolean(run.pending)} onClick={() => void execute(() => controlObjective("resume"))}>Resume</button>}
+                <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("stop"))}>Stop</button>
+              </div>
+            )}
+          </div>
+        )}
+        {terminal && (
+          <form className="controller-form" onSubmit={start}>
+            <label>Objective<textarea name="objective" rows={2} maxLength={2400} required /></label>
+            <label>Acceptance criteria<textarea name="criteria" rows={2} maxLength={1100} required /></label>
+            <label>Verification command
+              <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
+            </label>
+            <label className="controller-budget">Token budget<input name="budget" type="number" defaultValue={50000} min={1000} max={5000000} required /></label>
+            <label className="controller-consent">
+              <input type="checkbox" required />
+              Allow Codex and the verification command to modify the isolated worktree. Network tools and Git publication are disabled for the objective.
+            </label>
+            <button type="submit" className="primary" disabled={!ready || busy}>Start objective</button>
+          </form>
+        )}
+        <div className="controller-environment">
+          <button className="ghost" disabled={busy || !workspace.connected} onClick={() => void execute(refreshEnvironment)}>
+            Refresh Codex account and usage
+          </button>
+          {environment && (
+            <>
+              <div>{environment.usage?.ordinaryUsageAllowed === true ? "Included usage available"
+                : environment.usage?.ordinaryUsageAllowed === false ? "Included usage unavailable" : "Usage availability unknown"}</div>
+              {Object.entries(environment.usage?.rateLimitsByLimitId ?? {}).map(([id, limit]) => (
+                <div key={id}>{id}{limit.primary ? ` · ${limit.primary.usedPercent}% primary used` : ""}{limit.secondary ? ` · ${limit.secondary.usedPercent}% secondary used` : ""}</div>
+              ))}
+              {session && (
+                <label>{session.email || "ChatGPT workspace"}
+                  <select
+                    value={session.selectedWorkspaceAccountId ?? ""}
+                    disabled={busy || live}
+                    onChange={(event) => {
+                      const destination = event.target.value;
+                      if (destination) void execute(async () => {
+                        await switchControllerWorkspace(workspace.id, session.sessionId, destination);
+                        await refreshEnvironment();
+                      });
+                    }}
+                  >
+                    <option value="" disabled>Choose a workspace</option>
+                    {session.workspaces.map((item) => <option key={item.accountId} value={item.accountId}>{item.name || "Personal workspace"}</option>)}
+                  </select>
+                </label>
+              )}
+              {environment.installedPlugins != null && environment.installedPlugins.length > 0 && (
+                <div>Enabled plugins · {environment.installedPlugins.join(", ")}</div>
+              )}
+            </>
+          )}
+        </div>
+        {error && <div role="alert" className="controller-error">{error}</div>}
+      </div>
+    </details>
+  );
+}

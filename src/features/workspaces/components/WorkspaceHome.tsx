@@ -7,6 +7,8 @@ import {
   type RefObject,
 } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { ControllerPanel } from "@/features/controller/ControllerPanel";
+import { isMobilePlatform } from "@utils/platformPaths";
 import type {
   AppOption,
   CustomPromptOption,
@@ -370,6 +372,8 @@ export function WorkspaceHome({
           onInitGitRepo={onInitGitRepo}
         />
       )}
+
+      {!isMobilePlatform() && !showGitInitBanner && <ControllerPanel workspace={workspace} />}
 
       <div className="workspace-home-composer">
         <div className="composer">
