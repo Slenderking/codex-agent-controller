@@ -8,7 +8,15 @@ use tokio::sync::Mutex;
 use crate::dictation::DictationState;
 use crate::shared::codex_core::CodexLoginCancelState;
 use crate::storage::{read_settings, read_workspaces};
-use crate::types::{AppSettings, TcpDaemonState, TcpDaemonStatus, WorkspaceEntry};
+use crate::types::{AppSettings, BackendMode, TcpDaemonState, TcpDaemonStatus, WorkspaceEntry};
+
+pub(crate) fn restrict_to_local(settings: &mut AppSettings) {
+    settings.backend_mode = BackendMode::Local;
+    settings.remote_backend_token = None;
+    settings.remote_backends.clear();
+    settings.active_remote_backend_id = None;
+    settings.keep_daemon_running_after_app_close = false;
+}
 
 pub(crate) struct TcpDaemonRuntime {
     pub(crate) child: Option<Child>,
@@ -52,7 +60,8 @@ impl AppState {
         let storage_path = data_dir.join("workspaces.json");
         let settings_path = data_dir.join("settings.json");
         let workspaces = read_workspaces(&storage_path).unwrap_or_default();
-        let app_settings = read_settings(&settings_path).unwrap_or_default();
+        let mut app_settings = read_settings(&settings_path).unwrap_or_default();
+        restrict_to_local(&mut app_settings);
         Self {
             workspaces: Mutex::new(workspaces),
             sessions: Mutex::new(HashMap::new()),

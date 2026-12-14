@@ -2,7 +2,7 @@
   "app": {
     "windows": [
       {
-        "title": "Codex Monitor",
+        "title": "Codex Agent Controller",
         "width": 1200,
         "height": 700,
         "minWidth": 360,
@@ -11,12 +11,15 @@
         "titleBarStyle": "Visible",
         "hiddenTitle": false,
         "transparent": true,
-        "devtools": true,
+        "devtools": false,
         "windowEffects": null
       }
     ]
   },
   "bundle": {
-    "createUpdaterArtifacts": true
+    "targets": [
+      "nsis"
+    ],
+    "createUpdaterArtifacts": false
   }
 }

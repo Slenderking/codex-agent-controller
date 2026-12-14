@@ -1,0 +1,82 @@
+name: Windows
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'implementation/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Configure native prerequisites
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          if (!(Test-Path 'C:/Program Files/LLVM/bin/libclang.dll')) {
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          'LIBCLANG_PATH=C:/Program Files/LLVM/bin' >> $env:GITHUB_ENV
+          'C:/Program Files/LLVM/bin' >> $env:GITHUB_PATH
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test -- --maxWorkers=4 --minWorkers=1
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build Windows installer
+        run: npm run tauri:build:win -- --bundles nsis --target x86_64-pc-windows-msvc
+      - name: Smoke test installed build
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter '*-setup.exe'
+          if (@($bundle).Count -ne 1) { throw 'Expected one NSIS setup executable' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'Controller Smoke'
+          $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP 'controller-smoke-codex'
+          New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
+          $setup = Start-Process -FilePath $bundle.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0) { throw "Installer exit code $($setup.ExitCode)" }
+          $app = Start-Process -FilePath (Join-Path $installDir 'codex-monitor.exe') -PassThru -WindowStyle Hidden
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Application exited on launch with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne 0) { break }
+            } while ((Get-Date) -lt $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw 'Application did not create its main window' }
+            if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+              throw 'Application failed to shut down normally'
+            }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -InputObject $app -Force }
+          }
+          $uninstall = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exit code $($uninstall.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-agent-controller-windows-x64
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

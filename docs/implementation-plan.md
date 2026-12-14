@@ -1,10 +1,10 @@
 # Implementation plan for the Windows Codex controller
 
-**Status — proposed, awaiting operator approval.** This is a documentation milestone. No source import, implementation or release work is authorized by this plan. See the [upstream audit](upstream-audit.md) for pinned revisions, test results and limitations.
+**Status — approved on 14 December 2026.** See the [upstream audit](upstream-audit.md) for pinned revisions, test results and limitations.
 
-## Decision requested
+## Foundation
 
-Approve extending [CodexMonitor at dd61b9a](https://github.com/Dimillian/CodexMonitor/commit/dd61b9abd37de5ded86e82b9fe8a83fd49d46fa5) with a small Rust supervisor and the existing React/Tauri interface. Use the user's installed official Codex app-server, initially validating [0.177.4](https://github.com/openai/codex/commit/50c90d2e9294930c2a5ee77eb106498f1e2a096e). Use native thread goals to let Codex plan, implement, test and debug. Adopt Symphony's single-owner reconciliation, backoff and workspace isolation.
+Extend CodexMonitor with a small Rust supervisor and the existing React/Tauri interface. Use the installed official Codex app-server, initially validating 0.177.4. Use native thread goals to let Codex plan, implement, test and debug. Adopt Symphony's single-owner reconciliation, backoff and workspace isolation. [CodexMonitor revision](https://github.com/Dimillian/CodexMonitor/commit/dd61b9abd37de5ded86e82b9fe8a83fd49d46fa5) · [Codex release revision](https://github.com/openai/codex/commit/50c90d2e9294930c2a5ee77eb106498f1e2a096e)
 
 Start with one selected Git project, one worktree, one goal and one active run per Windows user. Keep shared Codex configuration, authentication and service connections under Codex ownership. No new AI service, Python controller, database, tracker dependency, desktop click automation or additional network listener. Keep the official desktop available for host-only features.
 

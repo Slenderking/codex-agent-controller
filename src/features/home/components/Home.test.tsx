@@ -1,3 +1,4 @@
+import { formatDayLabel } from "../homeFormatters";
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -307,9 +308,10 @@ describe("Home", () => {
       (screen.getByRole("button", { name: "Show next week" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
+    const dayLabel = formatDayLabel("2026-01-20");
     expect(
-      screen.getByText("Jan 20").closest(".home-usage-bar")?.getAttribute("data-value"),
-    ).toBe("Jan 20 · 36 tokens");
+      screen.getByText(dayLabel).closest(".home-usage-bar")?.getAttribute("data-value"),
+    ).toBe(`${dayLabel} · 36 tokens`);
 
     fireEvent.click(screen.getByRole("button", { name: "Show previous week" }));
 
