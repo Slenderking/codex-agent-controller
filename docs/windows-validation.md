@@ -8,6 +8,7 @@ The implementation branch preserves the audited CodexMonitor history. Windows Ac
 - The installed official Codex 0.177.4 resolved through its Windows package when the CLI was absent from the ordinary user and machine PATH. A read-only probe matched the signed-in ChatGPT workspace with the account-bound usage response. Interactive account switching and service reconnection were outside the probe.
 - A disposable repository exercised restricted app-server execution with the existing ChatGPT login. External MCP registrations were disabled for that thread, and networked shell execution was disabled. The native goal completed in one turn. The same independent check returned exit code 1 before the goal and 0 after it. This tested the app-server contract using a standalone driver. It did not use the packaged desktop controls.
 - An initial verification under AppData failed because the Windows sandbox denied Node's access to a parent directory. The controller places the worktree alongside the repository while keeping checkpoints in private application data. A deliberately smaller goal budget hit the native budget limit and stopped.
+- The optional Task Scheduler helper passed PowerShell parsing and its registration dry run. The local machine's task remains disabled. Local Cargo verification reached the missing MSVC linker, so Windows Actions is the native build and test environment.
 
 ## Windows CI
 

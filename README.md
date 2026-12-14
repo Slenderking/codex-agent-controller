@@ -20,3 +20,14 @@ The [implementation plan](docs/implementation-plan.md) describes the acceptance 
 4. Grant worktree access and select **Start objective**. The panel shows progress, the separate worktree path and the verification exit code. Use **Pause**, **Resume** or **Stop** to manage the run.
 
 The controller keeps checkpoints in the current user's local application data. It creates `.codex-agent-worktrees` alongside the selected repository so the Windows sandbox can traverse the path when running project tools. Restarting after a crash reconciles the saved thread and permissions before any new work. A normal app exit pauses the run. The controller keeps source changes in the worktree for review and uses a repository-only execution policy. The interactive Codex views use the original profile and its authorized integrations.
+
+## Optional Windows restart
+
+The [restart helper](scripts/windows-restart.ps1) registers a Task Scheduler entry for the signed-in user. It can start the app at sign-in and retry failed launches three times. Launch through it while enabled so the scheduler supervises that process. A normal Quit saves a pause and exits successfully. The installer does not enable startup automatically.
+
+```powershell
+./scripts/windows-restart.ps1 -Action Enable -ControllerExe 'C:\path\to\installed\codex-monitor.exe'
+./scripts/windows-restart.ps1 -Action Start
+```
+
+Use `-Action Status` to see the task and `-Action Disable` after quitting to remove it. Worktrees and checkpoints are independent of this task. [Windows Task Scheduler restart settings](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-restartcount)
