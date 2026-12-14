@@ -48,10 +48,11 @@ fn branch(run: &RunRecord) -> String {
 
 pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
     // Worktree creation uses the same Git runner as the Monitor workspace operations.
-    let worktree = run
-        .worktree
-        .to_str()
-        .ok_or("The worktree path is not representable.")?;
+    let worktree = crate::utils::normalize_windows_namespace_path(
+        run.worktree
+            .to_str()
+            .ok_or("The worktree path is not representable.")?,
+    );
     let parent = run
         .worktree
         .parent()
@@ -75,7 +76,7 @@ pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
             "add",
             "-b",
             &branch(run),
-            worktree,
+            &worktree,
             &run.base,
         ],
     )
@@ -179,7 +180,10 @@ fn hash_tree(run: &RunRecord, paths: &[u8]) -> Result<String, String> {
         }
         sha.update(path);
         sha.update([0]);
-        let file = cwd.join(relative);
+        let mut file = cwd.clone();
+        for component in relative.components() {
+            file.push(component.as_os_str());
+        }
         match file.canonicalize() {
             Ok(actual) if actual == file => {
                 let metadata = std::fs::symlink_metadata(&actual)
