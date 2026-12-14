@@ -4,14 +4,13 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::controller_store::RunRecord;
-use super::git_core::{run_git_command, run_git_command_bytes};
 
 pub(crate) fn worktree_path(repo: &Path, id: &str) -> Option<PathBuf> {
     repo.parent()
         .map(|directory| directory.join(".codex-agent-worktrees").join(id))
 }
 
-pub(crate) async fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
+pub(crate) fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
     let root = path
         .canonicalize()
         .map_err(|_| "The selected directory is unavailable.")?;
@@ -32,9 +31,9 @@ pub(crate) async fn preflight(path: &Path) -> Result<(PathBuf, String), String> 
         .map_err(|_| "The repository needs a base commit.")?
         .id()
         .to_string();
-    drop(repo);
-    if !run_git_command_bytes(&root, &["status", "--porcelain", "-z"])
-        .await?
+    if !repo
+        .statuses(None)
+        .map_err(|_| "Cannot inspect repository status.")?
         .is_empty()
     {
         return Err("Commit or stash local changes before starting an isolated run.".into());
@@ -46,13 +45,7 @@ fn branch(run: &RunRecord) -> String {
     format!("controller/{}", run.id)
 }
 
-pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
-    // Worktree creation uses the same Git runner as the Monitor workspace operations.
-    let worktree = crate::utils::normalize_windows_namespace_path(
-        run.worktree
-            .to_str()
-            .ok_or("The worktree path is not representable.")?,
-    );
+pub(crate) fn create(run: &RunRecord) -> Result<(), String> {
     let parent = run
         .worktree
         .parent()
@@ -62,25 +55,23 @@ pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
     if run.worktree.exists() || parent.canonicalize().ok().as_deref() != Some(parent) {
         return Err("The controller worktree directory is occupied or redirected.".into());
     }
-    let no_hooks = if cfg!(windows) {
-        "core.hooksPath=NUL"
-    } else {
-        "core.hooksPath=/dev/null"
-    };
-    run_git_command(
-        &run.repo,
-        &[
-            "-c",
-            no_hooks,
-            "worktree",
-            "add",
-            "-b",
-            &branch(run),
-            &worktree,
-            &run.base,
-        ],
-    )
-    .await?;
+    // Use the linked worktree API before Codex starts. This avoids Git CLI
+    // hooks, configured external filters, and repository-provided shell helpers.
+    let repository =
+        git2::Repository::open(&run.repo).map_err(|_| "The source repository is unavailable.")?;
+    let base = run.base.parse().map_err(|_| "Invalid base commit.")?;
+    let commit = repository
+        .find_commit(base)
+        .map_err(|_| "The base commit is unavailable.")?;
+    let branch = repository
+        .branch(&branch(run), &commit, false)
+        .map_err(|_| "Cannot create an isolated branch.")?;
+    let mut options = git2::WorktreeAddOptions::new();
+    options.reference(Some(branch.get()));
+    let worktree = crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy());
+    repository
+        .worktree(&run.id, Path::new(&worktree), Some(&options))
+        .map_err(|error| format!("Cannot create the linked worktree. ({:?})", error.code()))?;
     validate(run)
 }
 
@@ -137,22 +128,35 @@ pub(crate) fn validate(run: &RunRecord) -> Result<(), String> {
 }
 
 pub(crate) async fn fingerprint(run: &RunRecord) -> Result<String, String> {
-    validate(run)?;
-    let paths = run_git_command_bytes(
-        &run.worktree,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )
-    .await?;
     let run = run.clone();
-    tokio::task::spawn_blocking(move || hash_tree(&run, &paths))
+    tokio::task::spawn_blocking(move || fingerprint_sync(&run))
         .await
         .map_err(|_| "The fingerprint worker stopped.")?
+}
+
+fn fingerprint_sync(run: &RunRecord) -> Result<String, String> {
+    validate(run)?;
+    let repository = git2::Repository::open(&run.worktree)
+        .map_err(|_| "The worktree repository is unavailable.")?;
+    let index = repository
+        .index()
+        .map_err(|_| "The worktree index is unavailable.")?;
+    let mut paths: Vec<u8> = index
+        .iter()
+        .flat_map(|entry| entry.path.into_iter().chain([0]))
+        .collect();
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repository
+        .statuses(Some(&mut options))
+        .map_err(|_| "Cannot inspect worktree files.")?;
+    for status in statuses.iter() {
+        if status.status().contains(git2::Status::WT_NEW) {
+            paths.extend_from_slice(status.path_bytes());
+            paths.push(0);
+        }
+    }
+    hash_tree(run, &paths)
 }
 
 fn hash_tree(run: &RunRecord, paths: &[u8]) -> Result<String, String> {

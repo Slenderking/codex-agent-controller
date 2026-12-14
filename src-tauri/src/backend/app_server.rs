@@ -807,6 +807,11 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
         codex_args.as_deref(),
         vec!["app-server".to_string()],
     )?;
+    for (key, _) in env::vars_os() {
+        if parent_codex_variable(&key.to_string_lossy()) {
+            command.env_remove(key);
+        }
+    }
     command.current_dir(&entry.path);
     if let Some(path) = codex_home.as_ref() {
         command.env("CODEX_HOME", path);
@@ -1154,8 +1159,32 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
     Ok(session)
 }
 
+// A local app-server has its own identity and IPC connection. Keep user
+// configuration and authentication available through the normal Codex home.
+fn parent_codex_variable(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key.starts_with("CODEX_APP_")
+        || key.starts_with("CODEX_MCP_PARENT_")
+        || matches!(
+            key.as_str(),
+            "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
+                | "CODEX_PERMISSION_PROFILE"
+                | "CODEX_SESSION_ID"
+                | "CODEX_THREAD_ID"
+                | "CODEX_TOOL_CALL_ID"
+        )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parent_session_bindings_are_removed_without_losing_codex_home() {
+        assert!(super::parent_codex_variable("codex_app_tools_pipe_path"));
+        assert!(super::parent_codex_variable("CODEX_MCP_PARENT_BINDING"));
+        assert!(super::parent_codex_variable("CODEX_INTERNAL_ORIGINATOR_OVERRIDE"));
+        assert!(!super::parent_codex_variable("CODEX_HOME"));
+        assert!(!super::parent_codex_variable("OPENAI_API_KEY"));
+    }
     use super::{
         build_initialize_params, extract_related_thread_ids, extract_thread_entries_from_thread_list_result,
         extract_thread_id, normalize_root_path, resolve_workspace_for_cwd,

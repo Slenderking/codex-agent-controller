@@ -240,7 +240,11 @@ impl Controller {
                     self.store.archive(previous)?;
                 }
                 spec.validate()?;
-                let (repo, base) = controller_repo::preflight(Path::new(&entry.path)).await?;
+                let path = PathBuf::from(entry.path);
+                let (repo, base) =
+                    tokio::task::spawn_blocking(move || controller_repo::preflight(&path))
+                        .await
+                        .map_err(|_| "Repository inspection stopped.")??;
                 let id = uuid::Uuid::new_v4().to_string();
                 let worktree = controller_repo::worktree_path(&repo, &id).ok_or(
                     "Select a repository with a parent directory for the isolated worktree.",
@@ -272,7 +276,10 @@ impl Controller {
                 self.run = Some(run.clone());
                 self.publish.send_replace(Some(run));
                 self.launch = launch;
-                let result = controller_repo::create(self.run()?).await;
+                let record = self.run()?.clone();
+                let result = tokio::task::spawn_blocking(move || controller_repo::create(&record))
+                    .await
+                    .map_err(|_| "Worktree creation stopped.")?;
                 if let Err(error) = result {
                     self.block(error.clone()).await;
                     return Err(error);

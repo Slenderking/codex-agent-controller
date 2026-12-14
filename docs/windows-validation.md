@@ -16,3 +16,9 @@ The implementation branch preserves the audited CodexMonitor history. Windows Ac
 - Initial supervisor runs found missing Tokio macro features and API changes in Git2 0.21. The branch enables the macros and adapts the Git callers to the new fallible return types. The pull request tracks current results. [Implementation PR](https://github.com/Slenderking/codex-agent-controller/pull/2)
 
 Production signing, upgrade and rollback, prolonged resource use, real usage exhaustion and restoration, cross-workspace switching, and unattended relaunch after a whole application crash require further verification.
+
+## Preview review
+
+- The packaged desktop completed a real native goal in a disposable repository using the existing ChatGPT login. The UI showed Verified, the checkpoint recorded exit code 0, and a second independent check passed. The original source checkout stayed clean.
+- Install, forced process termination and relaunch, normal Quit, and uninstall passed on the Windows runner. [Preview run](https://github.com/Slenderking/codex-agent-controller/actions/runs/49390579215)
+- The standalone app-server removes inherited Codex desktop routing and IPC variables while retaining the user's Codex home. Objective preflight, worktree checkout and fingerprinting use the shipped libgit2 binding so those operations do not invoke external Git hooks or filters before the sandbox.
