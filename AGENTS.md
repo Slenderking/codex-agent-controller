@@ -1,5 +1,7 @@
 # Codex Agent Controller — engineering instructions
 
+The [CodexMonitor guide](docs/codexmonitor-agent-guide.md) applies to the imported source. Follow the controller requirements below when they differ.
+
 ## Goal
 Build a local-first Windows desktop application for persistent, unattended Codex development. The operator selects a repository, defines an objective and acceptance criteria, starts the agent, and can monitor, pause, stop, and resume work. Reuse mature upstream software rather than creating a second Codex client.
 

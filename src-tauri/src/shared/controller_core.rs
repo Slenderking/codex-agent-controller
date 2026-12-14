@@ -1,0 +1,1184 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{interval, timeout, MissedTickBehavior};
+
+use crate::backend::app_server::{spawn_workspace_session, WorkspaceSession};
+use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
+use crate::codex::{args::parse_codex_args, home::resolve_default_codex_home};
+use crate::types::{WorkspaceEntry, WorkspaceKind};
+
+use super::controller_repo;
+use super::controller_store::{CheckEvidence, RunIntent, RunPhase, RunRecord, RunSpec, RunStore};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_RETRIES: u8 = 5;
+const MAX_REPAIRS: u8 = 1;
+const USAGE_WAIT_SECONDS: i64 = 120;
+const RUN_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
+
+#[derive(Clone)]
+pub(crate) struct Launch {
+    pub bin: Option<String>,
+    pub args: Option<String>,
+}
+
+pub(crate) enum RunCommand {
+    Start(WorkspaceEntry, RunSpec, Launch),
+    Pause,
+    Stop,
+    Resume(Launch),
+    Quit,
+}
+
+#[derive(Clone)]
+pub(crate) struct ControllerHandle {
+    commands: mpsc::Sender<(RunCommand, oneshot::Sender<Result<(), String>>)>,
+    view: watch::Receiver<Option<RunRecord>>,
+}
+
+impl ControllerHandle {
+    pub(crate) fn spawn(root: PathBuf, launch: Launch) -> Result<Self, String> {
+        let store = RunStore::open(root)?;
+        let run = store.load()?;
+        let (commands, inbox) = mpsc::channel(8);
+        let (publish, view) = watch::channel(run.clone());
+        let (events, notices) = mpsc::channel(128);
+        let controller = Controller {
+            run,
+            store,
+            launch,
+            publish,
+            events,
+            connection: 0,
+            server: None,
+            verification: None,
+        };
+        tauri::async_runtime::spawn(controller.serve(inbox, notices));
+        Ok(Self { commands, view })
+    }
+
+    pub(crate) fn state(&self) -> Option<RunRecord> {
+        self.view.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<RunRecord>> {
+        self.view.clone()
+    }
+
+    pub(crate) fn owns_thread(&self, id: &str) -> bool {
+        self.view
+            .borrow()
+            .as_ref()
+            .is_some_and(|run| !run.terminal() && run.thread_id.as_deref() == Some(id))
+    }
+
+    pub(crate) async fn command(&self, command: RunCommand) -> Result<(), String> {
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send((command, reply))
+            .await
+            .map_err(|_| "The controller stopped.")?;
+        result.await.map_err(|_| "The controller stopped.")?
+    }
+}
+
+#[derive(Clone)]
+struct ControllerEvents(mpsc::Sender<(u64, Notice)>, u64);
+
+enum Notice {
+    TurnStarted {
+        thread: String,
+        id: String,
+    },
+    TurnEnded {
+        thread: String,
+        id: String,
+        status: String,
+        quota: bool,
+    },
+    Activity(&'static str),
+    Interaction,
+    AccountChanged,
+    Verification(u64, Result<CheckEvidence, String>),
+}
+
+impl EventSink for ControllerEvents {
+    fn emit_app_server_event(&self, event: AppServerEvent) {
+        let message = event.message;
+        let method = message.get("method").and_then(Value::as_str);
+        let turn = message.pointer("/params/turn");
+        let turn_id = turn.and_then(|turn| turn.get("id")).and_then(Value::as_str);
+        let thread_id = message.pointer("/params/threadId").and_then(Value::as_str);
+        let notice = match method {
+            Some(_) if message.get("id").is_some() => Notice::Interaction,
+            Some("account/updated") => Notice::AccountChanged,
+            Some("turn/started") => {
+                let (Some(thread), Some(id)) = (thread_id, turn_id) else {
+                    return;
+                };
+                Notice::TurnStarted {
+                    thread: thread.to_owned(),
+                    id: id.to_owned(),
+                }
+            }
+            Some("turn/completed") => {
+                let (Some(thread), Some(id)) = (thread_id, turn_id) else {
+                    return;
+                };
+                let status = message
+                    .pointer("/params/turn/status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let quota = message
+                    .pointer("/params/turn/error/codexErrorInfo")
+                    .and_then(Value::as_str)
+                    == Some("usageLimitExceeded");
+                Notice::TurnEnded {
+                    thread: thread.to_owned(),
+                    id: id.to_owned(),
+                    status: status.to_owned(),
+                    quota,
+                }
+            }
+            Some("item/started") => {
+                let text = match message.pointer("/params/item/type").and_then(Value::as_str) {
+                    Some("commandExecution") => "Codex is running a command.",
+                    Some("fileChange") => "Codex is editing the worktree.",
+                    Some("mcpToolCall") => "Codex is waiting on a tool.",
+                    _ => return,
+                };
+                Notice::Activity(text)
+            }
+            _ => return,
+        };
+        if matches!(notice, Notice::Activity(_)) {
+            let _ = self.0.try_send((self.1, notice));
+        } else if let Err(mpsc::error::TrySendError::Full(notice)) =
+            self.0.try_send((self.1, notice))
+        {
+            let sender = self.0.clone();
+            tokio::spawn(async move {
+                let _ = sender.send(notice).await;
+            });
+        }
+    }
+
+    fn emit_terminal_output(&self, _: TerminalOutput) {}
+    fn emit_terminal_exit(&self, _: TerminalExit) {}
+}
+
+struct Controller {
+    run: Option<RunRecord>,
+    store: RunStore,
+    launch: Launch,
+    publish: watch::Sender<Option<RunRecord>>,
+    events: mpsc::Sender<(u64, Notice)>,
+    connection: u64,
+    server: Option<Arc<WorkspaceSession>>,
+    verification: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+impl Controller {
+    async fn serve(
+        mut self,
+        mut commands: mpsc::Receiver<(RunCommand, oneshot::Sender<Result<(), String>>)>,
+        mut notices: mpsc::Receiver<(u64, Notice)>,
+    ) {
+        let mut pulse = interval(Duration::from_secs(5));
+        pulse.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    let Some((command, reply)) = command else { break };
+                    let quit = matches!(command, RunCommand::Quit);
+                    let result = self.apply(command).await;
+                    let _ = reply.send(result);
+                    if quit { break; }
+                }
+                Some((connection, notice)) = notices.recv() => {
+                    if connection != self.connection { continue; }
+                    if let Err(error) = self.notice(notice).await { self.block(error).await; }
+                }
+                _ = pulse.tick() => self.tick().await,
+            }
+        }
+        self.disconnect().await;
+    }
+
+    fn run(&self) -> Result<&RunRecord, String> {
+        self.run
+            .as_ref()
+            .ok_or_else(|| "No controller run exists.".into())
+    }
+
+    fn save(&mut self, apply: impl FnOnce(&mut RunRecord)) -> Result<(), String> {
+        let mut candidate = self.run()?.clone();
+        apply(&mut candidate);
+        self.store.save(&candidate)?;
+        self.run = Some(candidate.clone());
+        self.publish.send_replace(Some(candidate));
+        Ok(())
+    }
+
+    async fn apply(&mut self, command: RunCommand) -> Result<(), String> {
+        match command {
+            RunCommand::Start(entry, spec, launch) => {
+                if self.run.as_ref().is_some_and(|run| !run.terminal()) {
+                    return Err("Stop the existing run before starting a new objective.".into());
+                }
+                if let Some(previous) = &self.run {
+                    self.store.archive(previous)?;
+                }
+                spec.validate()?;
+                let path = PathBuf::from(entry.path);
+                let (repo, base) =
+                    tokio::task::spawn_blocking(move || controller_repo::preflight(&path))
+                        .await
+                        .map_err(|_| "Repository inspection stopped.")??;
+                let id = uuid::Uuid::new_v4().to_string();
+                let worktree = controller_repo::worktree_path(&repo, &id).ok_or(
+                    "Select a repository with a parent directory for the isolated worktree.",
+                )?;
+                let run = RunRecord {
+                    version: 1,
+                    worktree,
+                    id,
+                    workspace_id: entry.id,
+                    repo,
+                    spec,
+                    base,
+                    intent: RunIntent::Running,
+                    phase: RunPhase::Preparing,
+                    generation: 1,
+                    thread_id: None,
+                    turn_id: None,
+                    tokens_used: 0,
+                    next_retry_at: None,
+                    retries: 0,
+                    repairs: 0,
+                    deadline: now() + RUN_LIFETIME_SECONDS,
+                    detail: "Preparing an isolated worktree.".into(),
+                    evidence: None,
+                    pending: Some("createWorktree".into()),
+                    owner: None,
+                };
+                self.store.save(&run)?;
+                self.run = Some(run.clone());
+                self.publish.send_replace(Some(run));
+                self.launch = launch;
+                let record = self.run()?.clone();
+                let result = tokio::task::spawn_blocking(move || controller_repo::create(&record))
+                    .await
+                    .map_err(|_| "Worktree creation stopped.")?;
+                if let Err(error) = result {
+                    self.block(error.clone()).await;
+                    return Err(error);
+                }
+                self.save(|run| run.pending = None)
+            }
+            RunCommand::Pause | RunCommand::Stop | RunCommand::Quit => {
+                let stop = matches!(command, RunCommand::Stop);
+                if self.run.as_ref().is_none_or(RunRecord::terminal) {
+                    return Ok(());
+                }
+                let saved = self.save(|run| {
+                    run.intent = if stop {
+                        RunIntent::Stopped
+                    } else {
+                        RunIntent::Paused
+                    };
+                    run.phase = if stop {
+                        RunPhase::Stopped
+                    } else {
+                        RunPhase::Paused
+                    };
+                    run.generation += 1;
+                    run.next_retry_at = None;
+                    run.detail = if stop {
+                        "Stopped. The worktree and thread were kept."
+                    } else {
+                        "Paused. The worktree and thread were kept."
+                    }
+                    .into();
+                });
+                self.quiesce().await;
+                saved
+            }
+            RunCommand::Resume(launch) => {
+                let run = self.run()?;
+                if run.terminal() || run.intent == RunIntent::Running {
+                    return Err("This run cannot be resumed.".into());
+                }
+                if run.pending.is_some() || now() >= run.deadline {
+                    return Err("Review the interrupted operation or start a new run.".into());
+                }
+                self.launch = launch;
+                self.save(|run| {
+                    run.intent = RunIntent::Running;
+                    run.phase = RunPhase::Reconnecting;
+                    run.generation += 1;
+                    run.retries = 0;
+                    run.next_retry_at = None;
+                    run.detail = "Checking workspace, permissions and usage.".into();
+                })
+            }
+        }
+    }
+
+    async fn tick(&mut self) {
+        let Ok(run) = self.run() else { return };
+        if run.intent != RunIntent::Running
+            || run.terminal()
+            || run.next_retry_at.is_some_and(|time| now() < time)
+        {
+            return;
+        }
+        if now() >= run.deadline {
+            self.block("The 24-hour run deadline expired.".into()).await;
+            return;
+        }
+        if self.server.is_none() {
+            match self.attach().await {
+                Ok(()) => {}
+                Err(AttachError::Blocked(error)) => self.block(error).await,
+                Err(AttachError::Retry(error)) => self.retry(error).await,
+            }
+            return;
+        }
+        if let Err(error) = self.observe().await {
+            self.retry(error).await;
+        }
+    }
+
+    async fn attach(&mut self) -> Result<(), AttachError> {
+        let run = self.run().map_err(AttachError::Blocked)?.clone();
+        if run.pending.is_some() {
+            return Err(AttachError::Blocked("The previous operation lacked an acknowledgement. Review the saved worktree before starting again.".into()));
+        }
+        controller_repo::validate(&run).map_err(AttachError::Blocked)?;
+        let args = scoped_arguments(&self.launch).map_err(AttachError::Blocked)?;
+        let home = resolve_default_codex_home().ok_or_else(|| {
+            AttachError::Blocked("Cannot resolve the existing Codex home.".into())
+        })?;
+        let entry = WorkspaceEntry {
+            id: run.id.clone(),
+            name: "Controller run".into(),
+            path: crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()),
+            parent_id: None,
+            kind: WorkspaceKind::Worktree,
+            settings: Default::default(),
+            worktree: None,
+        };
+        self.connection = self.connection.wrapping_add(1);
+        let server = spawn_workspace_session(
+            entry,
+            self.launch.bin.clone(),
+            Some(args),
+            Some(home.clone()),
+            env!("CARGO_PKG_VERSION").into(),
+            ControllerEvents(self.events.clone(), self.connection),
+        )
+        .await
+        .map_err(AttachError::Retry)?;
+        self.server = Some(server.clone());
+        let (owner, capacity) =
+            identity_and_capacity(&server, &home, self.launch.args.as_deref()).await?;
+        if run
+            .owner
+            .as_ref()
+            .is_some_and(|previous| previous != &owner)
+        {
+            return Err(AttachError::Blocked(
+                "The Codex account, workspace or profile changed.".into(),
+            ));
+        }
+        if run.owner.is_none() {
+            self.save(|run| run.owner = Some(owner))
+                .map_err(AttachError::Blocked)?;
+        }
+        if !capacity {
+            self.wait_for_usage().await.map_err(AttachError::Blocked)?;
+            return Ok(());
+        }
+        let mut params = thread_params(&run);
+        let config = rpc(
+            &server,
+            "config/read",
+            json!({
+                "cwd": params["cwd"], "includeLayers": false
+            }),
+        )
+        .await
+        .map_err(AttachError::Blocked)?;
+        if config
+            .pointer("/config/sandboxMode")
+            .and_then(Value::as_str)
+            == Some("read-only")
+        {
+            return Err(AttachError::Blocked(
+                "The selected Codex profile is configured for read-only access.".into(),
+            ));
+        }
+        let disabled_servers: serde_json::Map<String, Value> = config
+            .pointer("/config/mcp_servers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|servers| servers.keys())
+            .map(|name| (name.clone(), json!({"enabled": false})))
+            .collect();
+        params["config"] = json!({"mcp_servers": disabled_servers});
+        if let Some(thread) = run.thread_id.as_deref() {
+            let previous = rpc(
+                &server,
+                "thread/read",
+                json!({"threadId": thread, "includeTurns": true}),
+            )
+            .await
+            .map_err(AttachError::Retry)?;
+            assert_cwd(&run.worktree, &previous["thread"]["cwd"]).map_err(AttachError::Blocked)?;
+            let goal = rpc(&server, "thread/goal/get", json!({"threadId": thread}))
+                .await
+                .map_err(AttachError::Retry)?;
+            let status = goal.pointer("/goal/status").and_then(Value::as_str);
+            match status {
+                Some("active") => {
+                    goal_status(&server, thread, "paused", "automatic")
+                        .await
+                        .map_err(AttachError::Retry)?;
+                }
+                Some("complete" | "usageLimited" | "paused") => {}
+                _ => {
+                    return Err(AttachError::Blocked(
+                        "The saved goal is missing, blocked or out of budget.".into(),
+                    ))
+                }
+            }
+            params["threadId"] = json!(thread);
+            let resumed = rpc(&server, "thread/resume", params)
+                .await
+                .map_err(AttachError::Retry)?;
+            assert_scope(&run.worktree, &resumed).map_err(AttachError::Blocked)?;
+            confirm_mcp_scope(&server, thread)
+                .await
+                .map_err(AttachError::Blocked)?;
+            if status != Some("complete") {
+                goal_status(&server, thread, "active", "user")
+                    .await
+                    .map_err(AttachError::Retry)?;
+            }
+        } else {
+            self.save(|run| run.pending = Some("createThread".into()))
+                .map_err(AttachError::Blocked)?;
+            let result = rpc(&server, "thread/start", params)
+                .await
+                .map_err(AttachError::Blocked)?;
+            assert_scope(&run.worktree, &result).map_err(AttachError::Blocked)?;
+            let thread = result
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AttachError::Blocked("Codex did not return a thread ID.".into()))?
+                .to_owned();
+            confirm_mcp_scope(&server, &thread)
+                .await
+                .map_err(AttachError::Blocked)?;
+            self.save(|run| {
+                run.thread_id = Some(thread.clone());
+                run.pending = Some("createGoal".into());
+            })
+            .map_err(AttachError::Blocked)?;
+            rpc(
+                &server,
+                "thread/goal/set",
+                json!({
+                    "threadId": thread, "origin": "user", "objective": run.spec.goal(),
+                    "status": "paused", "tokenBudget": run.spec.token_budget,
+                }),
+            )
+            .await
+            .map_err(AttachError::Blocked)?;
+            self.save(|run| run.pending = None)
+                .map_err(AttachError::Blocked)?;
+            goal_status(&server, &thread, "active", "user")
+                .await
+                .map_err(AttachError::Retry)?;
+        }
+        self.save(|run| {
+            run.phase = RunPhase::Running;
+            run.turn_id = None;
+            run.next_retry_at = None;
+            run.detail = "Codex is working toward the objective.".into();
+        })
+        .map_err(AttachError::Blocked)
+    }
+
+    async fn observe(&mut self) -> Result<(), String> {
+        let run = self.run()?.clone();
+        let Some(thread) = run.thread_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(server) = self.server.clone() else {
+            return Ok(());
+        };
+        if !matches!(server.child.lock().await.try_wait(), Ok(None)) {
+            return Err("The Codex child process exited.".into());
+        }
+        if self.verification.is_some() {
+            return Ok(());
+        }
+        let result = rpc(&server, "thread/goal/get", json!({"threadId": thread})).await?;
+        let goal = &result["goal"];
+        let tokens = goal["tokensUsed"].as_u64().unwrap_or(run.tokens_used);
+        if tokens != run.tokens_used {
+            self.save(|run| run.tokens_used = tokens)?;
+        }
+        match goal["status"].as_str() {
+            Some("active") => {}
+            Some("complete") if run.turn_id.is_none() => {
+                let info = rpc(
+                    &server,
+                    "thread/read",
+                    json!({"threadId": thread, "includeTurns": true}),
+                )
+                .await?;
+                if info.pointer("/thread/status/type").and_then(Value::as_str) == Some("active")
+                    || info
+                        .pointer("/thread/turns")
+                        .and_then(Value::as_array)
+                        .and_then(|turns| turns.last())
+                        .and_then(|turn| turn["status"].as_str())
+                        == Some("inProgress")
+                {
+                    return Ok(());
+                }
+                self.save(|run| {
+                    run.phase = RunPhase::Verifying;
+                    run.detail = "Running the verification command in the worktree sandbox.".into();
+                })?;
+                let events = self.events.clone();
+                let connection = self.connection;
+                self.verification = Some(tokio::spawn(async move {
+                    let generation = run.generation;
+                    let result = verify(&server, &run).await;
+                    let _ = events
+                        .send((connection, Notice::Verification(generation, result)))
+                        .await;
+                }));
+            }
+            Some("complete") => {}
+            Some("usageLimited") => self.wait_for_usage().await?,
+            _ => {
+                self.block("The native goal paused, blocked or exhausted its run budget.".into())
+                    .await
+            }
+        }
+        Ok(())
+    }
+
+    async fn notice(&mut self, notice: Notice) -> Result<(), String> {
+        let Ok(run) = self.run() else { return Ok(()) };
+        if run.intent != RunIntent::Running || self.server.is_none() || run.terminal() {
+            return Ok(());
+        }
+        match notice {
+            Notice::TurnStarted { thread, id } if run.thread_id.as_deref() == Some(thread.as_str()) => self.save(|run| {
+                run.turn_id = Some(id);
+                run.detail = "Codex started a goal turn.".into();
+            })?,
+            Notice::TurnEnded { thread, id, status, quota }
+                if run.thread_id.as_deref() == Some(thread.as_str())
+                    && run.turn_id.as_deref().is_none_or(|active| active == id) => {
+                self.save(|run| run.turn_id = None)?;
+                if quota {
+                    self.wait_for_usage().await?;
+                } else if status == "failed" {
+                    self.retry("The Codex turn failed.".into()).await;
+                } else if status == "interrupted" {
+                    self.block("The Codex turn was interrupted.".into()).await;
+                }
+            }
+            Notice::Activity(detail) => {
+                let mut status = run.clone();
+                status.detail = detail.into();
+                self.publish.send_replace(Some(status));
+            }
+            Notice::AccountChanged => {
+                let owner = run.owner.clone();
+                let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
+                let server = self.server.clone().ok_or("Codex session closed.")?;
+                match identity_and_capacity(&server, &home, self.launch.args.as_deref()).await {
+                    Ok((current, true)) if owner.as_ref() == Some(&current) => {}
+                    Ok((current, false)) if owner.as_ref() == Some(&current) => self.wait_for_usage().await?,
+                    _ => self.block("The authenticated Codex workspace must be verified before continuing.".into()).await,
+                }
+            }
+            Notice::Interaction => self.block("Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
+            Notice::Verification(generation, evidence) if run.generation == generation => {
+                self.verification.take();
+                self.finish_check(evidence?).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn finish_check(&mut self, evidence: CheckEvidence) -> Result<(), String> {
+        let run = self.run()?.clone();
+        if evidence.exit_code == 0 {
+            self.save(|run| {
+                run.phase = RunPhase::Completed;
+                run.intent = RunIntent::Stopped;
+                run.evidence = Some(evidence);
+                run.detail = "The worktree passed the verification command.".into();
+            })?;
+            self.disconnect().await;
+            return Ok(());
+        }
+        let exit = evidence.exit_code;
+        let budget = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
+        self.save(|run| run.evidence = Some(evidence))?;
+        if run.repairs >= MAX_REPAIRS || budget < 1_000 {
+            return Err(format!(
+                "Verification failed with exit code {exit}. Review the preserved worktree."
+            ));
+        }
+        let server = self
+            .server
+            .as_ref()
+            .cloned()
+            .ok_or("The Codex session closed during verification.")?;
+        self.save(|run| {
+            run.repairs += 1;
+            run.pending = Some("repairGoal".into());
+            run.phase = RunPhase::Running;
+            run.detail =
+                format!("Verification exited with code {exit}. Codex has one repair attempt.");
+        })?;
+        rpc(&server, "thread/goal/set", json!({
+            "threadId": run.thread_id, "origin": "user", "status": "active",
+            "objective": format!("{}\n\nIndependent verification exited with code {exit}. Reproduce the failure, correct it and recheck the same acceptance criteria.", run.spec.goal()),
+        })).await?;
+        self.save(|run| run.pending = None)
+    }
+
+    async fn retry(&mut self, detail: String) {
+        self.quiesce().await;
+        let Ok(run) = self.run() else { return };
+        if run.pending.is_some() || run.retries >= MAX_RETRIES {
+            self.block(detail).await;
+            return;
+        }
+        let result = self.save(|run| {
+            run.retries += 1;
+            let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0] % 5);
+            run.next_retry_at = Some(now() + (10 << (run.retries - 1)) + jitter);
+            run.phase = RunPhase::Reconnecting;
+            run.detail = detail;
+        });
+        if let Err(error) = result {
+            self.block(error).await;
+        }
+    }
+
+    async fn wait_for_usage(&mut self) -> Result<(), String> {
+        self.save(|run| {
+            run.phase = RunPhase::WaitingForUsage;
+            run.next_retry_at = Some(now() + USAGE_WAIT_SECONDS);
+            run.detail = "Waiting for confirmed usage capacity in the same Codex workspace.".into();
+        })?;
+        self.disconnect().await;
+        Ok(())
+    }
+
+    async fn block(&mut self, detail: String) {
+        if self
+            .save(|run| {
+                run.intent = RunIntent::Paused;
+                run.phase = RunPhase::Blocked;
+                run.next_retry_at = None;
+                run.detail = detail;
+            })
+            .is_err()
+        {
+            if let Some(run) = &mut self.run {
+                run.intent = RunIntent::Paused;
+                run.phase = RunPhase::Blocked;
+                run.detail = "Checkpoint write failed. The run is detached.".into();
+                self.publish.send_replace(Some(run.clone()));
+            }
+        }
+        self.quiesce().await;
+    }
+
+    async fn quiesce(&mut self) {
+        if let (Some(server), Ok(run)) = (&self.server, self.run()) {
+            if let Some(thread) = run.thread_id.as_deref() {
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    goal_status(server, thread, "paused", "automatic"),
+                )
+                .await;
+                if let Some(turn) = run.turn_id.as_deref() {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        rpc(
+                            server,
+                            "turn/interrupt",
+                            json!({"threadId": thread, "turnId": turn}),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        self.disconnect().await;
+    }
+
+    async fn disconnect(&mut self) {
+        if let Some(verification) = self.verification.take() {
+            verification.abort();
+        }
+        if let Some(server) = self.server.take() {
+            server.close_owned().await;
+        }
+    }
+}
+
+enum AttachError {
+    Blocked(String),
+    Retry(String),
+}
+
+pub(crate) async fn rpc(
+    server: &WorkspaceSession,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    timeout(RPC_TIMEOUT, server.request_result(method, params))
+        .await
+        .map_err(|_| format!("{method} did not respond."))?
+}
+
+async fn identity_and_capacity(
+    server: &WorkspaceSession,
+    home: &Path,
+    profile: Option<&str>,
+) -> Result<(String, bool), AttachError> {
+    let account = rpc(server, "account/read", json!({"refreshToken": false}))
+        .await
+        .map_err(AttachError::Retry)?;
+    if account.pointer("/account/type").and_then(Value::as_str) != Some("chatgpt") {
+        return Err(AttachError::Blocked(
+            "Sign in to the official Codex application with ChatGPT first.".into(),
+        ));
+    }
+    let sessions = rpc(server, "accountSession/list", json!({}))
+        .await
+        .map_err(AttachError::Blocked)?;
+    let active = sessions["activeSessionId"].as_str();
+    let session = sessions["sessions"]
+        .as_array()
+        .and_then(|sessions| {
+            sessions.iter().find(|session| {
+                session["sessionId"]
+                    .as_str()
+                    .is_some_and(|id| Some(id) == active)
+            })
+        })
+        .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex login.".into()))?;
+    let workspace = session["selectedWorkspaceAccountId"]
+        .as_str()
+        .ok_or_else(|| {
+            AttachError::Blocked("Cannot verify the selected ChatGPT workspace.".into())
+        })?;
+    let owner = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&json!([
+                active,
+                session["userId"],
+                workspace,
+                home,
+                profile,
+                "openai"
+            ]))
+            .map_err(|error| AttachError::Blocked(error.to_string()))?
+        )
+    );
+    let usage = rpc(server, "account/rateLimits/read", Value::Null)
+        .await
+        .map_err(AttachError::Retry)?;
+    let capacity = usage["ordinaryUsageAllowed"].as_bool() == Some(true)
+        && usage["accountId"].as_str() == Some(workspace);
+    Ok((owner, capacity))
+}
+
+fn scoped_arguments(launch: &Launch) -> Result<String, String> {
+    let mut args = parse_codex_args(launch.args.as_deref())?;
+    let safe_profile = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    match args.as_slice() {
+        [] => {}
+        [flag, name] if (flag == "-p" || flag == "--profile") && safe_profile(name) => {}
+        _ => return Err("Autonomous runs accept only a named profile in Codex arguments.".into()),
+    }
+    args.extend(
+        [
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "hooks",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "sandbox_workspace_write.network_access=false",
+            "-c",
+            "sandbox_workspace_write.writable_roots=[]",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    Ok(shell_words::join(args))
+}
+
+fn thread_params(run: &RunRecord) -> Value {
+    let cwd = crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy());
+    json!({
+        "cwd": cwd,
+        "runtimeWorkspaceRoots": [cwd],
+        "modelProvider": "openai",
+        "sandbox": "workspace-write",
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+    })
+}
+
+fn assert_cwd(expected: &Path, value: &Value) -> Result<(), String> {
+    let cwd = value
+        .as_str()
+        .and_then(|value| Path::new(value).canonicalize().ok());
+    if cwd.is_none() || cwd != expected.canonicalize().ok() {
+        return Err("Codex resolved a different worktree.".into());
+    }
+    Ok(())
+}
+
+fn assert_scope(cwd: &Path, result: &Value) -> Result<(), String> {
+    assert_cwd(cwd, &result["cwd"])?;
+    let sandbox = &result["sandbox"];
+    if result["modelProvider"] != "openai"
+        || result["approvalPolicy"] != "on-request"
+        || sandbox["type"] != "workspaceWrite"
+        || sandbox["networkAccess"].as_bool() != Some(false)
+        || sandbox["excludeTmpdirEnvVar"].as_bool() != Some(true)
+        || sandbox["excludeSlashTmp"].as_bool() != Some(true)
+        || result["approvalsReviewer"] != "user"
+        || !sandbox["writableRoots"]
+            .as_array()
+            .is_some_and(|roots| roots.iter().all(|root| assert_cwd(cwd, root).is_ok()))
+    {
+        return Err(
+            "Codex did not apply the requested repository-only approval and sandbox policy.".into(),
+        );
+    }
+    Ok(())
+}
+
+async fn confirm_mcp_scope(server: &WorkspaceSession, thread: &str) -> Result<(), String> {
+    let inventory = rpc(
+        server,
+        "mcpServerStatus/list",
+        json!({
+            "threadId": thread, "detail": "toolsAndAuthOnly", "limit": 100
+        }),
+    )
+    .await?;
+    if inventory["nextCursor"].is_null()
+        && inventory["data"].as_array().is_some_and(|servers| {
+            servers.iter().all(|server| {
+                server["runtimeStatus"] == "disabled"
+                    && server["tools"]
+                        .as_object()
+                        .is_some_and(serde_json::Map::is_empty)
+            })
+        })
+    {
+        Ok(())
+    } else {
+        Err("Codex did not disable external MCP tools for the repository-only run.".into())
+    }
+}
+
+async fn goal_status(
+    server: &WorkspaceSession,
+    thread: &str,
+    status: &str,
+    origin: &str,
+) -> Result<(), String> {
+    let result = rpc(
+        server,
+        "thread/goal/set",
+        json!({"threadId": thread, "status": status, "origin": origin}),
+    )
+    .await?;
+    if result.pointer("/goal/status").and_then(Value::as_str) != Some(status) {
+        return Err("Codex did not acknowledge the requested goal state.".into());
+    }
+    Ok(())
+}
+
+async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvidence, String> {
+    let before = controller_repo::fingerprint(run).await?;
+    let result = timeout(Duration::from_secs(185), server.request_result("command/exec", json!({
+        "command": run.spec.verification_command,
+        "cwd": crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()),
+        "processId": format!("verify-{}-{}", run.id, run.generation),
+        "timeoutMs": 180_000,
+        "sandboxPolicy": {
+            "type": "workspaceWrite", "writableRoots": [],
+            "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true
+        },
+    }))).await.map_err(|_| "The verification command did not finish in time.")??;
+    let after = controller_repo::fingerprint(run).await?;
+    if before != after {
+        return Err(
+            "The verification command changed the source tree. No result was accepted.".into(),
+        );
+    }
+    let exit_code = result["exitCode"]
+        .as_i64()
+        .ok_or("Codex did not report a verification exit code.")?;
+    Ok(CheckEvidence {
+        exit_code,
+        head: run.base.clone(),
+        fingerprint: after,
+        checked_at: now(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::git_core::run_git_command;
+
+    fn fixture_controller(root: PathBuf) -> (Controller, mpsc::Receiver<(u64, Notice)>) {
+        let store = RunStore::open(root).unwrap();
+        let run = store.load().unwrap();
+        let (publish, _) = watch::channel(run.clone());
+        let (events, rx) = mpsc::channel(16);
+        (
+            Controller {
+                run,
+                store,
+                launch: Launch {
+                    bin: None,
+                    args: None,
+                },
+                publish,
+                events,
+                connection: 1,
+                server: None,
+                verification: None,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn worktree_checkpoint_repair_and_verification_across_restart() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let root =
+                std::env::temp_dir().join(format!("controller-objective-{}", uuid::Uuid::new_v4()));
+            let repo = root.join("numeric project ü");
+            let private = root.join("local data");
+            std::fs::create_dir_all(&repo).unwrap();
+            run_git_command(&repo, &["init"]).await.unwrap();
+            std::fs::write(repo.join("value.txt"), "starting value\n").unwrap();
+            run_git_command(&repo, &["add", "value.txt"]).await.unwrap();
+            run_git_command(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "Fixture base",
+                ],
+            )
+            .await
+            .unwrap();
+            let mut entry = WorkspaceEntry {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                path: repo.to_string_lossy().into_owned(),
+                kind: WorkspaceKind::Main,
+                parent_id: None,
+                settings: Default::default(),
+                worktree: None,
+            };
+            let (mut original, _) = fixture_controller(private.clone());
+            let launch = original.launch.clone();
+            original
+                .apply(RunCommand::Start(
+                    entry.clone(),
+                    RunSpec {
+                        objective: "Finish the fixture".into(),
+                        criteria: "The fixture check succeeds".into(),
+                        verification_command: vec!["check-fixture".into()],
+                        token_budget: 5000,
+                    },
+                    launch,
+                ))
+                .await
+                .unwrap();
+            original
+                .save(|run| run.thread_id = Some("fixture-thread".into()))
+                .unwrap();
+            original.wait_for_usage().await.unwrap();
+            assert!(original.run().unwrap().next_retry_at.unwrap() > now());
+            drop(original);
+
+            let (mut restarted, mut notices) = fixture_controller(private);
+            assert_eq!(restarted.run().unwrap().phase, RunPhase::WaitingForUsage);
+            assert_eq!(
+                restarted.run().unwrap().thread_id.as_deref(),
+                Some("fixture-thread")
+            );
+            let worktree = restarted.run().unwrap().worktree.clone();
+            entry.path = worktree.to_string_lossy().into_owned();
+            let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../scripts/fixtures/controller-app-server.mjs");
+            let args = shell_words::join([script.to_string_lossy().into_owned()]);
+            restarted.server = Some(
+                spawn_workspace_session(
+                    entry,
+                    Some("node".into()),
+                    Some(args),
+                    None,
+                    "fixture".into(),
+                    ControllerEvents(restarted.events.clone(), 1),
+                )
+                .await
+                .unwrap(),
+            );
+            restarted
+                .save(|run| {
+                    run.phase = RunPhase::Running;
+                    run.next_retry_at = None;
+                })
+                .unwrap();
+            for attempt in 0..2 {
+                restarted.observe().await.unwrap();
+                assert_eq!(restarted.run().unwrap().phase, RunPhase::Verifying);
+                let (connection, notice) = timeout(Duration::from_secs(8), notices.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(connection, 1);
+                restarted.notice(notice).await.unwrap();
+                if attempt == 0 {
+                    assert_eq!(restarted.run().unwrap().repairs, 1);
+                    assert_eq!(
+                        restarted
+                            .run()
+                            .unwrap()
+                            .evidence
+                            .as_ref()
+                            .unwrap()
+                            .exit_code,
+                        1
+                    );
+                }
+            }
+            assert_eq!(restarted.run().unwrap().phase, RunPhase::Completed);
+            assert_eq!(
+                restarted
+                    .run()
+                    .unwrap()
+                    .evidence
+                    .as_ref()
+                    .unwrap()
+                    .exit_code,
+                0
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo.join("value.txt")).unwrap(),
+                "starting value\n"
+            );
+            assert!(worktree.join("value.txt").is_file());
+            drop(restarted);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn turn_end_distinguishes_quota_failure_from_success() {
+        let (tx, mut rx) = mpsc::channel(4);
+        ControllerEvents(tx, 7).emit_app_server_event(AppServerEvent {
+            workspace_id: "fixture".into(),
+            message: json!({"method": "turn/completed", "params": {
+                "threadId": "thread", "turn": {"id": "turn", "status": "failed",
+                "error": {"codexErrorInfo": "usageLimitExceeded"}}
+            }}),
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            (7, Notice::TurnEnded { quota: true, .. })
+        ));
+    }
+
+    #[test]
+    fn a_profile_argument_cannot_widen_run_permissions() {
+        let launch = |args: &str| Launch {
+            bin: None,
+            args: Some(args.to_owned()),
+        };
+        assert!(scoped_arguments(&launch("--profile work")).is_ok());
+        assert!(scoped_arguments(&launch("--profile work -c sandbox_mode=full-access")).is_err());
+        assert!(scoped_arguments(&launch("--dangerously-bypass-approvals-and-sandbox")).is_err());
+    }
+
+    #[test]
+    fn accepts_the_expected_workspace_policy_and_rejects_network_and_other_roots() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let mut result = json!({
+            "cwd": cwd,
+            "modelProvider": "openai",
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "sandbox": {
+                "type": "workspaceWrite", "writableRoots": [],
+                "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true
+            }
+        });
+        assert!(assert_scope(&cwd, &result).is_ok());
+        result["sandbox"]["networkAccess"] = json!(true);
+        assert!(assert_scope(&cwd, &result).is_err());
+        result["sandbox"]["networkAccess"] = json!(false);
+        result["sandbox"]["writableRoots"] = json!([cwd.join("another-root")]);
+        assert!(assert_scope(&cwd, &result).is_err());
+    }
+}

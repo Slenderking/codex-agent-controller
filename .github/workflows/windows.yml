@@ -1,0 +1,111 @@
+name: Windows
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Configure native prerequisites
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          if (!(Test-Path 'C:/Program Files/LLVM/bin/libclang.dll')) {
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          'LIBCLANG_PATH=C:/Program Files/LLVM/bin' >> $env:GITHUB_ENV
+          'C:/Program Files/LLVM/bin' >> $env:GITHUB_PATH
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: windows-x64-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test -- --maxWorkers=4
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build Windows installer
+        id: installer
+        run: npm run tauri:build:win -- --bundles nsis --target x86_64-pc-windows-msvc
+      - name: Smoke test installed build
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter '*-setup.exe'
+          if (@($bundle).Count -ne 1) { throw 'Expected one NSIS setup executable' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'Controller Smoke'
+          $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP 'controller-smoke-codex'
+          New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
+          $setup = Start-Process -FilePath $bundle.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0) { throw "Installer exit code $($setup.ExitCode)" }
+          $exe = Join-Path $installDir 'codex-monitor.exe'
+          $watchdog = Start-Process -FilePath $exe -ArgumentList '--watchdog' -PassThru -WindowStyle Hidden
+          function Wait-ControllerWindow([int]$previousPid) {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 500
+              if ($watchdog.HasExited) { throw "Watchdog exited with code $($watchdog.ExitCode)" }
+              $found = Get-Process -Name codex-monitor -ErrorAction SilentlyContinue |
+                Where-Object { $_.Id -ne $watchdog.Id -and $_.Id -ne $previousPid -and $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 } |
+                Select-Object -First 1
+              if ($found) { return $found }
+            } while ((Get-Date) -lt $deadline)
+            throw 'Application did not create its main window'
+          }
+          try {
+            $first = Wait-ControllerWindow 0
+            Stop-Process -Id $first.Id -Force
+            $app = Wait-ControllerWindow $first.Id
+            'The watchdog relaunched the application after forced process exit.'
+            # Keep a process handle after WM_CLOSE. The watchdog owns the
+            # child handle and reports the child's exit status.
+            $null = $app.Handle
+            if (!$app.CloseMainWindow()) {
+              throw 'Could not send Close to the application window'
+            }
+            if (!$app.WaitForExit(15000)) {
+              throw 'The application process still ran after Close'
+            }
+            if (!$watchdog.WaitForExit(15000) -or $watchdog.ExitCode -ne 0) {
+              throw 'The watchdog did not exit after an intentional Quit'
+            }
+          } finally {
+            if (!$watchdog.HasExited) { Stop-Process -InputObject $watchdog -Force }
+            Get-Process -Name codex-monitor -ErrorAction SilentlyContinue |
+              Where-Object Path -eq $exe |
+              Stop-Process -Force
+          }
+          $uninstall = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exit code $($uninstall.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.installer.outcome == 'success'
+        with:
+          name: codex-agent-controller-windows-x64
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

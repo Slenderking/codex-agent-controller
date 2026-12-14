@@ -1,0 +1,243 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RunIntent {
+    Running,
+    Paused,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RunPhase {
+    Preparing,
+    Running,
+    WaitingForUsage,
+    Reconnecting,
+    Verifying,
+    Paused,
+    Stopped,
+    Completed,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunSpec {
+    pub objective: String,
+    pub criteria: String,
+    pub verification_command: Vec<String>,
+    pub token_budget: u32,
+}
+
+impl RunSpec {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.objective.trim().is_empty()
+            || self.criteria.trim().is_empty()
+            || self.goal().len() > 3800
+        {
+            return Err(
+                "Enter an objective and criteria. The combined goal and verification command must fit in 3,800 UTF-8 bytes.".into(),
+            );
+        }
+        if !(1_000..=5_000_000).contains(&self.token_budget) {
+            return Err("Choose a budget between 1,000 and 5,000,000 tokens.".into());
+        }
+        if self.verification_command.is_empty()
+            || self.verification_command.len() > 64
+            || self.verification_command[0].trim().is_empty()
+            || self
+                .verification_command
+                .iter()
+                .any(|arg| arg.contains('\0') || arg.len() > 4096)
+        {
+            return Err("Supply a verification executable and up to 63 arguments.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn goal(&self) -> String {
+        format!(
+            "{}\n\nAcceptance criteria\n{}\n\nVerification command (JSON argument array)\n{}\n\nWork in the supplied worktree. Leave edits for review. Run verification and mark the goal complete only when the criteria are met. Do not commit, push or open pull requests.",
+            self.objective.trim(),
+            self.criteria.trim(),
+            serde_json::json!(&self.verification_command),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckEvidence {
+    pub exit_code: i64,
+    pub head: String,
+    pub fingerprint: String,
+    pub checked_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunRecord {
+    pub version: u8,
+    pub id: String,
+    pub workspace_id: String,
+    pub repo: PathBuf,
+    pub worktree: PathBuf,
+    pub base: String,
+    pub spec: RunSpec,
+    pub intent: RunIntent,
+    pub phase: RunPhase,
+    pub generation: u64,
+    pub thread_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub tokens_used: u64,
+    pub next_retry_at: Option<i64>,
+    pub retries: u8,
+    pub repairs: u8,
+    pub deadline: i64,
+    pub detail: String,
+    pub evidence: Option<CheckEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+    // Opaque digest of app-server account, workspace and launch context.
+    pub owner: Option<String>,
+}
+
+impl RunRecord {
+    pub(crate) fn terminal(&self) -> bool {
+        matches!(self.phase, RunPhase::Completed | RunPhase::Stopped)
+    }
+}
+
+pub(crate) struct RunStore {
+    root: PathBuf,
+    _lock: File,
+}
+
+impl RunStore {
+    pub(crate) fn open(root: PathBuf) -> Result<Self, String> {
+        if !root.is_absolute() {
+            return Err("An absolute private application data directory is required.".into());
+        }
+        fs::create_dir_all(&root).map_err(storage_error)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("controller.lock"))
+            .map_err(storage_error)?;
+        lock.try_lock()
+            .map_err(|_| "Another controller instance owns the run store.".to_string())?;
+        Ok(Self { root, _lock: lock })
+    }
+
+    pub(crate) fn load(&self) -> Result<Option<RunRecord>, String> {
+        let active = self.root.join("active.json");
+        let bytes = match fs::read(&active) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.root.join("previous.json").exists() {
+                    return Err("The active checkpoint is missing. Inspect the previous checkpoint before recovery.".into());
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(storage_error(error)),
+        };
+        let run: RunRecord = serde_json::from_slice(&bytes)
+            .map_err(|_| "The active checkpoint is invalid.".to_string())?;
+        if run.version != 1
+            || uuid::Uuid::parse_str(&run.id).is_err()
+            || super::controller_repo::worktree_path(&run.repo, &run.id).as_ref()
+                != Some(&run.worktree)
+            || !run.repo.is_absolute()
+        {
+            return Err("The active checkpoint does not describe a supported local run.".into());
+        }
+        run.spec.validate()?;
+        Ok(Some(run))
+    }
+
+    pub(crate) fn save(&self, run: &RunRecord) -> Result<(), String> {
+        let active = self.root.join("active.json");
+        let bytes = serde_json::to_vec(run).map_err(|error| error.to_string())?;
+        match fs::read(&active) {
+            Ok(previous) => replace(&self.root, &self.root.join("previous.json"), &previous)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+        replace(&self.root, &active, &bytes)
+    }
+
+    pub(crate) fn archive(&self, run: &RunRecord) -> Result<(), String> {
+        let archive = self.root.join("runs");
+        fs::create_dir_all(&archive).map_err(storage_error)?;
+        let bytes = serde_json::to_vec(run).map_err(|error| error.to_string())?;
+        replace(&archive, &archive.join(format!("{}.json", run.id)), &bytes)
+    }
+}
+
+fn replace(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(storage_error)
+}
+
+fn storage_error(error: std::io::Error) -> String {
+    format!("Controller checkpoint I/O failed ({:?}).", error.kind())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goal_includes_the_exact_verification_arguments() {
+        let spec = RunSpec {
+            objective: "Fix the check".into(),
+            criteria: "The test succeeds".into(),
+            verification_command: vec!["node.exe".into(), "scripts/check file.mjs".into()],
+            token_budget: 5000,
+        };
+        assert!(spec.validate().is_ok());
+        assert!(spec
+            .goal()
+            .contains(r#"["node.exe","scripts/check file.mjs"]"#));
+    }
+
+    #[test]
+    fn lock_is_released_and_partial_data_is_never_loaded() {
+        let root = std::env::temp_dir().join(format!("controller-test-{}", uuid::Uuid::new_v4()));
+        let store = RunStore::open(root.clone()).unwrap();
+        assert!(RunStore::open(root.clone()).is_err());
+        assert!(store.load().unwrap().is_none());
+        fs::write(root.join("partial.tmp"), b"{").unwrap();
+        assert!(store.load().unwrap().is_none());
+        fs::write(root.join("previous.json"), b"{}").unwrap();
+        assert!(store.load().is_err());
+        fs::write(root.join("active.json"), b"{").unwrap();
+        assert!(store.load().is_err());
+        drop(store);
+        assert!(RunStore::open(root.clone()).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
