@@ -49,7 +49,7 @@ tauri-plugin-window-state = "2"
 cpal = "0.15"
 whisper-rs = "0.12"
 sha2 = "0.10"
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 portable-pty = "0.8"
 
 [target."cfg(target_os = \"macos\")".dependencies]

@@ -64,6 +64,9 @@ jobs:
           New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
           $setup = Start-Process -FilePath $bundle.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru -WindowStyle Hidden
           if ($setup.ExitCode -ne 0) { throw "Installer exit code $($setup.ExitCode)" }
+          if (!(Test-Path -LiteralPath (Join-Path $installDir 'licenses/zip.txt') -PathType Leaf)) {
+            throw 'The ZIP library license is missing from the installed bundle'
+          }
           $exe = Join-Path $installDir 'codex-monitor.exe'
           $watchdog = Start-Process -FilePath $exe -ArgumentList '--watchdog' -PassThru -WindowStyle Hidden
           function Wait-ControllerWindow([int]$previousPid) {
