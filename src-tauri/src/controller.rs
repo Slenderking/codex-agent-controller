@@ -162,7 +162,9 @@ pub(crate) async fn controller_group_projects(
     if queue_owner(&server, &launch).await? != owner {
         return Err("The workspace changed during discovery. Scan again.".into());
     }
-    let groups = recovery_batch::group_assets(assets);
+    let groups = tokio::task::spawn_blocking(move || recovery_batch::group_assets(assets))
+        .await
+        .map_err(|_| "Project grouping stopped.")?;
     *controller.grouped.lock().await = Some((owner, groups.clone()));
     Ok(GroupCatalog { groups, errors })
 }

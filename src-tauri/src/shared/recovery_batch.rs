@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -104,7 +104,22 @@ pub(crate) fn group_assets(assets: Vec<LocatedAsset>) -> Vec<ProjectGroup> {
                 group.histories.push(history.clone());
             }
         } else {
-            let key = project_key(&history.asset.name);
+            let key = if lower_name.starts_with("rollout-") && lower_name.ends_with(".jsonl") {
+                if history.source.kind == project_catalog::SourceKind::Local {
+                    local_rollout_project(&history).unwrap_or_default()
+                } else {
+                    history
+                        .asset
+                        .reference
+                        .rsplit('/')
+                        .skip(1)
+                        .map(project_key)
+                        .find(|key| groups.contains_key(key))
+                        .unwrap_or_default()
+                }
+            } else {
+                project_key(&history.asset.name)
+            };
             if let Some(group) = groups.get_mut(&key) {
                 group.histories.push(history);
             }
@@ -123,6 +138,16 @@ pub(crate) fn group_assets(assets: Vec<LocatedAsset>) -> Vec<ProjectGroup> {
             group
         })
         .collect()
+}
+
+fn local_rollout_project(history: &LocatedAsset) -> Option<String> {
+    let path = project_catalog::safe_local(&history.source, &history.asset.reference).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(16_384));
+    let mut first = String::new();
+    reader.read_line(&mut first).ok()?;
+    let meta = serde_json::from_str::<serde_json::Value>(&first).ok()?;
+    super::recovery_history::rollout_project(&meta)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

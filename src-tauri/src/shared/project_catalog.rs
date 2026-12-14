@@ -470,7 +470,7 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                     "lsjson",
                     &source.location,
                     "--max-depth",
-                    "3",
+                    "4",
                     "--files-only",
                     "--include",
                     "*.zip",
@@ -623,7 +623,7 @@ fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
             }
             let Ok(kind) = item.file_type() else { continue };
             if kind.is_dir()
-                && depth < 2
+                && depth < 4
                 && !["node_modules", "target", "dist", "vendor"].contains(&name.as_str())
             {
                 pending.push((path, depth + 1));

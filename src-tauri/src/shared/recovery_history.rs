@@ -12,6 +12,22 @@ use super::recovery_batch::{project_key, ProjectGroup};
 const CHUNK_BYTES: usize = 24_000;
 const MAX_CHUNKS: usize = 32;
 
+pub(super) fn rollout_project(value: &Value) -> Option<String> {
+    if value["type"] != "session_meta" {
+        return None;
+    }
+    let payload = &value["payload"];
+    let name = payload
+        .pointer("/git/repository_url")
+        .and_then(Value::as_str)
+        .and_then(|url| url.rsplit(['/', ':']).next())
+        .map(|part| part.trim_end_matches(".git"))
+        .filter(|part| !part.is_empty())
+        .or_else(|| payload["cwd"].as_str())?;
+    let key = project_key(name);
+    (!key.is_empty()).then_some(key)
+}
+
 #[derive(Default)]
 struct History {
     chunks: Vec<String>,
@@ -128,7 +144,17 @@ impl History {
             entries.push(&entry["message"]);
             node = entry["parent"].as_str();
         }
-        self.add("conversation title", title)?;
+        let updated = value["update_time"]
+            .as_f64()
+            .and_then(|time| chrono::DateTime::from_timestamp(time as i64, 0));
+        if let Some(updated) = updated {
+            self.add(
+                "conversation title",
+                &format!("{title} · Updated {}", updated.to_rfc3339()),
+            )?;
+        } else {
+            self.add("conversation title", title)?;
+        }
         for message in entries.into_iter().rev() {
             if let Some(role @ ("user" | "assistant")) = message["author"]["role"].as_str() {
                 for part in message["content"]["parts"].as_array().into_iter().flatten() {
@@ -182,13 +208,23 @@ fn read_history(
     let mut reader = BufReader::new(reader.take(HISTORY_BYTES + 1));
     if title.ends_with(".jsonl") {
         let mut line = Vec::new();
+        let mut related = scoped;
         while reader
             .read_until(b'\n', &mut line)
             .map_err(|_| "Cannot read the Codex transcript.")?
             > 0
         {
             if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                history.codex_record(&value)?;
+                if let Some(key) = rollout_project(&value) {
+                    related = key == project;
+                    if related {
+                        if let Some(time) = value["timestamp"].as_str() {
+                            history.add("Codex session time", time)?;
+                        }
+                    }
+                } else if related {
+                    history.codex_record(&value)?;
+                }
             }
             line.clear();
         }
@@ -318,6 +354,29 @@ mod tests {
             text.contains("finish the editor") && text.contains("search field is still broken")
         );
         assert!(!text.contains("unrelated private") && !text.contains("abandoned branch"));
+    }
+
+    #[test]
+    fn routes_a_standard_codex_rollout_by_its_recorded_working_directory() {
+        let body = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"C:/projects/atlas\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"role\":\"user\",\"content\":[{\"text\":\"Finish the import dialog.\"}]}}\n",
+        );
+        let mut history = History::default();
+        let name = "rollout-2026-12-15.jsonl";
+        add_bytes(
+            &mut history,
+            "another-project",
+            name,
+            body.as_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(history.chunks.is_empty());
+        add_bytes(&mut history, "atlas", name, body.as_bytes().to_vec()).unwrap();
+        assert!(history
+            .chunks
+            .join("")
+            .contains("Finish the import dialog."));
     }
 
     #[test]
