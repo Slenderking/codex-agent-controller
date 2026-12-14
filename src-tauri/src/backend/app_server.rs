@@ -419,8 +419,8 @@ pub(crate) struct RequestContext {
 fn build_initialize_params(client_version: &str) -> Value {
     json!({
         "clientInfo": {
-            "name": "codex_monitor",
-            "title": "Codex Monitor",
+            "name": "codex_agent_controller",
+            "title": "Codex Agent Controller",
             "version": client_version
         },
         "capabilities": {
@@ -494,6 +494,15 @@ impl WorkspaceSession {
     pub(crate) async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
         self.send_request_for_workspace(self.owner_workspace_id.as_str(), method, params)
             .await
+    }
+
+    pub(crate) async fn request_result(&self, method: &str, params: Value) -> Result<Value, String> {
+        let response = self.send_request(method, params).await?;
+        if let Some(error) = response.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or_default();
+            return Err(format!("{method} failed (RPC code {code})"));
+        }
+        response.get("result").cloned().ok_or_else(|| format!("{method} returned no result"))
     }
 
     pub(crate) async fn send_request_for_workspace(
@@ -809,7 +818,7 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
                         workspace_id: fallback_workspace_id.clone(),
                         message: json!({
                             "method": "codex/parseError",
-                            "params": { "error": err.to_string(), "raw": line },
+                            "params": { "error": err.to_string() },
                         }),
                     };
                     event_sink_clone.emit_app_server_event(payload);
@@ -1063,7 +1072,7 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
                 workspace_id: workspace_id.clone(),
                 message: json!({
                     "method": "codex/stderr",
-                    "params": { "message": line },
+                    "params": { "message": "Codex app-server wrote diagnostic output." },
                 }),
             };
             event_sink_clone.emit_app_server_event(payload);
@@ -1073,7 +1082,7 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
     let init_params = build_initialize_params(&client_version);
     let init_result = timeout(
         Duration::from_secs(15),
-        session.send_request("initialize", init_params),
+        session.request_result("initialize", init_params),
     )
     .await;
     let init_response = match init_result {
@@ -1087,8 +1096,14 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
             );
         }
     };
-    init_response?;
-    session.send_notification("initialized", None).await?;
+    if let Err(error) = init_response {
+        kill_child_process_tree(&mut *session.child.lock().await).await;
+        return Err(error);
+    }
+    if let Err(error) = session.send_notification("initialized", None).await {
+        kill_child_process_tree(&mut *session.child.lock().await).await;
+        return Err(error);
+    }
 
     let payload = AppServerEvent {
         workspace_id: entry.id.clone(),

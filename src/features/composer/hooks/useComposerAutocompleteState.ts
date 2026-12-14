@@ -94,7 +94,7 @@ export function useComposerAutocompleteState({
         group: "Skills" as const,
       })),
       ...apps
-        .filter((app) => app.isAccessible)
+        .filter((app) => app.isAccessible && app.isEnabled !== false)
         .map((app) => ({
           id: `app:${app.id}`,
           label: app.name,

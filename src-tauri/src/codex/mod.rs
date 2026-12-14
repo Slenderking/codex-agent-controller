@@ -747,7 +747,7 @@ pub(crate) async fn account_read(
         .await;
     }
 
-    codex_core::account_read_core(&state.sessions, &state.workspaces, workspace_id).await
+    codex_core::account_read_core(&state.sessions, workspace_id).await
 }
 
 #[tauri::command]

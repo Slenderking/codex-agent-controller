@@ -1,4 +1,3 @@
-pub(crate) mod account;
 pub(crate) mod agents_config_core;
 pub(crate) mod codex_aux_core;
 pub(crate) mod codex_core;
@@ -15,3 +14,7 @@ pub(crate) mod settings_core;
 pub(crate) mod workspace_rpc;
 pub(crate) mod workspaces_core;
 pub(crate) mod worktree_core;
+#[cfg(desktop)]
+pub(crate) mod controller_store;
+#[cfg(desktop)]
+pub(crate) mod controller_repo;

@@ -653,6 +653,7 @@ export type AppOption = {
   name: string;
   description?: string;
   isAccessible: boolean;
+  isEnabled?: boolean;
   installUrl?: string | null;
   distributionChannel?: string | null;
 };

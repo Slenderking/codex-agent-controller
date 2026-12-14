@@ -15,7 +15,6 @@ use crate::backend::app_server::WorkspaceSession;
 use crate::codex::config as codex_config;
 use crate::codex::home::{resolve_default_codex_home, resolve_workspace_codex_home};
 use crate::rules;
-use crate::shared::account::{build_account_response, read_auth_account};
 use crate::types::WorkspaceEntry;
 
 const LOGIN_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -340,6 +339,7 @@ pub(crate) async fn list_threads_core(
         // thread/list refreshes do not drop valid historical conversations.
         // Intentionally exclude generic "subAgent" so parentless internal jobs
         // (for example memory consolidation) do not leak back into app state.
+        "currentAccountOnly": true,
         "sourceKinds": THREAD_LIST_SOURCE_KINDS
     });
     session
@@ -494,7 +494,7 @@ pub(crate) async fn send_user_message_core(
         _ => json!({
             "type": "workspaceWrite",
             "writableRoots": [workspace_path.clone()],
-            "networkAccess": true
+            "networkAccess": false
         }),
     };
 
@@ -626,28 +626,12 @@ pub(crate) async fn account_rate_limits_core(
 
 pub(crate) async fn account_read_core(
     sessions: &Mutex<HashMap<String, Arc<WorkspaceSession>>>,
-    workspaces: &Mutex<HashMap<String, WorkspaceEntry>>,
     workspace_id: String,
 ) -> Result<Value, String> {
-    let session = {
-        let sessions = sessions.lock().await;
-        sessions.get(&workspace_id).cloned()
-    };
-    let response = if let Some(session) = session {
-        session
-            .send_request_for_workspace(&workspace_id, "account/read", Value::Null)
-            .await
-            .ok()
-    } else {
-        None
-    };
-
-    let (entry, parent_entry) = resolve_workspace_and_parent(workspaces, &workspace_id).await?;
-    let codex_home = resolve_workspace_codex_home(&entry, parent_entry.as_ref())
-        .or_else(resolve_default_codex_home);
-    let fallback = read_auth_account(codex_home);
-
-    Ok(build_account_response(response, fallback))
+    let session = get_session_clone(sessions, &workspace_id).await?;
+    session
+        .request_result("account/read", json!({ "refreshToken": false }))
+        .await
 }
 
 pub(crate) async fn codex_login_core(
@@ -812,11 +796,7 @@ pub(crate) async fn skills_list_core(
         }
     }
 
-    let params = if source_paths.is_empty() {
-        json!({ "cwd": workspace_path })
-    } else {
-        json!({ "cwd": workspace_path, "skillsPaths": source_paths })
-    };
+    let params = json!({ "cwds": [workspace_path] });
 
     let mut response = session
         .send_request_for_workspace(&workspace_id, "skills/list", params)

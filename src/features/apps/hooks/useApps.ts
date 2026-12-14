@@ -25,6 +25,7 @@ function normalizeAppsResponse(response: any): AppOption[] {
       name: String(item?.name ?? ""),
       description: item?.description ? String(item.description) : undefined,
       isAccessible: Boolean(item?.isAccessible ?? item?.is_accessible ?? false),
+      isEnabled: item?.isEnabled ?? item?.is_enabled,
       installUrl: item?.installUrl
         ? String(item.installUrl)
         : item?.install_url
@@ -112,7 +113,7 @@ export function useApps({
         timestamp: Date.now(),
         source: "server",
         label: "app/list response",
-        payload: response,
+        payload: { count: nextApps.length },
       });
       if (
         workspaceIdRef.current === target.workspaceId &&

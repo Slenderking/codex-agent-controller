@@ -897,7 +897,7 @@ impl DaemonState {
     }
 
     async fn account_read(&self, workspace_id: String) -> Result<Value, String> {
-        codex_core::account_read_core(&self.sessions, &self.workspaces, workspace_id).await
+        codex_core::account_read_core(&self.sessions, workspace_id).await
     }
 
     async fn codex_login(&self, workspace_id: String) -> Result<Value, String> {

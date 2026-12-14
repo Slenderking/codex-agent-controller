@@ -39,7 +39,7 @@ export function useSkills({ activeWorkspace, onDebug }: UseSkillsOptions) {
         timestamp: Date.now(),
         source: "server",
         label: "skills/list response",
-        payload: response,
+        payload: { workspaceId },
       });
       const dataBuckets = response.result?.data ?? response.data ?? [];
       const rawSkills =
@@ -48,7 +48,7 @@ export function useSkills({ activeWorkspace, onDebug }: UseSkillsOptions) {
         (Array.isArray(dataBuckets)
           ? dataBuckets.flatMap((bucket: any) => bucket?.skills ?? [])
           : []);
-      const data: SkillOption[] = rawSkills.map((item: any) => ({
+      const data: SkillOption[] = rawSkills.filter((item: any) => item?.enabled !== false).map((item: any) => ({
         name: String(item.name ?? ""),
         path: String(item.path ?? ""),
         description: item.description ? String(item.description) : undefined,

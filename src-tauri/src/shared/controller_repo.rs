@@ -1,0 +1,110 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::controller_store::RunRecord;
+use super::git_core::{run_git_command, run_git_command_bytes};
+
+pub(crate) async fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
+    let root = path.canonicalize().map_err(|_| "The selected directory is unavailable.")?;
+    let repo = git2::Repository::open(&root).map_err(|_| "Select the root of a Git repository.")?;
+    if repo.is_bare() || repo.is_worktree() || repo.workdir().and_then(|path| path.canonicalize().ok()).as_ref() != Some(&root) {
+        return Err("Select the root of the primary Git worktree.".into());
+    }
+    let base = repo.head().and_then(|head| head.peel_to_commit()).map_err(|_| "The repository needs a base commit.")?.id().to_string();
+    drop(repo);
+    if !run_git_command_bytes(&root, &["status", "--porcelain", "-z"]).await?.is_empty() {
+        return Err("Commit or stash local changes before starting an isolated run.".into());
+    }
+    Ok((root, base))
+}
+
+fn branch(run: &RunRecord) -> String {
+    format!("controller/{}", run.id)
+}
+
+pub(crate) async fn create(run: &RunRecord) -> Result<(), String> {
+    // Worktree creation uses the same Git runner as the Monitor workspace operations.
+    let worktree = run.worktree.to_str().ok_or("The worktree path is not representable.")?;
+    let parent = run.worktree.parent().ok_or("The worktree has no parent directory.")?;
+    std::fs::create_dir_all(parent).map_err(|_| "Cannot create the controller worktree directory.")?;
+    if run.worktree.exists() || parent.canonicalize().ok() != parent.parent().and_then(|root| root.canonicalize().ok()).map(|root| root.join("worktrees")) {
+        return Err("The controller worktree directory is occupied or redirected.".into());
+    }
+    let no_hooks = if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" };
+    run_git_command(
+        &run.repo,
+        &["-c", no_hooks, "worktree", "add", "-b", &branch(run), worktree, &run.base],
+    ).await?;
+    validate(run)
+}
+
+pub(crate) fn validate(run: &RunRecord) -> Result<(), String> {
+    let root = run.worktree.parent().ok_or("The worktree has no parent directory.")?
+        .canonicalize().map_err(|_| "The controller worktree directory is missing.")?;
+    let cwd = run.worktree.canonicalize().map_err(|_| "The run worktree is missing.")?;
+    if cwd != root.join(&run.id) || !cwd.starts_with(&root) {
+        return Err("The run worktree path changed.".into());
+    }
+    let main = git2::Repository::open(&run.repo).map_err(|_| "The original repository is unavailable.")?;
+    let registered = main.worktrees().map_err(|_| "Cannot enumerate linked worktrees.")?;
+    if !registered.iter().flatten().any(|name| main.find_worktree(name).ok().is_some_and(|tree| tree.path().canonicalize().ok().as_ref() == Some(&cwd))) {
+        return Err("The run worktree is no longer linked to the original repository.".into());
+    }
+    let repo = git2::Repository::open(&cwd).map_err(|_| "The run worktree is not a Git repository.")?;
+    let head = repo.head().map_err(|_| "Cannot read the run branch.")?;
+    if head.shorthand() != Some(branch(run).as_str()) || head.target().map(|oid| oid.to_string()).as_deref() != Some(run.base.as_str()) {
+        return Err("The run branch or base commit changed. Review the worktree before continuing.".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn fingerprint(run: &RunRecord) -> Result<String, String> {
+    validate(run)?;
+    let paths = run_git_command_bytes(
+        &run.worktree,
+        &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    ).await?;
+    let run = run.clone();
+    tokio::task::spawn_blocking(move || hash_tree(&run, &paths)).await.map_err(|_| "The fingerprint worker stopped.")?
+}
+
+fn hash_tree(run: &RunRecord, paths: &[u8]) -> Result<String, String> {
+    let cwd = run.worktree.canonicalize().map_err(|_| "The run worktree is missing.")?;
+    let mut sha = Sha256::new();
+    sha.update(run.base.as_bytes());
+    let mut paths: Vec<_> = paths.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut buffer = [0; 32 * 1024];
+    for path in paths {
+        let relative = Path::new(std::str::from_utf8(path).map_err(|_| "A tracked name is not UTF-8.")?);
+        if relative.components().any(|component| !matches!(component, std::path::Component::Normal(_))) {
+            return Err("Git returned an unsafe path.".into());
+        }
+        sha.update(path);
+        sha.update([0]);
+        let file = cwd.join(relative);
+        match file.canonicalize() {
+            Ok(actual) if actual == file => {
+                let metadata = std::fs::symlink_metadata(&actual).map_err(|_| "Cannot inspect a worktree file.")?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err("Verification requires regular files in the worktree.".into());
+                }
+                sha.update([1]);
+                sha.update(metadata.len().to_le_bytes());
+                let mut file = std::fs::File::open(&actual).map_err(|_| "Cannot open a worktree file.")?;
+                loop {
+                    let size = file.read(&mut buffer).map_err(|_| "Cannot read a worktree file.")?;
+                    if size == 0 { break; }
+                    sha.update(&buffer[..size]);
+                }
+            }
+            Ok(_) => return Err("A worktree file is redirected through a link.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => sha.update([0]),
+            Err(_) => return Err("Cannot resolve a worktree file.".into()),
+        }
+    }
+    Ok(format!("{:x}", sha.finalize()))
+}

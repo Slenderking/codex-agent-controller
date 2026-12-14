@@ -26,7 +26,7 @@ vi.mock("./App", () => ({
   default: () => null,
 }));
 
-describe("main sentry bootstrap", () => {
+describe("main bootstrap", () => {
   beforeEach(() => {
     vi.resetModules();
     sentryInitMock.mockClear();
@@ -36,26 +36,12 @@ describe("main sentry bootstrap", () => {
     document.body.innerHTML = '<div id="root"></div>';
   });
 
-  it("initializes sentry and records app_open", async () => {
+  it("renders without initializing telemetry", async () => {
     await import("./main");
 
-    expect(sentryInitMock).toHaveBeenCalledTimes(1);
-    expect(sentryInitMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        dsn: expect.stringContaining("ingest.us.sentry.io"),
-        enabled: true,
-        release: expect.any(String),
-      }),
-    );
-    expect(sentryMetricsCountMock).toHaveBeenCalledTimes(1);
-    expect(sentryMetricsCountMock).toHaveBeenCalledWith(
-      "app_open",
-      1,
-      expect.objectContaining({
-        attributes: expect.objectContaining({
-          platform: "macos",
-        }),
-      }),
-    );
+    expect(createRootMock).toHaveBeenCalledOnce();
+    expect(renderMock).toHaveBeenCalledOnce();
+    expect(sentryInitMock).not.toHaveBeenCalled();
+    expect(sentryMetricsCountMock).not.toHaveBeenCalled();
   });
 });
