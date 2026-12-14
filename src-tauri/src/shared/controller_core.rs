@@ -508,22 +508,7 @@ impl Controller {
                 Ok(()) => {}
                 Err(AttachError::Blocked(error)) => self.block(error).await,
                 Err(AttachError::Retry(error)) => self.retry(error).await,
-                Err(AttachError::ScopeChanged) => {
-                    if self
-                        .queue
-                        .items
-                        .iter()
-                        .any(|job| self.run.as_ref().is_some_and(|run| job.id == run.id))
-                    {
-                        if let Err(error) = self.save_queue(|queue| queue.enabled = false) {
-                            self.queue.enabled = false;
-                            self.publish_queue.send_replace(self.queue.clone());
-                            self.block(error).await;
-                            return;
-                        }
-                    }
-                    self.block("The Codex account, workspace or profile changed. Select the authorized context before resuming.".into()).await;
-                }
+                Err(AttachError::ScopeChanged) => self.pause_for_identity().await,
             }
             return;
         }
@@ -788,7 +773,7 @@ impl Controller {
                 match identity_and_capacity(&server, &home, self.launch.args.as_deref()).await {
                     Ok((current, true)) if owner.as_ref() == Some(&current) => {}
                     Ok((current, false)) if owner.as_ref() == Some(&current) => self.wait_for_usage().await?,
-                    _ => self.block("The authenticated Codex workspace must be verified before continuing.".into()).await,
+                    _ => self.pause_for_identity().await,
                 }
             }
             Notice::Interaction => self.block("Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
@@ -887,6 +872,18 @@ impl Controller {
             }
         }
         self.quiesce().await;
+    }
+
+    async fn pause_for_identity(&mut self) {
+        if self.queue.enabled {
+            if let Err(error) = self.save_queue(|queue| queue.enabled = false) {
+                self.queue.enabled = false;
+                self.publish_queue.send_replace(self.queue.clone());
+                self.block(error).await;
+                return;
+            }
+        }
+        self.block("The authenticated Codex workspace must be verified before continuing. Select the authorized context before resuming.".into()).await;
     }
 
     async fn quiesce(&mut self) {

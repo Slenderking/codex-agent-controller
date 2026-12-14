@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import {
@@ -22,6 +22,7 @@ export function IntegrationsPage() {
   const [providers, setProviders] = useState<ProviderStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const identityVersion = useRef(0);
   useEffect(() => {
     let active = true;
     void listWorkspaces().then((items) => {
@@ -33,20 +34,24 @@ export function IntegrationsPage() {
   }, []);
 
   useEffect(() => subscribeAppServerEvents((event) => {
-    if (event.workspace_id !== workspaceId) return;
     const method = event.message.method;
-    if (method === "account/updated" || method === "account/login/completed"
-      || method === "app/list/updated" || method === "skills/changed" || method === "mcpServer/oauthLogin/completed") {
+    if (method === "account/updated" || method === "account/login/completed") {
+      identityVersion.current += 1;
       setInventory(null);
-      if (method.startsWith("account/")) setEnvironment(null);
+      setEnvironment(null);
+    } else if (event.workspace_id === workspaceId
+      && (method === "app/list/updated" || method === "skills/changed" || method === "mcpServer/oauthLogin/completed")) {
+      setInventory(null);
     }
   }), [workspaceId]);
 
   const refresh = async () => {
     await connectWorkspace(workspaceId);
+    const revision = identityVersion.current;
     const [current, account] = await Promise.all([
       getIntegrations(workspaceId), getControllerEnvironment(workspaceId),
     ]);
+    if (identityVersion.current !== revision) return;
     setInventory(current);
     setEnvironment(account);
   };
@@ -87,6 +92,7 @@ export function IntegrationsPage() {
       <div className="controller-environment">
         <label>Local project
           <select value={workspaceId} disabled={busy} onChange={(event) => {
+            identityVersion.current += 1;
             setWorkspaceId(event.target.value);
             setInventory(null);
             setEnvironment(null);

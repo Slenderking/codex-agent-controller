@@ -1,15 +1,24 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
-import { editDiscoveryProvider, getDiscoveryProviders, listWorkspaces } from "@services/tauri";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  connectWorkspace, editDiscoveryProvider, getControllerEnvironment, getDiscoveryProviders, getIntegrations, listWorkspaces,
+} from "@services/tauri";
+import { subscribeAppServerEvents } from "@services/events";
+import type { WorkspaceInfo } from "@/types";
+import type { IntegrationInventory } from "./types";
 import { IntegrationsPage } from "./IntegrationsPage";
 
 vi.mock("@services/tauri", () => ({
   listWorkspaces: vi.fn(),
   getDiscoveryProviders: vi.fn(),
   editDiscoveryProvider: vi.fn(),
+  connectWorkspace: vi.fn(),
+  getIntegrations: vi.fn(),
+  getControllerEnvironment: vi.fn(),
 }));
-vi.mock("@services/events", () => ({ subscribeAppServerEvents: () => () => {} }));
+vi.mock("@services/events", () => ({ subscribeAppServerEvents: vi.fn(() => () => {}) }));
+afterEach(cleanup);
 
 it("manages independent connections without requiring a Codex project", async () => {
   vi.mocked(listWorkspaces).mockResolvedValue([]);
@@ -40,4 +49,25 @@ it("manages independent connections without requiring a Codex project", async ()
   await waitFor(() => expect(editDiscoveryProvider).toHaveBeenCalledWith({
     action: "cloudLogin", kind: "dropbox", name: "project-backups",
   }));
+});
+
+it("discards an inventory response from before a shared account change", async () => {
+  const project = { id: "fixture", connected: true, name: "Fixture" } as WorkspaceInfo;
+  vi.mocked(listWorkspaces).mockResolvedValue([project]);
+  vi.mocked(connectWorkspace).mockResolvedValue();
+  vi.mocked(getControllerEnvironment).mockResolvedValue({ accounts: null, usage: null, installedPlugins: null });
+  let finish: (value: IntegrationInventory) => void = () => {};
+  vi.mocked(getIntegrations).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+  render(<IntegrationsPage />);
+
+  await screen.findByText("Fixture");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh integrations" }));
+  await waitFor(() => expect(getIntegrations).toHaveBeenCalledWith(project.id));
+  const calls = vi.mocked(subscribeAppServerEvents).mock.calls;
+  const receive = calls[calls.length - 1]?.[0];
+  await act(async () => {
+    receive?.({ workspace_id: "another-project", message: { method: "account/updated" } });
+    finish({ items: [], unavailable: ["old workspace"] });
+  });
+  expect(screen.queryByText(/old workspace/)).toBeNull();
 });
