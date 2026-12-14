@@ -18,6 +18,8 @@ pub(crate) struct ProjectJob {
     pub repo: PathBuf,
     pub base: String,
     pub spec: RunSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) context: Option<String>,
     pub state: JobState,

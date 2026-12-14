@@ -103,6 +103,7 @@ export type ProjectQueue = {
     id: string;
     repo: string;
     spec: RunSpec;
+    sourceRevision?: string;
     state: "pending" | "running" | "needsAttention" | "completed" | "cancelled";
     detail: string;
   }>;

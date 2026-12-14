@@ -25,6 +25,7 @@ struct ApprovedDraft {
     repository: PathBuf,
     owner: String,
     baseline: String,
+    source_revision: String,
 }
 
 fn project_view(record: Option<RunRecord>) -> Value {
@@ -282,6 +283,7 @@ pub(crate) async fn controller_recover_project(
             repository: draft.repository.clone(),
             owner,
             baseline: draft.baseline.clone(),
+            source_revision: draft.source_revision.clone(),
         },
     );
     draft.repository =
@@ -341,6 +343,7 @@ pub(crate) async fn controller_enqueue_project(
                 repo: repository,
                 base,
                 spec,
+                source_revision: Some(draft.source_revision),
                 context: Some(owner),
                 state: JobState::Pending,
                 detail: "Waiting for the project queue.".into(),

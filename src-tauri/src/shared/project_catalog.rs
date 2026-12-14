@@ -11,7 +11,7 @@ use super::process_core::tokio_command;
 const LIST_BYTES: u64 = 2 * 1024 * 1024;
 const ARCHIVE_BYTES: u64 = 96 * 1024 * 1024;
 const EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
-const NOTES_BYTES: u64 = 256 * 1024;
+const NOTES_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,9 +107,22 @@ impl ProjectSource {
 
 // Bytes from the provider go only to this reader. Credentials remain with
 // the provider tool and no provider diagnostics are sent to the webview.
-fn provider_command(program: &str) -> tokio::process::Command {
-    let mut command = tokio_command(program);
-    command
+fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
+    let executable = if cfg!(windows) {
+        format!("{program}.exe")
+    } else {
+        program.to_owned()
+    };
+    let path = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|directory| directory.is_absolute())
+                .map(|directory| directory.join(&executable))
+                .find(|candidate| candidate.is_file())
+        })
+        .ok_or_else(|| format!("Install {program} and add it to PATH to use this source."))?;
+    let mut command = tokio_command(path);
+    Ok(command)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
@@ -127,7 +140,7 @@ fn provider_command(program: &str) -> tokio::process::Command {
 
 async fn capture(program: &str, args: &[&str], max: u64) -> Result<Vec<u8>, String> {
     let task = async {
-        let mut command = provider_command(program);
+        let mut command = provider_command(program)?;
         command.args(args).stdout(Stdio::piped());
         let mut child = command
             .spawn()
@@ -254,7 +267,7 @@ pub(crate) async fn edit_provider(
         }
         ProviderEdit::GithubLogin => {
             use tokio::io::AsyncBufReadExt;
-            let mut child = provider_command("gh")
+            let mut child = provider_command("gh")?
                 .args([
                     "auth",
                     "login",
@@ -299,7 +312,7 @@ pub(crate) async fn edit_provider(
                 child
                     .wait()
                     .await
-                    .map_err(|_| "GitHub sign-in did not finish.")
+                    .map_err(|_| "GitHub sign-in did not finish.".to_owned())
             };
             if !tokio::time::timeout(Duration::from_secs(300), flow)
                 .await
@@ -323,7 +336,7 @@ pub(crate) async fn edit_provider(
             {
                 return Err("Choose a new rclone connection name.".into());
             }
-            let mut command = provider_command("rclone");
+            let mut command = provider_command("rclone")?;
             command.args([
                 "config",
                 "create",
@@ -541,7 +554,16 @@ fn timestamp(value: Option<&str>) -> i64 {
 fn file_kind(path: &Path) -> Option<AssetKind> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     if name.ends_with(".zip") {
-        return Some(AssetKind::Archive);
+        return Some(
+            if name.contains("conversation")
+                || name.contains("chatgpt")
+                || name.contains("transcript")
+            {
+                AssetKind::Conversation
+            } else {
+                AssetKind::Archive
+            },
+        );
     }
     if name != "package.json"
         && name != "package-lock.json"
@@ -721,7 +743,11 @@ pub(crate) async fn recover(
     for (source, reference) in backups {
         let backup = selected_asset(source, reference, true).await?;
         let bytes = retrieve(source, &backup, NOTES_BYTES).await?;
-        notes.push((backup, bytes));
+        let is_zip = backup.name.to_ascii_lowercase().ends_with(".zip");
+        let notes_text = tokio::task::spawn_blocking(move || read_backup(bytes, is_zip))
+            .await
+            .map_err(|_| "Conversation import stopped.")??;
+        notes.push((backup, notes_text));
     }
     notes.sort_by_key(|(asset, _)| asset.modified);
     let repository = if asset.kind == AssetKind::Repository {
@@ -734,6 +760,13 @@ pub(crate) async fn recover(
             .map_err(|_| "Archive import stopped.")??
     };
     let (_, head) = super::controller_repo::preflight(&repository)?;
+    let project_name = asset
+        .name
+        .rsplit('/')
+        .next()
+        .unwrap_or(&asset.name)
+        .trim_end_matches(".zip")
+        .to_ascii_lowercase();
     let mut draft = RecoveryDraft {
         repository,
         source_revision: asset.revision.unwrap_or_else(|| head.clone()),
@@ -743,11 +776,61 @@ pub(crate) async fn recover(
         unfinished: Vec::new(),
         evidence: vec![asset.name],
     };
-    for (backup, bytes) in notes {
-        analyze_notes(&mut draft, &String::from_utf8_lossy(&bytes));
-        draft.evidence.push(backup.name);
+    for (backup, text) in notes {
+        if analyze_notes(&mut draft, &text, &project_name) {
+            draft.evidence.push(backup.name);
+        } else {
+            draft
+                .evidence
+                .push(format!("{} (no matching conversation title)", backup.name));
+        }
     }
     Ok(draft)
+}
+
+fn read_backup(bytes: Vec<u8>, is_zip: bool) -> Result<String, String> {
+    if !is_zip {
+        return String::from_utf8(bytes)
+            .map_err(|_| "Conversation backups must be UTF-8 encoded.".into());
+    }
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Invalid conversation ZIP.")?;
+    if archive.len() > 25_000 {
+        return Err("The conversation ZIP contains too many entries.".into());
+    }
+    let mut found = None;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| "Cannot inspect the conversation ZIP.")?;
+        if entry.is_file()
+            && entry.enclosed_name().is_some_and(|path| {
+                archive_path(&path)
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name == "conversations.json")
+            })
+        {
+            if found.replace(index).is_some() {
+                return Err("The archive contains multiple conversation manifests.".into());
+            }
+        }
+    }
+    let entry = archive
+        .by_index(found.ok_or("The conversation ZIP needs a conversations.json manifest.")?)
+        .map_err(|_| "Cannot open the conversation manifest.")?;
+    if entry.size() > NOTES_BYTES {
+        return Err("The conversation manifest exceeds the size limit.".into());
+    }
+    let mut output = String::new();
+    entry
+        .take(NOTES_BYTES + 1)
+        .read_to_string(&mut output)
+        .map_err(|_| "Cannot read the conversation manifest as UTF-8.")?;
+    if output.len() as u64 > NOTES_BYTES {
+        return Err("The conversation manifest exceeds the size limit.".into());
+    }
+    Ok(output)
 }
 
 async fn selected_asset(
@@ -835,6 +918,17 @@ fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
     }
     let root = base.join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&root).map_err(|_| "Cannot reserve local project staging.")?;
+    let result = extract_snapshot(archive, &root);
+    if result.is_err() && root.canonicalize().ok().as_deref() == Some(root.as_path()) {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    result
+}
+
+fn extract_snapshot(
+    mut archive: zip::ZipArchive<Cursor<Vec<u8>>>,
+    root: &Path,
+) -> Result<PathBuf, String> {
     let mut remaining = EXPANDED_BYTES;
     for i in 0..archive.len() {
         let entry = archive
@@ -843,7 +937,7 @@ fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
         let path = entry
             .enclosed_name()
             .ok_or("The archive contains an unsafe path.")?;
-        let mut target = root.clone();
+        let mut target = root.to_path_buf();
         for name in path.components() {
             target.push(name.as_os_str());
         }
@@ -864,14 +958,14 @@ fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
                 .ok_or("The expanded ZIP exceeds the import limit.")?;
         }
     }
-    let children: Vec<_> = std::fs::read_dir(&root)
+    let children: Vec<_> = std::fs::read_dir(root)
         .map_err(|_| "Cannot inspect staged files.")?
         .collect::<Result<_, _>>()
         .map_err(|_| "Cannot inspect staged files.")?;
     let path = if children.len() == 1 && children[0].path().is_dir() {
         children[0].path()
     } else {
-        root
+        root.to_path_buf()
     };
     initialize_snapshot(&path)?;
     Ok(path)
@@ -898,14 +992,41 @@ fn initialize_snapshot(path: &Path) -> Result<(), String> {
     init().map_err(|_| "Cannot create a local Git baseline for the staged archive.".into())
 }
 
-fn analyze_notes(draft: &mut RecoveryDraft, text: &str) {
+fn analyze_notes(draft: &mut RecoveryDraft, text: &str, project_name: &str) -> bool {
     let mut lines = Vec::new();
     let is_json = if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
         let conversations = value
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_else(|| std::slice::from_ref(&value));
-        for conversation in conversations {
+        let filter_titles = conversations.len() > 1
+            && conversations
+                .iter()
+                .any(|entry| entry["mapping"].is_object());
+        let mut selected: Vec<_> = conversations
+            .iter()
+            .filter(|entry| {
+                !filter_titles
+                    || entry["title"].as_str().is_some_and(|title| {
+                        let title = title.trim().to_ascii_lowercase();
+                        !project_name.is_empty()
+                            && (title == project_name
+                                || title.strip_prefix(project_name).is_some_and(|rest| {
+                                    rest.starts_with([':', '—']) || rest.starts_with(" —")
+                                }))
+                    })
+            })
+            .collect();
+        if filter_titles && selected.is_empty() {
+            return false;
+        }
+        selected.sort_by(|a, b| {
+            a["update_time"]
+                .as_f64()
+                .unwrap_or_default()
+                .total_cmp(&b["update_time"].as_f64().unwrap_or_default())
+        });
+        for conversation in selected {
             if let Some(mapping) = conversation["mapping"].as_object() {
                 let mut branch = Vec::new();
                 let mut node = conversation["current_node"].as_str();
@@ -988,6 +1109,7 @@ fn analyze_notes(draft: &mut RecoveryDraft, text: &str) {
     if draft.unfinished.len() > 8 {
         draft.unfinished.drain(..draft.unfinished.len() - 8);
     }
+    true
 }
 
 fn codex_note(value: &serde_json::Value, lines: &mut Vec<String>) {
@@ -1025,12 +1147,12 @@ mod tests {
         assert!(!remote_path("backups/../private"));
     }
 
-    fn zip_sample(path: &str) -> Vec<u8> {
+    fn zip_sample(path: &str, data: &[u8]) -> Vec<u8> {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
         archive
             .start_file(path, zip::write::SimpleFileOptions::default())
             .unwrap();
-        archive.write_all(b"sample source").unwrap();
+        archive.write_all(data).unwrap();
         archive.finish().unwrap().into_inner()
     }
 
@@ -1038,10 +1160,11 @@ mod tests {
     fn zip_import_builds_a_clean_repository_and_rejects_escaping_entries() {
         let dir = std::env::temp_dir().join(format!("controller-import-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        assert!(import_archive(&dir, zip_sample("../outside.txt")).is_err());
-        assert!(import_archive(&dir, zip_sample("source/.env.local")).is_err());
+        assert!(import_archive(&dir, zip_sample("../outside.txt", b"sample source")).is_err());
+        assert!(import_archive(&dir, zip_sample("source/.env.local", b"sample source")).is_err());
         assert!(!dir.join(".codex-recovered-projects").exists());
-        let repository = import_archive(&dir, zip_sample("source/src/main.txt")).unwrap();
+        let repository =
+            import_archive(&dir, zip_sample("source/src/main.txt", b"sample source")).unwrap();
         assert_eq!(
             std::fs::read_to_string(repository.join("src/main.txt")).unwrap(),
             "sample source"
@@ -1073,15 +1196,45 @@ mod tests {
             "active":{"parent":"root","message":{"author":{"role":"assistant"},"content":{"parts":["Decision: Use Rust\nTODO: Add checks"]}}}
           }
         }"#,
+            "fixture",
         );
         assert_eq!(draft.objective, "Old goal");
         analyze_notes(&mut draft, concat!(
             "{\"payload\":{\"role\":\"tool\",\"content\":\"Decision: Ignore tool data\"}}\n",
             "{\"payload\":{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Goal: Current goal\"}]}}",
-        ));
+        ), "fixture");
         assert_eq!(draft.objective, "Current goal");
         assert_eq!(draft.decisions, ["Decision: Use Rust"]);
         assert_eq!(draft.unfinished, ["TODO: Add checks"]);
+    }
+
+    #[test]
+    fn selects_related_chats_from_a_zip_without_extracting_unrelated_conversations() {
+        let mut draft = RecoveryDraft {
+            repository: PathBuf::new(),
+            source_revision: String::new(),
+            baseline: String::new(),
+            objective: String::new(),
+            decisions: Vec::new(),
+            unfinished: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let zip = zip_sample("export/conversations.json", br#"[
+            {"title":"fixture: maintain","current_node":"active","mapping":{"active":{
+              "message":{"author":{"role":"user"},"content":{"parts":["Objective: Maintain fixture"]}}
+            }}},
+            {"title":"Personal","current_node":"private","mapping":{"private":{
+              "message":{"author":{"role":"user"},"content":{"parts":["Objective: Keep separate"]}}
+            }}}
+        ]"#);
+        assert_eq!(
+            file_kind(Path::new("chatgpt-export.zip")),
+            Some(AssetKind::Conversation)
+        );
+        let notes = read_backup(zip, true).unwrap();
+        assert!(!analyze_notes(&mut draft, &notes, "different"));
+        assert!(analyze_notes(&mut draft, &notes, "fixture"));
+        assert_eq!(draft.objective, "Maintain fixture");
     }
 
     #[test]

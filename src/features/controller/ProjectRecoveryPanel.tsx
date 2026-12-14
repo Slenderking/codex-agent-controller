@@ -99,6 +99,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
       <summary>Project recovery and queue</summary>
       <div className="controller-panel-body">
         <form className="controller-form" onSubmit={add}>
+          <p>For backups available through an existing Codex connection, save the files from a Codex thread and select the local folder here.</p>
           <label>Discovery source
             <select value={kind} onChange={(event) => setKind(event.target.value as ProjectSource["kind"])}>
               {Object.entries(sourceNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
@@ -108,6 +109,17 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             <input name="location" required placeholder={kind === "local" ? "C:\\Projects\\Backups" : kind === "github" ? "owner" : "remote:Backups"} />
           </label>
           <button type="submit" className="ghost" disabled={busy || !sources}>Add and scan</button>
+          {!!sources?.length && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
+            const failures: string[] = [];
+            for (const source of sources) {
+              try {
+                await scan(source);
+              } catch (failure) {
+                failures.push(`${source.location} · ${String(failure)}`);
+              }
+            }
+            if (failures.length) setError(failures.join("\n"));
+          })}>Scan saved sources</button>}
         </form>
 
         {sources?.map((source) => {
@@ -165,6 +177,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             <div><strong>{job.spec.objective}</strong>
               <div>{stateNames[job.state]} · {job.detail}</div>
               <div className="controller-path">{job.repo}</div>
+              {job.sourceRevision && <div className="settings-help">Source revision {job.sourceRevision.slice(0, 12)}</div>}
             </div>
             {job.state !== "running" && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
               await updateProjectQueue({ remove: job.id });
