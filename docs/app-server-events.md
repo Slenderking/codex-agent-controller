@@ -184,6 +184,13 @@ verification command inside the worktree sandbox. It uses no custom turn
 continuation request. The desktop account panel uses `accountSession/list`,
 `accountSession/switch` and `plugin/installed`.
 
+The Integrations page uses `plugin/installed`, `skills/list`,
+`mcpServerStatus/list`, `app/installed` and `config/read`. It falls back to
+`app/list` for compatible Codex versions. User changes go through
+`config/batchWrite`, `skills/config/write` and `mcpServer/oauth/login`.
+Its feature-specific subscription invalidates stale inventory after account
+updates and `mcpServer/oauthLogin/completed`.
+
 Notes:
 - `turn/start` now forwards the optional `serviceTier` override (`"fast"` for `/fast`, `null` for default/off) alongside `model`, `effort`, and `collaborationMode`.
 
@@ -195,7 +202,6 @@ Compared against Codex v2 request methods, CodexMonitor currently does not send:
 - `command/exec/resize`
 - `command/exec/terminate`
 - `command/exec/write`
-- `config/batchWrite`
 - `config/mcpServer/reload`
 - `config/value/write`
 - `configRequirements/read`
@@ -212,13 +218,11 @@ Compared against Codex v2 request methods, CodexMonitor currently does not send:
 - `fuzzyFileSearch/sessionStart`
 - `fuzzyFileSearch/sessionStop`
 - `fuzzyFileSearch/sessionUpdate`
-- `mcpServer/oauth/login`
 - `mock/experimentalMethod`
 - `plugin/install`
 - `plugin/list`
 - `plugin/read`
 - `plugin/uninstall`
-- `skills/config/write`
 - `thread/backgroundTerminals/clean`
 - `thread/decrement_elicitation`
 - `thread/increment_elicitation`

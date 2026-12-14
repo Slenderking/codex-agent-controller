@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ControllerEnvironment, ControllerRun, RunSpec } from "@/features/controller/types";
+import type {
+  ControllerEnvironment, ControllerRun, IntegrationEdit, IntegrationInventory,
+  ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RunSpec,
+} from "@/features/controller/types";
 
 export function getControllerRun() {
   return invoke<ControllerRun | null>("controller_state");
@@ -19,6 +22,50 @@ export function getControllerEnvironment(workspaceId: string) {
 
 export function switchControllerWorkspace(workspaceId: string, sessionId: string, accountId: string) {
   return invoke<void>("controller_switch_workspace", { workspaceId, sessionId, accountId });
+}
+
+export function getIntegrations(workspaceId: string) {
+  return invoke<IntegrationInventory>("controller_integrations", { workspaceId });
+}
+
+export function editIntegration(workspaceId: string, edit: IntegrationEdit) {
+  return invoke<void>("controller_edit_integration", { workspaceId, edit });
+}
+
+export function getDiscoveryProviders() {
+  return invoke<ProviderStatus>("controller_providers");
+}
+
+export function editDiscoveryProvider(edit: ProviderEdit) {
+  return invoke<void>("controller_edit_provider", { edit });
+}
+
+export function getProjectSources() {
+  return invoke<ProjectSource[]>("controller_sources");
+}
+
+export function saveProjectSources(sources: ProjectSource[]) {
+  return invoke<void>("controller_save_sources", { sources });
+}
+
+export function discoverProjects(source: ProjectSource) {
+  return invoke<ProjectAsset[]>("controller_discover", { source });
+}
+
+export function recoverProject(workspaceId: string, source: ProjectSource, reference: string, backups: Array<[ProjectSource, string]>) {
+  return invoke<RecoveryResult>("controller_recover_project", { workspaceId, source, reference, backups });
+}
+
+export function getProjectQueue() {
+  return invoke<ProjectQueue>("controller_project_queue");
+}
+
+export function enqueueProject(workspaceId: string, draftId: string, spec: RunSpec) {
+  return invoke<void>("controller_enqueue_project", { workspaceId, draftId, spec });
+}
+
+export function updateProjectQueue(action: { enabled: boolean } | { remove: string }) {
+  return invoke<void>("controller_queue_action", action);
 }
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { Options as NotificationOptions } from "@tauri-apps/plugin-notification";

@@ -43,3 +43,68 @@ export type ControllerEnvironment = {
   } | null;
   installedPlugins: string[] | null;
 };
+
+export type IntegrationKind = "app" | "plugin" | "skill" | "mcp";
+export type IntegrationInventory = {
+  items: Array<{
+    id: string;
+    name: string;
+    kind: IntegrationKind;
+    enabled: boolean | null;
+    accessible: boolean | null;
+    editable: boolean;
+    oauth: boolean;
+    status: string | null;
+  }>;
+  unavailable: string[];
+};
+export type IntegrationEdit =
+  | { action: "toggle"; kind: IntegrationKind; id: string; enabled: boolean }
+  | { action: "addHttps"; name: string; url: string }
+  | { action: "connect"; name: string };
+
+export type GithubAccount = { login: string; active: boolean; state: string };
+type ProviderResult<T> = { Ok: T } | { Err: string };
+export type ProviderStatus = {
+  github: ProviderResult<GithubAccount[]>;
+  drive: ProviderResult<string[]>;
+  dropbox: ProviderResult<string[]>;
+};
+export type ProviderEdit =
+  | { action: "githubLogin" }
+  | { action: "githubSwitch"; login: string }
+  | { action: "cloudLogin"; kind: "drive" | "dropbox"; name: string };
+export type ProjectSource = {
+  kind: "local" | "drive" | "dropbox" | "github";
+  location: string;
+  account?: string;
+};
+export type ProjectAsset = {
+  kind: "repository" | "archive" | "conversation";
+  name: string;
+  reference: string;
+  revision: string | null;
+  modified: number;
+};
+export type RecoveryResult = {
+  id: string;
+  draft: {
+    repository: string;
+    sourceRevision: string;
+    objective: string;
+    decisions: string[];
+    unfinished: string[];
+    evidence: string[];
+  };
+};
+export type ProjectQueue = {
+  enabled: boolean;
+  items: Array<{
+    id: string;
+    repo: string;
+    spec: RunSpec;
+    sourceRevision?: string;
+    state: "pending" | "running" | "needsAttention" | "completed" | "cancelled";
+    detail: string;
+  }>;
+};

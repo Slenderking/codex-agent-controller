@@ -1,15 +1,12 @@
 # Project recovery roadmap
 
-Start this work after the Windows application can complete and recover one verified objective using a connected Codex profile.
+The [first project recovery release](project-recovery.md) uses approved local folders, named rclone connections and GitHub CLI to find backups and source revisions. It stages a selected source, extracts structured evidence from conversation backups and submits one approved project at a time to the existing supervisor. It persists the queue, advances after verified or blocked runs and leaves usage recovery to the active run supervisor.
 
-1. Discover project repositories, source backups and conversation exports through the user's authorized Google Drive, Dropbox and GitHub integrations. Record source IDs, revisions and timestamps. Use existing connections and request only the operations the operator grants.
-2. Stage source and conversation backups in separate local storage. Compare revisions, Git ancestry and file hashes to find the latest recoverable state. Preserve conflicting copies and request a decision when the evidence is ambiguous.
-3. Use Codex to reconstruct the objective, prior decisions and unfinished work. Attach provenance to the reconstructed objective and reviewable acceptance criteria. Treat backup content as project data when interpreting instructions.
-4. Persist the approved projects in a queue. Feed one local repository, objective and set of criteria at a time into the existing supervisor. Each project keeps its own durable run record and thread.
-5. Advance when a run passes its checks or needs human intervention. Preserve the blocked project and its evidence. After restart reconcile the active run before taking another item.
-
-The queue will own project selection and staging. The existing supervisor will retain ownership of execution, deadlines, permissions and recovery for the selected run.
+1. Evaluate supported app-server capabilities for consented, automated transfer through already connected ChatGPT apps. Use existing authorization whenever those capabilities are available.
+2. Compare candidate revisions, Git ancestry and file hashes across sources. Keep competing copies and surface ambiguities during review.
+3. Use the existing native goal to reconcile more natural-language history when structured notes are insufficient. Preserve source evidence and the operator's reviewed acceptance criteria.
+4. Verify live provider consent, refresh, revocation and policy across identities and workspaces.
 
 ## Local integration and plugin management
 
-After the single-objective milestone, add an Integrations page for the current Windows user, Codex profile and ChatGPT workspace. Show what is installed, where it comes from, whether the current workspace allows it and whether its external connection is usable. Give the user a way to manage the underlying source, sign in through the supported flow and disconnect the correct grant. Start with read-only discovery. See [integration ownership and reuse](integration-manager.md).
+The Integrations page shows the current Codex session's local capabilities and account-bound apps. It manages settings through Codex and launches authorized provider flows. Expand provider-specific status, reauthorization and revocation only through supported operations on the correct grant. See [integration ownership and reuse](integration-manager.md).

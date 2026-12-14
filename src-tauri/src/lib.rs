@@ -287,6 +287,28 @@ pub fn run() {
             controller::controller_environment,
             #[cfg(desktop)]
             controller::controller_switch_workspace,
+            #[cfg(desktop)]
+            controller::controller_integrations,
+            #[cfg(desktop)]
+            controller::controller_edit_integration,
+            #[cfg(desktop)]
+            controller::controller_providers,
+            #[cfg(desktop)]
+            controller::controller_edit_provider,
+            #[cfg(desktop)]
+            controller::controller_sources,
+            #[cfg(desktop)]
+            controller::controller_save_sources,
+            #[cfg(desktop)]
+            controller::controller_discover,
+            #[cfg(desktop)]
+            controller::controller_recover_project,
+            #[cfg(desktop)]
+            controller::controller_project_queue,
+            #[cfg(desktop)]
+            controller::controller_enqueue_project,
+            #[cfg(desktop)]
+            controller::controller_queue_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

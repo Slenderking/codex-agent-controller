@@ -8,6 +8,7 @@ import FileText from "lucide-react/dist/esm/icons/file-text";
 import FlaskConical from "lucide-react/dist/esm/icons/flask-conical";
 import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import Layers from "lucide-react/dist/esm/icons/layers";
+import Plug from "lucide-react/dist/esm/icons/plug";
 import ServerCog from "lucide-react/dist/esm/icons/server-cog";
 import Bot from "lucide-react/dist/esm/icons/bot";
 import Info from "lucide-react/dist/esm/icons/info";
@@ -45,6 +46,15 @@ export function SettingsNav({
           onClick={() => onSelectSection("environments")}
         >
           Environments
+        </PanelNavItem>
+        <PanelNavItem
+          className="settings-nav"
+          icon={<Plug aria-hidden />}
+          active={activeSection === "integrations"}
+          showDisclosure={showDisclosure}
+          onClick={() => onSelectSection("integrations")}
+        >
+          Integrations
         </PanelNavItem>
         <PanelNavItem
           className="settings-nav"

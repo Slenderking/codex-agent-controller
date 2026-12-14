@@ -62,6 +62,9 @@
       "entitlements": "./Entitlements.plist",
       "infoPlist": "./Info.plist"
     },
-    "licenseFile": "../LICENSE"
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../docs/zip-license.txt": "licenses/zip.txt"
+    }
   }
 }

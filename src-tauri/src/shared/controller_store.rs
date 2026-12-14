@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use super::project_queue::ProjectQueue;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RunIntent {
@@ -179,9 +181,40 @@ impl RunStore {
         let bytes = serde_json::to_vec(run).map_err(|error| error.to_string())?;
         replace(&archive, &archive.join(format!("{}.json", run.id)), &bytes)
     }
+
+    pub(crate) fn load_queue(&self) -> Result<ProjectQueue, String> {
+        let queue: ProjectQueue = self.read("queue.json")?;
+        if queue.items.len() > 200
+            || queue.items.iter().any(|job| {
+                uuid::Uuid::parse_str(&job.id).is_err()
+                    || !job.repo.is_absolute()
+                    || job.spec.validate().is_err()
+            })
+        {
+            return Err("The project queue is invalid.".into());
+        }
+        Ok(queue)
+    }
+
+    pub(crate) fn read<T: Default + serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<T, String> {
+        match fs::read(self.root.join(name)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| "The saved controller data is invalid.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            Err(error) => Err(storage_error(error)),
+        }
+    }
+
+    pub(crate) fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+        replace(&self.root, &self.root.join(name), &bytes)
+    }
 }
 
-fn replace(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn replace(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new()

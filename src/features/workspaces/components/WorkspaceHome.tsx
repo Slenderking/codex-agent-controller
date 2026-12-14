@@ -8,6 +8,7 @@ import {
 } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ControllerPanel } from "@/features/controller/ControllerPanel";
+import { ProjectRecoveryPanel } from "@/features/controller/ProjectRecoveryPanel";
 import { isMobilePlatform } from "@utils/platformPaths";
 import type {
   AppOption,
@@ -374,6 +375,7 @@ export function WorkspaceHome({
       )}
 
       {!isMobilePlatform() && !showGitInitBanner && <ControllerPanel workspace={workspace} />}
+      {!isMobilePlatform() && <ProjectRecoveryPanel key={workspace.id} workspace={workspace} />}
 
       <div className="workspace-home-composer">
         <div className="composer">
