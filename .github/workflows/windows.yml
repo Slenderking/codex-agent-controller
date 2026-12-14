@@ -52,6 +52,7 @@ jobs:
       - run: npm test -- --maxWorkers=4
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build Windows installer
+        id: installer
         run: npm run tauri:build:win -- --bundles nsis --target x86_64-pc-windows-msvc
       - name: Smoke test installed build
         shell: pwsh
@@ -82,8 +83,14 @@ jobs:
             Stop-Process -Id $first.Id -Force
             $app = Wait-ControllerWindow $first.Id
             'The watchdog relaunched the application after forced process exit.'
-            if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
-              throw 'Application failed to shut down normally'
+            # Keep a process handle after WM_CLOSE. The watchdog owns the
+            # child handle and reports the child's exit status.
+            $null = $app.Handle
+            if (!$app.CloseMainWindow()) {
+              throw 'Could not send Close to the application window'
+            }
+            if (!$app.WaitForExit(15000)) {
+              throw 'The application process still ran after Close'
             }
             if (!$watchdog.WaitForExit(15000) -or $watchdog.ExitCode -ne 0) {
               throw 'The watchdog did not exit after an intentional Quit'
@@ -97,6 +104,7 @@ jobs:
           $uninstall = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
           if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exit code $($uninstall.ExitCode)" }
       - uses: actions/upload-artifact@v4
+        if: always() && steps.installer.outcome == 'success'
         with:
           name: codex-agent-controller-windows-x64
           path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
