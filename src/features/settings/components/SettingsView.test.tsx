@@ -752,24 +752,10 @@ describe("SettingsView Display", () => {
 });
 
 describe("SettingsView About", () => {
-  it("toggles automatic app update checks", async () => {
-    const onToggleAutomaticAppUpdateChecks = vi.fn();
-    renderAboutSection({
-      onToggleAutomaticAppUpdateChecks,
-      appSettings: { automaticAppUpdateChecksEnabled: false },
-    });
-
-    const row = screen
-      .getByText("Automatically check for app updates")
-      .closest(".settings-toggle-row") as HTMLElement | null;
-    if (!row) {
-      throw new Error("Expected automatic app update checks row");
-    }
-    fireEvent.click(within(row).getByRole("button"));
-
-    await waitFor(() => {
-      expect(onToggleAutomaticAppUpdateChecks).toHaveBeenCalledTimes(1);
-    });
+  it("points preview users to the installer and omits the inactive updater", () => {
+    renderAboutSection();
+    expect(screen.getByText(/install a new Windows build/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /check for updates/i })).toBeNull();
   });
 });
 

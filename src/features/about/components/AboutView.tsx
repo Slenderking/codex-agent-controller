@@ -44,9 +44,9 @@ export function AboutView() {
           <img
             className="about-icon"
             src="/app-icon.png"
-            alt="Codex Monitor icon"
+            alt="Codex Agent Controller icon"
           />
-          <div className="about-title">Codex Monitor</div>
+          <div className="about-title">Codex Agent Controller</div>
         </div>
         <div className="about-version">
           {version ? `Version ${version}` : "Version —"}
