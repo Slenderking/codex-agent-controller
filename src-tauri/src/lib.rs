@@ -302,6 +302,10 @@ pub fn run() {
             #[cfg(desktop)]
             controller::controller_discover,
             #[cfg(desktop)]
+            controller::controller_group_projects,
+            #[cfg(desktop)]
+            controller::controller_recover_groups,
+            #[cfg(desktop)]
             controller::controller_recover_project,
             #[cfg(desktop)]
             controller::controller_project_queue,

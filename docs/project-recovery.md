@@ -18,12 +18,24 @@ Use an existing Codex plugin or connected app in an interactive Codex thread whe
 
 ## Review and execution
 
+### Grouped recovery
+
+Use **Discover project groups** to scan the saved sources together. The catalog matches normalized repository, backup and transcript names, including common dated ZIP filenames. Two distinct snapshots must also share matching file content before the controller combines them. The controller orders versions by source timestamps and keeps the newest file at each path. It preserves files found only in older copies and leaves source backups untouched. Conflicting timestamps or paths and uncertain matches require review.
+
+Approve the groups and supply the exact sandboxed verification command once. The controller stages each selected project in its own local Git repository and adds it to the existing persistent queue. Codex analyzes user and assistant messages, known errors and the current source, then generates a structured objective, acceptance criteria, decisions, prior errors, and unfinished work. The queue keeps the analysis, runs one project at a time and advances after verified or blocked work. Use the existing queue controls to pause work. The queue retains the same project during a usage wait.
+
+ChatGPT JSON or ZIP exports are filtered by project title one conversation at a time. The parser drops unused branches, tool outputs and identifiable credential patterns. It reads relevant histories in bounded segments and sends only the segments and summaries needed for synthesis. Large files can be up to 64 MiB with a limit of 32 relevant text segments per project. Projects that exceed the analysis limits or have ambiguous history require review. History text stays outside the recovered source tree.
+
+GitHub grouped discovery first tries the connected ChatGPT app through read-only MCP. Public repository archives use the exact revision confirmed by that app. The independent GitHub CLI account is required for private archive transfers when the connected app lacks a whole-repository download operation. Google Drive and Dropbox continue to use approved rclone sources where their Codex connectors are unavailable. [Codex MCP tool call](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server/src/request_processors/mcp_processor.rs)
+
+### Individual recovery
+
 1. Select the newest appropriate source using its timestamp or Git revision. For competing archives, review the candidates before choosing one. GitHub snapshots are downloaded by immutable commit ID. ZIP archives get a new local Git baseline under `.codex-recovered-projects` beside the selected staging workspace. Local repositories keep their existing Git history. Repository code runs only later in the isolated worktree.
 2. Select related conversation backups and choose **Review project**. The importer looks for explicit objective, decision and unfinished-work markers in Markdown, text, Codex JSONL and ChatGPT JSON exports up to 4 MiB. A ZIP named for conversations, a transcript or ChatGPT can supply a `conversations.json` manifest within that limit. The importer includes the current ChatGPT branch and omits tool output. For exports with multiple chats, it only reads conversations titled for the selected project. Newer related notes take precedence for the objective. Evidence names and the source revision appear in the review. Add missing context or resolve inconsistencies before approval.
 3. Review the objective, set acceptance criteria and approve a verification command. The source baseline must still match when queued and when execution begins. The existing supervisor places a single native Codex goal at a time in its restricted worktree. Autonomous execution keeps the existing repository-only, approval and network restrictions.
 4. Choose **Run queue**. A run that passes verification advances the queue. A run that needs intervention preserves its worktree, thread and status while the next approved job proceeds. A quota wait retains the current job. A forced exit restores queue and run state; use **Resume** after an intentional quit or pause. **Pause queue** prevents another project from starting. Pause or Stop in the objective panel also interrupts the active run.
 
-The scanner caps files, response sizes, depth and archive expansion. ZIP extraction rejects path escapes, links, device names, credential-related paths and nested Git metadata. Review imported code before approving execution and keep archives within the scope of the selected Codex workspace. The first release handles one chosen source revision per project. Automated reconciliation of competing source archives and large multi-conversation exports remains on the roadmap.
+The scanner caps files, response sizes, depth and archive expansion. ZIP extraction rejects path escapes, links, device names, credential-related paths and nested Git metadata. Review imported code before approving execution and keep archives within the scope of the selected Codex workspace.
 
 ## Verification
 

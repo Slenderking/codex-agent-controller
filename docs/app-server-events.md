@@ -191,6 +191,13 @@ The Integrations page uses `plugin/installed`, `skills/list`,
 Its feature-specific subscription invalidates stale inventory after account
 updates and `mcpServer/oauthLogin/completed`.
 
+Grouped recovery calls `mcpServerStatus/list` and `mcpServer/tool/call` in an
+ephemeral thread for the explicitly allowlisted, read-only GitHub connector
+operations. Recovery analysis runs in an owned app-server with a read-only
+sandbox and inactive MCP tools. It collects `item/agentMessage/delta` for the
+specific recovery turn, requires a successful `turn/completed`, uses
+`turn/start.outputSchema` for the proposed objective and criteria, and
+discards the ephemeral threads with `thread/unsubscribe`.
 Notes:
 - `turn/start` now forwards the optional `serviceTier` override (`"fast"` for `/fast`, `null` for default/off) alongside `model`, `effort`, and `collaborationMode`.
 
@@ -235,7 +242,6 @@ Compared against Codex v2 request methods, CodexMonitor currently does not send:
 - `thread/rollback`
 - `thread/shellCommand`
 - `thread/unarchive`
-- `thread/unsubscribe`
 - `windowsSandbox/setupStart`
 
 ## Server Requests (App-Server -> CodexMonitor, v2)

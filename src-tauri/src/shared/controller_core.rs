@@ -15,6 +15,8 @@ use crate::types::{WorkspaceEntry, WorkspaceKind};
 use super::controller_repo;
 use super::controller_store::{CheckEvidence, RunIntent, RunPhase, RunRecord, RunSpec, RunStore};
 use super::project_queue::{JobState, ProjectJob, ProjectQueue};
+use super::recovery_codex::RecoveryPlan;
+use super::{recovery_codex, recovery_history};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RETRIES: u8 = 5;
@@ -66,6 +68,7 @@ impl ControllerHandle {
             connection: 0,
             server: None,
             verification: None,
+            recovery: None,
         };
         tauri::async_runtime::spawn(controller.serve(inbox, notices));
         Ok(Self {
@@ -126,6 +129,10 @@ enum Notice {
     Interaction,
     AccountChanged,
     Verification(u64, Result<CheckEvidence, String>),
+    Recovery {
+        id: String,
+        result: Result<RecoveryPlan, String>,
+    },
 }
 
 impl EventSink for ControllerEvents {
@@ -204,6 +211,7 @@ struct Controller {
     connection: u64,
     server: Option<Arc<WorkspaceSession>>,
     verification: Option<tokio::task::JoinHandle<()>>,
+    recovery: Option<(String, Option<oneshot::Sender<()>>)>,
 }
 
 fn now() -> i64 {
@@ -265,7 +273,7 @@ impl Controller {
     async fn apply(&mut self, command: RunCommand) -> Result<(), String> {
         match command {
             RunCommand::Start(entry, spec, launch) => {
-                if self.queue.queued().is_some() {
+                if self.recovery.is_some() || self.queue.queued().is_some() {
                     return Err(
                         "Pause the project queue before starting a separate objective.".into(),
                     );
@@ -279,6 +287,9 @@ impl Controller {
                         base: String::new(),
                         spec,
                         source_revision: None,
+                        recovery: None,
+                        recovery_plan: None,
+                        next_recovery_at: None,
                         context: None,
                         state: JobState::Running,
                         detail: String::new(),
@@ -294,7 +305,10 @@ impl Controller {
                 }
                 if self.queue.items.iter().any(|existing| {
                     existing.repo == job.repo
-                        && matches!(existing.state, JobState::Pending | JobState::Running)
+                        && matches!(
+                            existing.state,
+                            JobState::Pending | JobState::Analyzing | JobState::Running
+                        )
                 }) {
                     return Err("This repository already has a queued objective.".into());
                 }
@@ -306,6 +320,9 @@ impl Controller {
             }
             RunCommand::QueueEnabled(enabled, launch) => {
                 self.save_queue(|queue| queue.enabled = enabled)?;
+                if !enabled {
+                    self.cancel_recovery();
+                }
                 if self
                     .run
                     .as_ref()
@@ -318,12 +335,13 @@ impl Controller {
             RunCommand::CancelQueued(id) => {
                 self.reconcile_queue()?;
                 self.save_queue(|queue| {
-                    queue
-                        .items
-                        .retain(|job| job.id != id || job.state == JobState::Running);
+                    queue.items.retain(|job| {
+                        job.id != id || matches!(job.state, JobState::Analyzing | JobState::Running)
+                    });
                 })
             }
             RunCommand::Pause | RunCommand::Stop | RunCommand::Quit => {
+                self.cancel_recovery();
                 let queue_saved = if self.queue.enabled {
                     self.save_queue(|queue| queue.enabled = false)
                 } else {
@@ -357,6 +375,9 @@ impl Controller {
                 saved.and(queue_saved)
             }
             RunCommand::Resume(launch) => {
+                if self.recovery.is_some() {
+                    return Err("Pause the project queue before resuming another objective.".into());
+                }
                 let run = self.run()?;
                 if run.terminal() || run.intent == RunIntent::Running {
                     return Err("This run cannot be resumed.".into());
@@ -468,21 +489,164 @@ impl Controller {
 
     async fn advance_queue(&mut self) -> Result<(), String> {
         self.reconcile_queue()?;
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| !run.terminal() && run.phase != RunPhase::Blocked)
+        if self.recovery.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.terminal() && run.phase != RunPhase::Blocked)
         {
             return Ok(());
         }
         if let Some(job) = self.queue.queued().cloned() {
             let id = job.id.clone();
+            if job.next_recovery_at.is_some_and(|time| now() < time) {
+                return Ok(());
+            }
+            if job.recovery.is_some() {
+                return self.start_recovery(job);
+            }
             if let Err(error) = self.start_run(id.clone(), job, self.launch.clone()).await {
                 self.save_queue(|queue| queue.set_state(&id, JobState::NeedsAttention, error))?;
             }
             self.reconcile_queue()?;
         }
         Ok(())
+    }
+
+    fn start_recovery(&mut self, job: ProjectJob) -> Result<(), String> {
+        let input = job.recovery.ok_or("Recovery inputs are missing.")?;
+        let owner = job.context.ok_or("Recovery approval is missing.")?;
+        let id = job.id;
+        let approved: Vec<super::project_catalog::ProjectSource> =
+            self.store.read("project-sources.json")?;
+        if input.snapshot.repository != job.repo
+            || input.snapshot.revision != job.base
+            || input
+                .group
+                .histories
+                .iter()
+                .any(|history| !approved.contains(&history.source))
+        {
+            return self.save_queue(|queue| {
+                queue.set_state(
+                    &id,
+                    JobState::NeedsAttention,
+                    "Recovery permissions or the saved snapshot changed.".into(),
+                )
+            });
+        }
+        self.save_queue(|queue| {
+            queue.set_state(
+                &id,
+                JobState::Analyzing,
+                "Codex is reconstructing the objective from approved history.".into(),
+            )
+        })?;
+        let (cancel, mut cancellation) = oneshot::channel();
+        self.recovery = Some((id.clone(), Some(cancel)));
+        let events = self.events.clone();
+        let connection = self.connection;
+        let launch = self.launch.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let path = input.snapshot.repository.clone();
+                let (_, baseline) =
+                    tokio::task::spawn_blocking(move || controller_repo::preflight(&path))
+                        .await
+                        .map_err(|_| "Cannot inspect the recovered snapshot.")??;
+                if baseline != input.snapshot.revision {
+                    return Err(
+                        "The recovered snapshot changed. Review it before continuing.".into(),
+                    );
+                }
+                let history = tokio::select! {
+                    _ = &mut cancellation => return Err("Recovery analysis was paused.".into()),
+                    history = recovery_history::collect(&input.group) => history?,
+                };
+                recovery_codex::analyze(
+                    &launch,
+                    &owner,
+                    &input.group.name,
+                    &input.snapshot,
+                    &history,
+                    cancellation,
+                )
+                .await
+            }
+            .await;
+            let _ = events
+                .send((connection, Notice::Recovery { id, result }))
+                .await;
+        });
+        Ok(())
+    }
+
+    fn cancel_recovery(&mut self) {
+        if let Some((_, sender)) = self.recovery.as_mut() {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    fn finish_recovery(
+        &mut self,
+        id: &str,
+        result: Result<RecoveryPlan, String>,
+    ) -> Result<(), String> {
+        if !self
+            .recovery
+            .as_ref()
+            .is_some_and(|(active, _)| id == active)
+        {
+            return Ok(());
+        }
+        let cancelled = self
+            .recovery
+            .take()
+            .is_some_and(|(_, sender)| sender.is_none());
+        self.save_queue(|queue| {
+            let Some(job) = queue.items.iter_mut().find(|job| job.id == id) else {
+                return;
+            };
+            if cancelled {
+                job.state = JobState::Pending;
+                job.detail = "Recovery analysis paused.".into();
+                return;
+            }
+            match result {
+                Ok(plan) => {
+                    job.spec.objective = plan.objective.clone();
+                    job.spec.criteria = plan.criteria.clone();
+                    let needs_review = plan.human_review || job.spec.validate().is_err();
+                    job.recovery_plan = Some(plan);
+                    job.recovery = None;
+                    job.next_recovery_at = None;
+                    job.state = if needs_review {
+                        JobState::NeedsAttention
+                    } else {
+                        JobState::Pending
+                    };
+                    job.detail = if needs_review {
+                        "Review the reconstructed objective and criteria.".into()
+                    } else {
+                        "Codex reconstructed the approved project objective.".into()
+                    };
+                }
+                Err(error) if error == recovery_codex::USAGE_WAIT => {
+                    job.state = JobState::Pending;
+                    job.next_recovery_at = Some(now() + USAGE_WAIT_SECONDS);
+                    job.detail = error;
+                }
+                Err(error) => {
+                    if error == recovery_codex::IDENTITY_CHANGED {
+                        queue.enabled = false;
+                    }
+                    job.state = JobState::NeedsAttention;
+                    job.detail = error;
+                }
+            }
+        })
     }
 
     async fn tick(&mut self) {
@@ -740,6 +904,10 @@ impl Controller {
     }
 
     async fn notice(&mut self, notice: Notice) -> Result<(), String> {
+        let notice = match notice {
+            Notice::Recovery { id, result } => return self.finish_recovery(&id, result),
+            other => other,
+        };
         let Ok(run) = self.run() else { return Ok(()) };
         if run.intent != RunIntent::Running || self.server.is_none() || run.terminal() {
             return Ok(());
@@ -1014,7 +1182,7 @@ async fn identity(
     Ok((owner, workspace.to_owned()))
 }
 
-fn scoped_arguments(launch: &Launch) -> Result<String, String> {
+pub(super) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
     let mut args = parse_codex_args(launch.args.as_deref())?;
     let safe_profile = |value: &str| {
         !value.is_empty()
@@ -1095,7 +1263,10 @@ fn assert_scope(cwd: &Path, result: &Value) -> Result<(), String> {
     Ok(())
 }
 
-async fn confirm_mcp_scope(server: &WorkspaceSession, thread: &str) -> Result<(), String> {
+pub(super) async fn confirm_mcp_scope(
+    server: &WorkspaceSession,
+    thread: &str,
+) -> Result<(), String> {
     let inventory = rpc(
         server,
         "mcpServerStatus/list",
@@ -1194,6 +1365,7 @@ mod tests {
                 connection: 1,
                 server: None,
                 verification: None,
+                recovery: None,
             },
             rx,
         )
@@ -1232,6 +1404,9 @@ mod tests {
                             token_budget: 5000,
                         },
                         source_revision: None,
+                        recovery: None,
+                        recovery_plan: None,
+                        next_recovery_at: None,
                         context: Some("original owner".into()),
                         state: JobState::Pending,
                         detail: String::new(),

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -7,8 +7,10 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::shared::controller_core::{queue_owner, rpc, ControllerHandle, Launch, RunCommand};
 use crate::shared::controller_store::{RunIntent, RunRecord, RunSpec};
-use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft};
-use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue};
+use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
+use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue, RecoveryInput};
+use crate::shared::recovery_batch::{self, LocatedAsset, ProjectGroup};
+use crate::shared::recovery_codex::GithubDiscovery;
 use crate::shared::{controller_repo, integrations, project_catalog};
 use crate::state::AppState;
 
@@ -18,6 +20,7 @@ pub(crate) struct ControllerState {
     catalog_root: Option<PathBuf>,
     drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
     provider_edit: tokio::sync::Mutex<()>,
+    grouped: tokio::sync::Mutex<Option<(String, Vec<ProjectGroup>)>>,
 }
 
 #[derive(Clone)]
@@ -77,16 +80,214 @@ pub(crate) fn setup(app: &AppHandle) {
         catalog_root,
         drafts: tokio::sync::Mutex::new(HashMap::new()),
         provider_edit: tokio::sync::Mutex::new(()),
+        grouped: tokio::sync::Mutex::new(None),
     });
 }
 
 fn queue_view(mut queue: ProjectQueue) -> ProjectQueue {
     for job in &mut queue.items {
         job.context = None;
+        job.recovery = None;
         job.repo =
             crate::utils::normalize_windows_namespace_path(&job.repo.to_string_lossy()).into();
     }
     queue
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct GroupCatalog {
+    groups: Vec<ProjectGroup>,
+    errors: Vec<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn controller_group_projects(
+    workspace_id: String,
+    controller: State<'_, ControllerState>,
+    state: State<'_, AppState>,
+) -> Result<GroupCatalog, String> {
+    let _provider = controller
+        .provider_edit
+        .try_lock()
+        .map_err(|_| "Another discovery operation is active.")?;
+    let _gate = controller
+        .gate
+        .try_lock()
+        .map_err(|_| "Another Codex operation is active.")?;
+    let (cwd, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let owner = queue_owner(&server, &launch).await?;
+    let sources = read_sources(&controller)?;
+    let mut assets = Vec::new();
+    let mut errors = Vec::new();
+    let native = if sources
+        .iter()
+        .any(|source| source.kind == SourceKind::Github)
+    {
+        GithubDiscovery::open(&server, &cwd).await.ok()
+    } else {
+        None
+    };
+    for source in sources {
+        let result = if source.kind == SourceKind::Github {
+            let connected = if let Some(native) = &native {
+                native.list(&source).await
+            } else {
+                Err("The connected GitHub app is unavailable. Select an independent account if needed.".into())
+            };
+            match connected {
+                Ok(items) if !items.is_empty() || source.account.is_none() => Ok(items),
+                Err(error) if source.account.is_none() => Err(error),
+                _ => project_catalog::discover(&source).await,
+            }
+        } else {
+            project_catalog::discover(&source).await
+        };
+        match result {
+            Ok(items) => assets.extend(items.into_iter().map(|asset| LocatedAsset {
+                source: source.clone(),
+                asset,
+            })),
+            Err(error) => errors.push(format!("{} · {error}", source.location)),
+        }
+    }
+    if let Some(native) = native {
+        native.close().await;
+    }
+    if queue_owner(&server, &launch).await? != owner {
+        return Err("The workspace changed during discovery. Scan again.".into());
+    }
+    let groups = recovery_batch::group_assets(assets);
+    *controller.grouped.lock().await = Some((owner, groups.clone()));
+    Ok(GroupCatalog { groups, errors })
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct GroupOutcome {
+    name: String,
+    queued: bool,
+    detail: String,
+}
+
+#[tauri::command]
+pub(crate) async fn controller_recover_groups(
+    workspace_id: String,
+    projects: Vec<String>,
+    verification_command: Vec<String>,
+    token_budget: u32,
+    controller: State<'_, ControllerState>,
+    state: State<'_, AppState>,
+) -> Result<Vec<GroupOutcome>, String> {
+    let _provider = controller
+        .provider_edit
+        .try_lock()
+        .map_err(|_| "Another discovery operation is active.")?;
+    let _gate = controller
+        .gate
+        .try_lock()
+        .map_err(|_| "Another Codex operation is active.")?;
+    if projects.is_empty() || projects.len() > 25 {
+        return Err("Select one to twenty-five project groups.".into());
+    }
+    let (cwd, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let owner = queue_owner(&server, &launch).await?;
+    let approved = read_sources(&controller)?;
+    let groups: Vec<_> = controller
+        .grouped
+        .lock()
+        .await
+        .as_ref()
+        .filter(|(context, _)| context == &owner)
+        .ok_or("Discover project groups in the current Codex workspace first.")?
+        .1
+        .iter()
+        .filter(|group| projects.contains(&group.id))
+        .cloned()
+        .collect();
+    if groups.len() != projects.len()
+        || groups.iter().any(|group| {
+            group
+                .snapshots
+                .iter()
+                .chain(&group.histories)
+                .any(|item| !approved.contains(&item.source))
+        })
+    {
+        return Err("The selected groups or their authorized sources changed. Scan again.".into());
+    }
+    let folder = PathBuf::from(&cwd)
+        .canonicalize()
+        .map_err(|_| "The staging workspace is unavailable.")?;
+    let parent = folder
+        .parent()
+        .ok_or("Choose a staging workspace with a parent folder.")?;
+    let handle = controller.handle.as_ref().map_err(Clone::clone)?;
+    let mut outcomes = Vec::new();
+    let use_native = groups.iter().any(|group| {
+        group
+            .snapshots
+            .iter()
+            .any(|item| item.asset.reference.starts_with("codex:"))
+    });
+    let native = if use_native {
+        GithubDiscovery::open(&server, &cwd).await.ok()
+    } else {
+        None
+    };
+    for mut group in groups {
+        let name = group.name.clone();
+        let result = async {
+            let spec = RunSpec { objective: format!("Recover {name}"), criteria: "Codex will reconstruct the acceptance criteria.".into(),
+                verification_command: verification_command.clone(), token_budget };
+            spec.validate()?;
+            if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
+            let mut public = HashSet::new();
+            for item in &mut group.snapshots {
+                if item.asset.reference.starts_with("codex:") {
+                    let codex = native.as_ref().ok_or("The connected GitHub app is unavailable.")?;
+                    if codex.pin(&mut item.asset).await? {
+                        public.insert(item.asset.reference.clone());
+                    } else if item.source.account.is_none() {
+                        return Err("This private repository needs an approved GitHub CLI account for archive retrieval.".into());
+                    }
+                }
+            }
+            group.snapshots.sort_by(|a, b| b.asset.modified.cmp(&a.asset.modified).then_with(|| a.asset.reference.cmp(&b.asset.reference)));
+            let snapshot = recovery_batch::reconstruct(&group, parent, &public).await?;
+            if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
+            let detail = format!("{} files recovered. {} unique older files preserved.", snapshot.files, snapshot.retained);
+            let source_revision = group.snapshots.first().and_then(|item| item.asset.revision.clone()).unwrap_or_else(|| snapshot.revision.clone());
+            handle.command(RunCommand::Enqueue(ProjectJob {
+                id: uuid::Uuid::new_v4().to_string(), repo: snapshot.repository.clone(), base: snapshot.revision.clone(),
+                spec, source_revision: Some(source_revision), context: Some(owner.clone()),
+                state: JobState::Pending, detail: detail.clone(), recovery: Some(RecoveryInput { group, snapshot }),
+                recovery_plan: None, next_recovery_at: None,
+            }, launch.clone())).await?;
+            Ok::<_, String>(detail)
+        }.await;
+        outcomes.push(match result {
+            Ok(detail) => GroupOutcome {
+                name,
+                queued: true,
+                detail,
+            },
+            Err(detail) => GroupOutcome {
+                name,
+                queued: false,
+                detail,
+            },
+        });
+    }
+    if let Some(native) = native {
+        native.close().await;
+    }
+    if outcomes.iter().any(|outcome| outcome.queued) {
+        handle
+            .command(RunCommand::QueueEnabled(true, launch))
+            .await?;
+    }
+    Ok(outcomes)
 }
 
 #[tauri::command]
@@ -344,6 +545,9 @@ pub(crate) async fn controller_enqueue_project(
                 base,
                 spec,
                 source_revision: Some(draft.source_revision),
+                recovery: None,
+                recovery_plan: None,
+                next_recovery_at: None,
                 context: Some(owner),
                 state: JobState::Pending,
                 detail: "Waiting for the project queue.".into(),

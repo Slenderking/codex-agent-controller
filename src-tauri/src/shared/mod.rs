@@ -26,3 +26,9 @@ pub(crate) mod project_queue;
 pub(crate) mod integrations;
 #[cfg(desktop)]
 pub(crate) mod project_catalog;
+#[cfg(desktop)]
+pub(crate) mod recovery_batch;
+#[cfg(desktop)]
+pub(crate) mod recovery_history;
+#[cfg(desktop)]
+pub(crate) mod recovery_codex;
