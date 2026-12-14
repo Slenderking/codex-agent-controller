@@ -122,7 +122,7 @@ fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
         })
         .ok_or_else(|| format!("Install {program} and add it to PATH to use this source."))?;
     let mut command = tokio_command(path);
-    Ok(command)
+    command
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
@@ -135,7 +135,7 @@ fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
             .env_remove("GH_ENTERPRISE_TOKEN")
             .env_remove("GITHUB_ENTERPRISE_TOKEN");
     }
-    command
+    Ok(command)
 }
 
 async fn capture(program: &str, args: &[&str], max: u64) -> Result<Vec<u8>, String> {
