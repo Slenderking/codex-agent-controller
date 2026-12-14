@@ -63,21 +63,36 @@ jobs:
           New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
           $setup = Start-Process -FilePath $bundle.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru -WindowStyle Hidden
           if ($setup.ExitCode -ne 0) { throw "Installer exit code $($setup.ExitCode)" }
-          $app = Start-Process -FilePath (Join-Path $installDir 'codex-monitor.exe') -PassThru -WindowStyle Hidden
-          try {
+          $exe = Join-Path $installDir 'codex-monitor.exe'
+          $watchdog = Start-Process -FilePath $exe -ArgumentList '--watchdog' -PassThru -WindowStyle Hidden
+          function Wait-ControllerWindow([int]$previousPid) {
             $deadline = (Get-Date).AddSeconds(30)
             do {
               Start-Sleep -Milliseconds 500
-              $app.Refresh()
-              if ($app.HasExited) { throw "Application exited on launch with code $($app.ExitCode)" }
-              if ($app.MainWindowHandle -ne 0) { break }
+              if ($watchdog.HasExited) { throw "Watchdog exited with code $($watchdog.ExitCode)" }
+              $found = Get-Process -Name codex-monitor -ErrorAction SilentlyContinue |
+                Where-Object { $_.Id -ne $watchdog.Id -and $_.Id -ne $previousPid -and $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 } |
+                Select-Object -First 1
+              if ($found) { return $found }
             } while ((Get-Date) -lt $deadline)
-            if ($app.MainWindowHandle -eq 0) { throw 'Application did not create its main window' }
+            throw 'Application did not create its main window'
+          }
+          try {
+            $first = Wait-ControllerWindow 0
+            Stop-Process -Id $first.Id -Force
+            $app = Wait-ControllerWindow $first.Id
+            'The watchdog relaunched the application after forced process exit.'
             if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
               throw 'Application failed to shut down normally'
             }
+            if (!$watchdog.WaitForExit(15000) -or $watchdog.ExitCode -ne 0) {
+              throw 'The watchdog did not exit after an intentional Quit'
+            }
           } finally {
-            if (!$app.HasExited) { Stop-Process -InputObject $app -Force }
+            if (!$watchdog.HasExited) { Stop-Process -InputObject $watchdog -Force }
+            Get-Process -Name codex-monitor -ErrorAction SilentlyContinue |
+              Where-Object Path -eq $exe |
+              Stop-Process -Force
           }
           $uninstall = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
           if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exit code $($uninstall.ExitCode)" }

@@ -23,7 +23,7 @@ The controller keeps checkpoints in the current user's local application data. I
 
 ## Optional Windows restart
 
-The [restart helper](scripts/windows-restart.ps1) registers a Task Scheduler entry for the signed-in user. It can start the app at sign-in and retry failed launches three times. Launch through it while enabled so the scheduler supervises that process. A normal Quit saves a pause and exits successfully. The installer does not enable startup automatically.
+The [restart helper](scripts/windows-restart.ps1) registers a Task Scheduler entry for the signed-in user. It starts the installed app's watchdog mode, which can relaunch the GUI after a crash, up to three times. Launch through the task while enabled. A normal Quit saves a pause and exits successfully. The installer does not enable startup automatically.
 
 ```powershell
 ./scripts/windows-restart.ps1 -Action Enable -ControllerExe 'C:\path\to\installed\codex-monitor.exe'

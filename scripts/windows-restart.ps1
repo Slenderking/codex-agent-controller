@@ -20,11 +20,10 @@ switch ($Action) {
         if ($installed.PSIsContainer -or $installed.Name -ne 'codex-monitor.exe') {
             throw 'Select the codex-monitor.exe installed by Codex Agent Controller.'
         }
-        $taskAction = New-ScheduledTaskAction -Execute $installed.FullName -WorkingDirectory $installed.DirectoryName
+        $taskAction = New-ScheduledTaskAction -Execute $installed.FullName -Argument '--watchdog' -WorkingDirectory $installed.DirectoryName
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
         $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
-        $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-            -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         if ($PSCmdlet.ShouldProcess($taskName, 'Enable same-user launch and restart')) {
             Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $taskAction -Trigger $trigger `
