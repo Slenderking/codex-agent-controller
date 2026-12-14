@@ -1,13 +1,29 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
-use crate::shared::controller_core::{rpc, ControllerHandle, Launch, RunCommand};
+use crate::shared::controller_core::{queue_owner, rpc, ControllerHandle, Launch, RunCommand};
 use crate::shared::controller_store::{RunIntent, RunRecord, RunSpec};
+use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft};
+use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue};
+use crate::shared::{controller_repo, integrations, project_catalog};
 use crate::state::AppState;
 
 pub(crate) struct ControllerState {
     handle: Result<ControllerHandle, String>,
     gate: tokio::sync::Mutex<()>,
+    catalog_root: Option<PathBuf>,
+    drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
+}
+
+#[derive(Clone)]
+struct ApprovedDraft {
+    repository: PathBuf,
+    owner: String,
+    baseline: String,
 }
 
 fn project_view(record: Option<RunRecord>) -> Value {
@@ -25,6 +41,11 @@ fn project_view(record: Option<RunRecord>) -> Value {
 pub(crate) fn setup(app: &AppHandle) {
     let state = app.state::<AppState>();
     let launch = tauri::async_runtime::block_on(launch(&state));
+    let catalog_root = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|path| path.join("controller"));
     let handle = app
         .path()
         .app_local_data_dir()
@@ -32,18 +53,290 @@ pub(crate) fn setup(app: &AppHandle) {
         .and_then(|path| ControllerHandle::spawn(path.join("controller"), launch));
     if let Ok(handle) = &handle {
         let mut view = handle.subscribe();
-        let app = app.clone();
+        let run_app = app.clone();
         tauri::async_runtime::spawn(async move {
             while view.changed().await.is_ok() {
                 let state = view.borrow_and_update().clone();
-                let _ = app.emit("controller-run", project_view(state));
+                let _ = run_app.emit("controller-run", project_view(state));
+            }
+        });
+        let mut queue = handle.subscribe_queue();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while queue.changed().await.is_ok() {
+                let state = queue.borrow_and_update().clone();
+                let _ = app.emit("controller-queue", queue_view(state));
             }
         });
     }
     app.manage(ControllerState {
         handle,
         gate: tokio::sync::Mutex::new(()),
+        catalog_root,
+        drafts: tokio::sync::Mutex::new(HashMap::new()),
     });
+}
+
+fn queue_view(mut queue: ProjectQueue) -> ProjectQueue {
+    for job in &mut queue.items {
+        job.context = None;
+        job.repo =
+            crate::utils::normalize_windows_namespace_path(&job.repo.to_string_lossy()).into();
+    }
+    queue
+}
+
+async fn workspace_session(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<
+    (
+        String,
+        std::sync::Arc<crate::backend::app_server::WorkspaceSession>,
+    ),
+    String,
+> {
+    let cwd = state
+        .workspaces
+        .lock()
+        .await
+        .get(workspace_id)
+        .map(|entry| entry.path.clone())
+        .ok_or("Select a repository first.")?;
+    let server = state
+        .sessions
+        .lock()
+        .await
+        .get(workspace_id)
+        .cloned()
+        .ok_or("Connect the repository to Codex first.")?;
+    Ok((cwd, server))
+}
+
+#[tauri::command]
+pub(crate) async fn controller_integrations(
+    workspace_id: String,
+    state: State<'_, AppState>,
+) -> Result<integrations::Inventory, String> {
+    let (cwd, server) = workspace_session(&state, &workspace_id).await?;
+    Ok(integrations::inventory(&server, &cwd).await)
+}
+
+#[tauri::command]
+pub(crate) async fn controller_edit_integration(
+    workspace_id: String,
+    edit: integrations::IntegrationEdit,
+    state: State<'_, AppState>,
+    controller: State<'_, ControllerState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let _guard = controller.gate.lock().await;
+    check_shared_account(&app)?;
+    let (cwd, server) = workspace_session(&state, &workspace_id).await?;
+    if let Some(link) = integrations::edit(&server, &cwd, edit).await? {
+        app.opener()
+            .open_url(link, None::<&str>)
+            .map_err(|_| "Cannot open the provider authorization page.")?;
+    }
+    Ok(())
+}
+
+fn read_sources(state: &ControllerState) -> Result<Vec<ProjectSource>, String> {
+    state.handle.as_ref().map_err(Clone::clone)?;
+    let directory = state
+        .catalog_root
+        .as_ref()
+        .ok_or("Cannot find private app storage.")?;
+    match std::fs::read(directory.join("project-sources.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "The saved discovery sources are invalid.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err("Cannot read the saved discovery sources.".into()),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn controller_sources(
+    controller: State<'_, ControllerState>,
+) -> Result<Vec<ProjectSource>, String> {
+    read_sources(&controller)
+}
+
+#[tauri::command]
+pub(crate) async fn controller_save_sources(
+    sources: Vec<ProjectSource>,
+    controller: State<'_, ControllerState>,
+) -> Result<(), String> {
+    let _guard = controller.gate.lock().await;
+    controller.handle.as_ref().map_err(Clone::clone)?;
+    if sources.len() > 16 {
+        return Err("Configure at most 16 project sources.".into());
+    }
+    for source in &sources {
+        source.validate()?;
+    }
+    let directory = controller
+        .catalog_root
+        .as_ref()
+        .ok_or("Cannot find private app storage.")?;
+    let bytes =
+        serde_json::to_vec(&sources).map_err(|_| "Cannot serialize the discovery sources.")?;
+    crate::shared::controller_store::replace(
+        directory,
+        &directory.join("project-sources.json"),
+        &bytes,
+    )
+}
+
+#[tauri::command]
+pub(crate) async fn controller_discover(
+    source: ProjectSource,
+    controller: State<'_, ControllerState>,
+) -> Result<Vec<ProjectAsset>, String> {
+    if !read_sources(&controller)?.contains(&source) {
+        return Err("Save the discovery source before scanning.".into());
+    }
+    project_catalog::discover(&source).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftView {
+    id: String,
+    draft: RecoveryDraft,
+}
+
+#[tauri::command]
+pub(crate) async fn controller_recover_project(
+    workspace_id: String,
+    source: ProjectSource,
+    reference: String,
+    backups: Vec<(ProjectSource, String)>,
+    controller: State<'_, ControllerState>,
+    state: State<'_, AppState>,
+) -> Result<DraftView, String> {
+    let approved = read_sources(&controller)?;
+    if !approved.contains(&source)
+        || backups.len() > 4
+        || backups.iter().any(|(source, _)| !approved.contains(source))
+    {
+        return Err("Every source must be in the saved discovery scope. Select up to four conversation backups.".into());
+    }
+    let (cwd, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let owner = queue_owner(&server, &launch).await?;
+    let path = PathBuf::from(cwd)
+        .canonicalize()
+        .map_err(|_| "The staging workspace is unavailable.")?;
+    let parent = path
+        .parent()
+        .ok_or("Select a staging workspace with a parent folder.")?;
+    let mut draft = project_catalog::recover(&source, &reference, &backups, parent).await?;
+    if queue_owner(&server, &launch).await? != owner {
+        return Err(
+            "The Codex workspace changed during recovery. Review the project before queueing it."
+                .into(),
+        );
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut cached = controller.drafts.lock().await;
+    if cached.len() >= 16 {
+        cached.clear();
+    }
+    cached.insert(
+        id.clone(),
+        ApprovedDraft {
+            repository: draft.repository.clone(),
+            owner,
+            baseline: draft.baseline.clone(),
+        },
+    );
+    draft.repository =
+        crate::utils::normalize_windows_namespace_path(&draft.repository.to_string_lossy()).into();
+    Ok(DraftView { id, draft })
+}
+
+#[tauri::command]
+pub(crate) fn controller_project_queue(
+    controller: State<'_, ControllerState>,
+) -> Result<ProjectQueue, String> {
+    Ok(queue_view(
+        controller.handle.as_ref().map_err(Clone::clone)?.queue(),
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn controller_enqueue_project(
+    workspace_id: String,
+    draft_id: String,
+    spec: RunSpec,
+    controller: State<'_, ControllerState>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _guard = controller.gate.lock().await;
+    let draft = controller
+        .drafts
+        .lock()
+        .await
+        .get(&draft_id)
+        .cloned()
+        .ok_or("Recover and review the project before queueing it.")?;
+    let (_, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let owner = queue_owner(&server, &launch).await?;
+    if owner != draft.owner {
+        return Err(
+            "Select the original Codex workspace before queueing this recovered project.".into(),
+        );
+    }
+    let (repository, base) =
+        tokio::task::spawn_blocking(move || controller_repo::preflight(&draft.repository))
+            .await
+            .map_err(|_| "Repository check stopped.")??;
+    if base != draft.baseline {
+        return Err(
+            "The repository advanced during review. Recover and review the latest revision.".into(),
+        );
+    }
+    controller
+        .handle
+        .as_ref()
+        .map_err(Clone::clone)?
+        .command(RunCommand::Enqueue(
+            ProjectJob {
+                id: uuid::Uuid::new_v4().to_string(),
+                repo: repository,
+                base,
+                spec,
+                context: Some(owner),
+                state: JobState::Pending,
+                detail: "Waiting for the project queue.".into(),
+            },
+            launch,
+        ))
+        .await?;
+    controller.drafts.lock().await.remove(&draft_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn controller_queue_action(
+    enabled: Option<bool>,
+    remove: Option<String>,
+    controller: State<'_, ControllerState>,
+) -> Result<(), String> {
+    let _guard = controller.gate.lock().await;
+    let command = match (enabled, remove) {
+        (Some(enabled), None) => RunCommand::QueueEnabled(enabled),
+        (None, Some(id)) => RunCommand::CancelQueued(id),
+        _ => return Err("Choose one project queue action.".into()),
+    };
+    controller
+        .handle
+        .as_ref()
+        .map_err(Clone::clone)?
+        .command(command)
+        .await
 }
 
 async fn launch(state: &AppState) -> Launch {

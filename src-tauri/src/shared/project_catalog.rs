@@ -1,0 +1,786 @@
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+
+use super::process_core::tokio_command;
+
+const LIST_BYTES: u64 = 2 * 1024 * 1024;
+const ARCHIVE_BYTES: u64 = 96 * 1024 * 1024;
+const EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+const NOTES_BYTES: u64 = 256 * 1024;
+const MAX_PROJECTS: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SourceKind {
+    Local,
+    Drive,
+    Dropbox,
+    Github,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectSource {
+    pub kind: SourceKind,
+    pub location: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AssetKind {
+    Repository,
+    Archive,
+    Conversation,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectAsset {
+    pub kind: AssetKind,
+    pub name: String,
+    pub reference: String,
+    pub modified: i64,
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecoveryDraft {
+    pub repository: PathBuf,
+    pub source_revision: String,
+    #[serde(skip)]
+    pub baseline: String,
+    pub objective: String,
+    pub decisions: Vec<String>,
+    pub unfinished: Vec<String>,
+    pub evidence: Vec<String>,
+}
+
+fn slug(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        && value != "."
+        && value != ".."
+}
+
+fn remote_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() < 1024
+        && value.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && !segment
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, ':' | '\\' | '*' | '?' | '[' | ']'))
+        })
+}
+
+impl ProjectSource {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let valid = match self.kind {
+            SourceKind::Local => Path::new(&self.location).is_absolute(),
+            SourceKind::Github => slug(&self.location),
+            SourceKind::Drive | SourceKind::Dropbox => self
+                .location
+                .split_once(':')
+                .is_some_and(|(remote, folder)| slug(remote) && remote_path(folder)),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("Enter a folder path, a named rclone remote and folder, or a GitHub owner.".into())
+        }
+    }
+}
+
+// Bytes from the provider go only to this reader. Credentials remain with
+// the provider tool and no provider diagnostics are sent to the webview.
+async fn capture(program: &str, args: &[&str], max: u64) -> Result<Vec<u8>, String> {
+    let task = async {
+        let mut command = tokio_command(program);
+        command
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped());
+        if program == "gh" {
+            command
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_HOST", "github.com")
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN")
+                .env_remove("GH_ENTERPRISE_TOKEN")
+                .env_remove("GITHUB_ENTERPRISE_TOKEN");
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| format!("Install {program} and add it to PATH to use this source."))?;
+        let stdout = child.stdout.take().ok_or("Cannot read provider output.")?;
+        let mut result = Vec::new();
+        stdout
+            .take(max + 1)
+            .read_to_end(&mut result)
+            .await
+            .map_err(|_| "Cannot read provider output.")?;
+        if result.len() as u64 > max {
+            return Err("The provider result exceeds the import limit.".into());
+        }
+        if !child.wait().await.is_ok_and(|status| status.success()) {
+            return Err(format!("{program} could not access the selected source. Check its existing login and permissions."));
+        }
+        Ok(result)
+    };
+    tokio::time::timeout(Duration::from_secs(90), task)
+        .await
+        .map_err(|_| "The provider did not respond in time.")?
+}
+
+async fn verify_remote(source: &ProjectSource) -> Result<(), String> {
+    let (name, _) = source
+        .location
+        .split_once(':')
+        .ok_or("Select a named remote.")?;
+    let kind = if source.kind == SourceKind::Drive {
+        "drive"
+    } else {
+        "dropbox"
+    };
+    let records = capture(
+        "rclone",
+        &[
+            "listremotes",
+            "--name",
+            name,
+            "--type",
+            kind,
+            "--source",
+            "file",
+            "--exact",
+        ],
+        LIST_BYTES,
+    )
+    .await?;
+    if String::from_utf8_lossy(&records)
+        .lines()
+        .any(|entry| entry.trim() == format!("{name}:"))
+    {
+        Ok(())
+    } else {
+        Err("The named rclone remote is not configured for this provider.".into())
+    }
+}
+
+pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>, String> {
+    source.validate()?;
+    let mut assets = match source.kind {
+        SourceKind::Local => {
+            let source = source.clone();
+            tokio::task::spawn_blocking(move || local_assets(Path::new(&source.location)))
+                .await
+                .map_err(|_| "Local scan stopped.")??
+        }
+        SourceKind::Github => {
+            let query = "query($owner:String!){repositoryOwner(login:$owner){repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{nameWithOwner isArchived pushedAt defaultBranchRef{target{oid}}}}}}";
+            let output = capture(
+                "gh",
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "graphql",
+                    "-f",
+                    &format!("query={query}"),
+                    "-f",
+                    &format!("owner={}", source.location),
+                ],
+                LIST_BYTES,
+            )
+            .await?;
+            let values: serde_json::Value =
+                serde_json::from_slice(&output).map_err(|_| "Invalid GitHub repository list.")?;
+            let rows = values
+                .pointer("/data/repositoryOwner/repositories/nodes")
+                .and_then(serde_json::Value::as_array)
+                .ok_or("GitHub did not return this owner's repositories.")?;
+            rows.iter()
+                .filter_map(|row| {
+                    let name = row["nameWithOwner"].as_str()?;
+                    let (owner, repo) = name.split_once('/')?;
+                    let revision = row["defaultBranchRef"]["target"]["oid"].as_str()?;
+                    if !owner.eq_ignore_ascii_case(&source.location)
+                        || !slug(repo)
+                        || !valid_revision(revision)
+                        || row["isArchived"].as_bool() != Some(false)
+                    {
+                        return None;
+                    }
+                    Some(ProjectAsset {
+                        kind: AssetKind::Archive,
+                        name: name.into(),
+                        reference: name.into(),
+                        revision: Some(revision.into()),
+                        modified: timestamp(row["pushedAt"].as_str()),
+                    })
+                })
+                .collect()
+        }
+        SourceKind::Drive | SourceKind::Dropbox => {
+            verify_remote(source).await?;
+            let output = capture(
+                "rclone",
+                &[
+                    "lsjson",
+                    &source.location,
+                    "--max-depth",
+                    "3",
+                    "--files-only",
+                    "--include",
+                    "*.zip",
+                    "--include",
+                    "*.jsonl",
+                    "--include",
+                    "*.json",
+                    "--include",
+                    "*.md",
+                    "--include",
+                    "*.txt",
+                ],
+                LIST_BYTES,
+            )
+            .await?;
+            let values: Vec<serde_json::Value> =
+                serde_json::from_slice(&output).map_err(|_| "Invalid cloud backup list.")?;
+            values
+                .iter()
+                .filter_map(|row| {
+                    let path = row["Path"].as_str()?;
+                    let kind = file_kind(Path::new(path))?;
+                    let limit = if kind == AssetKind::Archive {
+                        ARCHIVE_BYTES
+                    } else {
+                        NOTES_BYTES
+                    };
+                    if !remote_path(path) || row["Size"].as_u64().unwrap_or(u64::MAX) > limit {
+                        return None;
+                    }
+                    Some(ProjectAsset {
+                        kind,
+                        name: Path::new(path).file_name()?.to_str()?.into(),
+                        reference: path.into(),
+                        revision: None,
+                        modified: timestamp(row["ModTime"].as_str()),
+                    })
+                })
+                .collect()
+        }
+    };
+    assets.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.reference.cmp(&b.reference))
+    });
+    assets.truncate(MAX_PROJECTS);
+    Ok(assets)
+}
+
+fn valid_revision(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn timestamp(value: Option<&str>) -> i64 {
+    value
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        .map(|t| t.timestamp())
+        .unwrap_or_default()
+}
+
+fn file_kind(path: &Path) -> Option<AssetKind> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        return Some(AssetKind::Archive);
+    }
+    if name != "package.json"
+        && name != "package-lock.json"
+        && (name.contains("conversation")
+            || name.contains("transcript")
+            || name.contains("backup")
+            || name.starts_with("rollout-")
+            || name == "project-plan.md"
+            || name == "todo.md")
+        && [".md", ".txt", ".json", ".jsonl"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+    {
+        return Some(AssetKind::Conversation);
+    }
+    None
+}
+
+fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "Cannot open the local discovery folder.")?;
+    let mut pending = vec![(root, 0)];
+    let mut assets = Vec::new();
+    let mut scanned = 0;
+    while let Some((directory, depth)) = pending.pop() {
+        if directory.join(".git").exists() {
+            let name = directory
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            assets.push(ProjectAsset {
+                kind: AssetKind::Repository,
+                name,
+                reference: directory.to_string_lossy().into_owned(),
+                modified: 0,
+                revision: None,
+            });
+        }
+        for item in std::fs::read_dir(&directory)
+            .map_err(|_| "Cannot read a discovery directory.")?
+            .flatten()
+        {
+            scanned += 1;
+            if scanned > 10_000 {
+                return Err("Select a narrower local discovery folder.".into());
+            }
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            if path.canonicalize().ok().as_ref() != Some(&path) || name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_dir()
+                && depth < 2
+                && !["node_modules", "target", "dist", "vendor"].contains(&name.as_str())
+            {
+                pending.push((path, depth + 1));
+            } else if kind.is_file() {
+                let Some(kind) = file_kind(&path) else {
+                    continue;
+                };
+                let Some(meta) = item.metadata().ok() else {
+                    continue;
+                };
+                let max = if kind == AssetKind::Archive {
+                    ARCHIVE_BYTES
+                } else {
+                    NOTES_BYTES
+                };
+                if meta.len() > max {
+                    continue;
+                }
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp())
+                    .unwrap_or_default();
+                assets.push(ProjectAsset {
+                    kind,
+                    name,
+                    reference: path.to_string_lossy().into_owned(),
+                    modified,
+                    revision: None,
+                });
+            }
+        }
+    }
+    Ok(assets)
+}
+
+fn safe_local(source: &ProjectSource, reference: &str) -> Result<PathBuf, String> {
+    let root = Path::new(&source.location)
+        .canonicalize()
+        .map_err(|_| "The discovery folder is unavailable.")?;
+    let reference = Path::new(reference);
+    let path = reference
+        .canonicalize()
+        .map_err(|_| "The selected backup is unavailable.")?;
+    if !path.starts_with(&root) || path != reference {
+        return Err(
+            "The selected entry is outside the authorized local folder or was redirected.".into(),
+        );
+    }
+    Ok(path)
+}
+
+async fn retrieve(
+    source: &ProjectSource,
+    asset: &ProjectAsset,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    match source.kind {
+        SourceKind::Local => {
+            let path = safe_local(source, &asset.reference)?;
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(max + 1).read_to_end(&mut bytes))
+                    .map_err(|_| "Cannot read the selected backup.")?;
+                if bytes.len() as u64 > max {
+                    return Err("The selected backup exceeds the import limit.".into());
+                }
+                Ok(bytes)
+            })
+            .await
+            .map_err(|_| "Local retrieval stopped.")?
+        }
+        SourceKind::Drive | SourceKind::Dropbox => {
+            if !remote_path(&asset.reference) {
+                return Err("Invalid backup path.".into());
+            }
+            verify_remote(source).await?;
+            let target = format!("{}/{}", source.location, asset.reference);
+            capture(
+                "rclone",
+                &["cat", &target, "--head", &(max + 1).to_string()],
+                max,
+            )
+            .await
+        }
+        SourceKind::Github => {
+            let (owner, repo) = asset
+                .reference
+                .split_once('/')
+                .ok_or("Invalid GitHub repository.")?;
+            let revision = asset
+                .revision
+                .as_deref()
+                .filter(|v| valid_revision(v))
+                .ok_or("GitHub did not report an immutable revision.")?;
+            if !owner.eq_ignore_ascii_case(&source.location) || !slug(repo) {
+                return Err("Repository is outside the selected GitHub owner.".into());
+            }
+            let route = format!("repos/{owner}/{repo}/zipball/{revision}");
+            capture("gh", &["api", "--hostname", "github.com", &route], max).await
+        }
+    }
+}
+
+pub(crate) async fn recover(
+    source: &ProjectSource,
+    selected: &str,
+    backups: &[(ProjectSource, String)],
+    staging_parent: &Path,
+) -> Result<RecoveryDraft, String> {
+    let asset = selected_asset(source, selected, false).await?;
+    let mut notes = Vec::new();
+    for (source, reference) in backups {
+        let backup = selected_asset(source, reference, true).await?;
+        let bytes = retrieve(source, &backup, NOTES_BYTES).await?;
+        notes.push((backup, bytes));
+    }
+    notes.sort_by_key(|(asset, _)| asset.modified);
+    let repository = if asset.kind == AssetKind::Repository {
+        safe_local(source, &asset.reference)?
+    } else {
+        let data = retrieve(source, &asset, ARCHIVE_BYTES).await?;
+        let parent = staging_parent.to_path_buf();
+        tokio::task::spawn_blocking(move || import_archive(&parent, data))
+            .await
+            .map_err(|_| "Archive import stopped.")??
+    };
+    let (_, head) = super::controller_repo::preflight(&repository)?;
+    let mut draft = RecoveryDraft {
+        repository,
+        source_revision: asset.revision.unwrap_or_else(|| head.clone()),
+        baseline: head,
+        objective: String::new(),
+        decisions: Vec::new(),
+        unfinished: Vec::new(),
+        evidence: vec![asset.name],
+    };
+    for (backup, bytes) in notes {
+        analyze_notes(&mut draft, &String::from_utf8_lossy(&bytes));
+        draft.evidence.push(backup.name);
+    }
+    Ok(draft)
+}
+
+async fn selected_asset(
+    source: &ProjectSource,
+    reference: &str,
+    is_backup: bool,
+) -> Result<ProjectAsset, String> {
+    discover(source)
+        .await?
+        .into_iter()
+        .find(|asset| {
+            asset.reference == reference && (asset.kind == AssetKind::Conversation) == is_backup
+        })
+        .ok_or_else(|| "The selected backup or repository is no longer in scope.".into())
+}
+
+fn archive_path(relative: &Path) -> bool {
+    relative.components().all(|part| {
+        let Component::Normal(part) = part else {
+            return false;
+        };
+        let Some(part) = part.to_str() else {
+            return false;
+        };
+        let part = part.to_ascii_lowercase();
+        let stem = part.split('.').next().unwrap_or_default();
+        !part.ends_with(['.', ' '])
+            && !part.is_empty()
+            && !part.chars().any(|c| {
+                c.is_control() || matches!(c, ':' | '\\' | '<' | '>' | '*' | '?' | '|' | '"')
+            })
+            && !matches!(
+                part.as_str(),
+                ".git"
+                    | ".codex"
+                    | ".ssh"
+                    | ".aws"
+                    | "auth.json"
+                    | "credentials.json"
+                    | ".env"
+                    | ".netrc"
+                    | ".npmrc"
+            )
+            && !part.starts_with("git~")
+            && (!part.starts_with(".env.") || part == ".env.example")
+            && ![".pem", ".key", ".pfx", ".p12"]
+                .iter()
+                .any(|extension| part.ends_with(extension))
+            && !matches!(stem, "con" | "prn" | "aux" | "nul")
+            && !(["com", "lpt"].iter().any(|v| stem.starts_with(v))
+                && stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit())
+    })
+}
+
+fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(data)).map_err(|_| "Select a supported ZIP archive.")?;
+    if archive.is_empty() || archive.len() > 25_000 {
+        return Err("The archive contains too many or no entries.".into());
+    }
+    let mut bytes = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|_| "Cannot read the archive index.")?;
+        let path = entry
+            .enclosed_name()
+            .ok_or("The archive contains an unsafe path.")?;
+        if !archive_path(&path) || !(entry.is_file() || entry.is_dir()) {
+            return Err("The archive contains links, credential files, repository metadata or unsupported paths.".into());
+        }
+        bytes = bytes.saturating_add(entry.size());
+        if bytes > EXPANDED_BYTES {
+            return Err("The expanded ZIP exceeds the import limit.".into());
+        }
+    }
+    let parent = parent
+        .canonicalize()
+        .map_err(|_| "The staging parent is unavailable.")?;
+    let base = parent.join(".codex-recovered-projects");
+    std::fs::create_dir_all(&base).map_err(|_| "Cannot create local project staging.")?;
+    if base.canonicalize().ok().as_ref() != Some(&base) {
+        return Err("The staging directory was redirected.".into());
+    }
+    let root = base.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&root).map_err(|_| "Cannot reserve local project staging.")?;
+    let mut remaining = EXPANDED_BYTES;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|_| "Cannot read a ZIP entry.")?;
+        let path = entry
+            .enclosed_name()
+            .ok_or("The archive contains an unsafe path.")?;
+        let mut target = root.clone();
+        for name in path.components() {
+            target.push(name.as_os_str());
+        }
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|_| "Cannot create archive directory.")?;
+        } else {
+            std::fs::create_dir_all(target.parent().ok_or("Missing archive parent.")?)
+                .map_err(|_| "Cannot create archive directory.")?;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&target)
+                .map_err(|_| "The archive contains duplicate paths or a file cannot be created.")?;
+            let written = std::io::copy(&mut entry.take(remaining + 1), &mut file)
+                .map_err(|_| "Cannot extract archive entry.")?;
+            remaining = remaining
+                .checked_sub(written)
+                .ok_or("The expanded ZIP exceeds the import limit.")?;
+        }
+    }
+    let children: Vec<_> = std::fs::read_dir(&root)
+        .map_err(|_| "Cannot inspect staged files.")?
+        .collect::<Result<_, _>>()
+        .map_err(|_| "Cannot inspect staged files.")?;
+    let path = if children.len() == 1 && children[0].path().is_dir() {
+        children[0].path()
+    } else {
+        root
+    };
+    initialize_snapshot(&path)?;
+    Ok(path)
+}
+
+fn initialize_snapshot(path: &Path) -> Result<(), String> {
+    let init = || -> Result<(), git2::Error> {
+        let repo = git2::Repository::init(path)?;
+        let mut index = repo.index()?;
+        index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let author = git2::Signature::now("Codex Agent Controller", "controller@localhost")?;
+        repo.commit(
+            Some("HEAD"),
+            &author,
+            &author,
+            "Import recovered source snapshot",
+            &tree,
+            &[],
+        )?;
+        Ok(())
+    };
+    init().map_err(|_| "Cannot create a local Git baseline for the staged archive.".into())
+}
+
+fn analyze_notes(draft: &mut RecoveryDraft, text: &str) {
+    let mut lines = Vec::new();
+    let is_json = if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        let conversations = value
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(&value));
+        for conversation in conversations {
+            if let Some(mapping) = conversation["mapping"].as_object() {
+                let mut branch = Vec::new();
+                let mut node = conversation["current_node"].as_str();
+                while let Some(id) = node {
+                    if branch.len() >= mapping.len() {
+                        break;
+                    }
+                    let Some(entry) = mapping.get(id) else {
+                        break;
+                    };
+                    branch.push(entry);
+                    node = entry["parent"].as_str();
+                }
+                for entry in branch.into_iter().rev() {
+                    let message = &entry["message"];
+                    if matches!(
+                        message["author"]["role"].as_str(),
+                        Some("user" | "assistant")
+                    ) {
+                        lines.extend(
+                            message["content"]["parts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(serde_json::Value::as_str)
+                                .flat_map(str::lines)
+                                .map(str::to_owned),
+                        );
+                    }
+                }
+            } else {
+                codex_note(conversation, &mut lines);
+            }
+        }
+        true
+    } else {
+        false
+    };
+    for line in text.lines().filter(|_| !is_json) {
+        // Codex exports may contain tool responses and private metadata. Extract
+        // conversation text only from known message fields.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            codex_note(&value, &mut lines);
+        } else if !line.trim_start().starts_with(['{', '[']) {
+            lines.push(line.to_owned());
+        }
+    }
+    for line in &lines {
+        let line = line.trim().trim_start_matches('#').trim();
+        let lower = line.to_ascii_lowercase();
+        let bounded = || {
+            line.chars()
+                .filter(|c| !c.is_control())
+                .take(350)
+                .collect::<String>()
+        };
+        if lower.starts_with("objective:") || lower.starts_with("goal:") {
+            draft.objective = bounded()
+                .split_once(':')
+                .map(|(_, v)| v.trim().to_owned())
+                .unwrap_or_default();
+        } else if lower.starts_with("decision:") || lower.starts_with("decided:") {
+            let item = bounded();
+            if !draft.decisions.contains(&item) {
+                draft.decisions.push(item);
+            }
+        } else if ["todo", "next:", "unfinished:", "- [ ]"]
+            .iter()
+            .any(|tag| lower.starts_with(tag))
+        {
+            let item = bounded();
+            if !draft.unfinished.contains(&item) {
+                draft.unfinished.push(item);
+            }
+        }
+    }
+    if draft.decisions.len() > 8 {
+        draft.decisions.drain(..draft.decisions.len() - 8);
+    }
+    if draft.unfinished.len() > 8 {
+        draft.unfinished.drain(..draft.unfinished.len() - 8);
+    }
+}
+
+fn codex_note(value: &serde_json::Value, lines: &mut Vec<String>) {
+    let message = value.get("payload").unwrap_or(value);
+    if !matches!(message["role"].as_str(), Some("user" | "assistant")) {
+        return;
+    }
+    if let Some(text) = message["content"].as_str() {
+        lines.extend(text.lines().map(str::to_owned));
+    }
+    if let Some(parts) = message["content"].as_array() {
+        lines.extend(
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .flat_map(str::lines)
+                .map(str::to_owned),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_credential_paths_traversal_and_ambiguous_remote_syntax() {
+        assert!(archive_path(Path::new("source/src/main.rs")));
+        assert!(!archive_path(Path::new("source/../outside")));
+        assert!(!archive_path(Path::new("source/.git/config")));
+        assert!(!archive_path(Path::new("source/notes.md:hidden")));
+        assert!(!archive_path(Path::new("source/NUL.txt")));
+        assert!(remote_path("backups/Project files"));
+        assert!(!remote_path("backups/../private"));
+    }
+}

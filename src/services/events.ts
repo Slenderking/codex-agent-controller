@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import type { ControllerRun } from "@/features/controller/types";
+import type { ControllerRun, ProjectQueue } from "@/features/controller/types";
 import type {
   AppServerEvent,
   DictationEvent,
@@ -89,6 +89,11 @@ function createEventHub<T>(eventName: string) {
 
 const appServerHub = createEventHub<AppServerEvent>("app-server-event");
 const controllerHub = createEventHub<ControllerRun | null>("controller-run");
+const projectQueueHub = createEventHub<ProjectQueue>("controller-queue");
+
+export function subscribeProjectQueue(onQueue: Listener<ProjectQueue>) {
+  return projectQueueHub.subscribe(onQueue);
+}
 
 export function subscribeControllerRun(onRun: Listener<ControllerRun | null>) {
   return controllerHub.subscribe(onRun);

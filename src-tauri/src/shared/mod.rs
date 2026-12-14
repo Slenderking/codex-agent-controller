@@ -20,3 +20,9 @@ pub(crate) mod controller_store;
 pub(crate) mod controller_repo;
 #[cfg(desktop)]
 pub(crate) mod controller_core;
+#[cfg(desktop)]
+pub(crate) mod project_queue;
+#[cfg(desktop)]
+pub(crate) mod integrations;
+#[cfg(desktop)]
+pub(crate) mod project_catalog;

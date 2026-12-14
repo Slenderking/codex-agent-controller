@@ -14,6 +14,7 @@ use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 use super::controller_repo;
 use super::controller_store::{CheckEvidence, RunIntent, RunPhase, RunRecord, RunSpec, RunStore};
+use super::project_queue::{JobState, ProjectJob, ProjectQueue};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RETRIES: u8 = 5;
@@ -32,6 +33,9 @@ pub(crate) enum RunCommand {
     Pause,
     Stop,
     Resume(Launch),
+    Enqueue(ProjectJob, Launch),
+    QueueEnabled(bool),
+    CancelQueued(String),
     Quit,
 }
 
@@ -39,17 +43,22 @@ pub(crate) enum RunCommand {
 pub(crate) struct ControllerHandle {
     commands: mpsc::Sender<(RunCommand, oneshot::Sender<Result<(), String>>)>,
     view: watch::Receiver<Option<RunRecord>>,
+    queue: watch::Receiver<ProjectQueue>,
 }
 
 impl ControllerHandle {
     pub(crate) fn spawn(root: PathBuf, launch: Launch) -> Result<Self, String> {
         let store = RunStore::open(root)?;
         let run = store.load()?;
+        let queue = store.load_queue()?;
         let (commands, inbox) = mpsc::channel(8);
         let (publish, view) = watch::channel(run.clone());
+        let (publish_queue, queue_view) = watch::channel(queue.clone());
         let (events, notices) = mpsc::channel(128);
         let controller = Controller {
             run,
+            queue,
+            publish_queue,
             store,
             launch,
             publish,
@@ -59,7 +68,11 @@ impl ControllerHandle {
             verification: None,
         };
         tauri::async_runtime::spawn(controller.serve(inbox, notices));
-        Ok(Self { commands, view })
+        Ok(Self {
+            commands,
+            view,
+            queue: queue_view,
+        })
     }
 
     pub(crate) fn state(&self) -> Option<RunRecord> {
@@ -68,6 +81,14 @@ impl ControllerHandle {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<RunRecord>> {
         self.view.clone()
+    }
+
+    pub(crate) fn queue(&self) -> ProjectQueue {
+        self.queue.borrow().clone()
+    }
+
+    pub(crate) fn subscribe_queue(&self) -> watch::Receiver<ProjectQueue> {
+        self.queue.clone()
     }
 
     pub(crate) fn owns_thread(&self, id: &str) -> bool {
@@ -174,6 +195,8 @@ impl EventSink for ControllerEvents {
 
 struct Controller {
     run: Option<RunRecord>,
+    queue: ProjectQueue,
+    publish_queue: watch::Sender<ProjectQueue>,
     store: RunStore,
     launch: Launch,
     publish: watch::Sender<Option<RunRecord>>,
@@ -230,66 +253,71 @@ impl Controller {
         Ok(())
     }
 
+    fn save_queue(&mut self, update: impl FnOnce(&mut ProjectQueue)) -> Result<(), String> {
+        let mut candidate = self.queue.clone();
+        update(&mut candidate);
+        self.store.write("queue.json", &candidate)?;
+        self.queue = candidate.clone();
+        self.publish_queue.send_replace(candidate);
+        Ok(())
+    }
+
     async fn apply(&mut self, command: RunCommand) -> Result<(), String> {
         match command {
             RunCommand::Start(entry, spec, launch) => {
-                if self.run.as_ref().is_some_and(|run| !run.terminal()) {
-                    return Err("Stop the existing run before starting a new objective.".into());
+                if self.queue.queued().is_some() {
+                    return Err(
+                        "Pause the project queue before starting a separate objective.".into(),
+                    );
                 }
-                if let Some(previous) = &self.run {
-                    self.store.archive(previous)?;
-                }
-                spec.validate()?;
-                let path = PathBuf::from(entry.path);
-                let (repo, base) =
-                    tokio::task::spawn_blocking(move || controller_repo::preflight(&path))
-                        .await
-                        .map_err(|_| "Repository inspection stopped.")??;
-                let id = uuid::Uuid::new_v4().to_string();
-                let worktree = controller_repo::worktree_path(&repo, &id).ok_or(
-                    "Select a repository with a parent directory for the isolated worktree.",
-                )?;
-                let run = RunRecord {
-                    version: 1,
-                    worktree,
-                    id,
-                    workspace_id: entry.id,
-                    repo,
-                    spec,
-                    base,
-                    intent: RunIntent::Running,
-                    phase: RunPhase::Preparing,
-                    generation: 1,
-                    thread_id: None,
-                    turn_id: None,
-                    tokens_used: 0,
-                    next_retry_at: None,
-                    retries: 0,
-                    repairs: 0,
-                    deadline: now() + RUN_LIFETIME_SECONDS,
-                    detail: "Preparing an isolated worktree.".into(),
-                    evidence: None,
-                    pending: Some("createWorktree".into()),
-                    owner: None,
-                };
-                self.store.save(&run)?;
-                self.run = Some(run.clone());
-                self.publish.send_replace(Some(run));
-                self.launch = launch;
-                let record = self.run()?.clone();
-                let result = tokio::task::spawn_blocking(move || controller_repo::create(&record))
-                    .await
-                    .map_err(|_| "Worktree creation stopped.")?;
-                if let Err(error) = result {
-                    self.block(error.clone()).await;
-                    return Err(error);
-                }
-                self.save(|run| run.pending = None)
+                self.reconcile_queue()?;
+                self.start_run(
+                    entry.id,
+                    ProjectJob {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        repo: PathBuf::from(entry.path),
+                        base: String::new(),
+                        spec,
+                        context: None,
+                        state: JobState::Running,
+                        detail: String::new(),
+                    },
+                    launch,
+                )
+                .await
             }
+            RunCommand::Enqueue(job, launch) => {
+                job.spec.validate()?;
+                if self.queue.items.len() >= 200 {
+                    return Err("Remove finished entries before adding more projects.".into());
+                }
+                if self.queue.items.iter().any(|existing| {
+                    existing.repo == job.repo
+                        && matches!(existing.state, JobState::Pending | JobState::Running)
+                }) {
+                    return Err("This repository already has a queued objective.".into());
+                }
+                self.save_queue(|queue| queue.items.push(job))?;
+                if self.run.as_ref().is_none_or(RunRecord::terminal) {
+                    self.launch = launch;
+                }
+                Ok(())
+            }
+            RunCommand::QueueEnabled(enabled) => self.save_queue(|queue| queue.enabled = enabled),
+            RunCommand::CancelQueued(id) => self.save_queue(|queue| {
+                queue
+                    .items
+                    .retain(|job| job.id != id || job.state == JobState::Running);
+            }),
             RunCommand::Pause | RunCommand::Stop | RunCommand::Quit => {
+                let queue_saved = if self.queue.enabled {
+                    self.save_queue(|queue| queue.enabled = false)
+                } else {
+                    Ok(())
+                };
                 let stop = matches!(command, RunCommand::Stop);
                 if self.run.as_ref().is_none_or(RunRecord::terminal) {
-                    return Ok(());
+                    return queue_saved;
                 }
                 let saved = self.save(|run| {
                     run.intent = if stop {
@@ -312,7 +340,7 @@ impl Controller {
                     .into();
                 });
                 self.quiesce().await;
-                saved
+                saved.and(queue_saved)
             }
             RunCommand::Resume(launch) => {
                 let run = self.run()?;
@@ -335,7 +363,120 @@ impl Controller {
         }
     }
 
+    async fn start_run(
+        &mut self,
+        workspace_id: String,
+        job: ProjectJob,
+        launch: Launch,
+    ) -> Result<(), String> {
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| !run.terminal() && run.phase != RunPhase::Blocked)
+        {
+            return Err("Stop the existing run before starting a new objective.".into());
+        }
+        if let Some(previous) = &self.run {
+            self.store.archive(previous)?;
+        }
+        job.spec.validate()?;
+        let path = job.repo;
+        let (repo, base) = tokio::task::spawn_blocking(move || controller_repo::preflight(&path))
+            .await
+            .map_err(|_| "Repository inspection stopped.")??;
+        if !job.base.is_empty() && base != job.base {
+            return Err(
+                "The repository advanced after this project was queued. Review the new revision."
+                    .into(),
+            );
+        }
+        let worktree = controller_repo::worktree_path(&repo, &job.id)
+            .ok_or("Select a repository with a parent directory for the isolated worktree.")?;
+        let run = RunRecord {
+            version: 1,
+            worktree,
+            id: job.id,
+            workspace_id,
+            repo,
+            spec: job.spec,
+            base,
+            intent: RunIntent::Running,
+            phase: RunPhase::Preparing,
+            generation: 1,
+            thread_id: None,
+            turn_id: None,
+            tokens_used: 0,
+            next_retry_at: None,
+            retries: 0,
+            repairs: 0,
+            deadline: now() + RUN_LIFETIME_SECONDS,
+            detail: "Preparing an isolated worktree.".into(),
+            evidence: None,
+            pending: Some("createWorktree".into()),
+            owner: job.context,
+        };
+        self.store.save(&run)?;
+        self.run = Some(run.clone());
+        self.publish.send_replace(Some(run));
+        self.launch = launch;
+        let record = self.run()?.clone();
+        let result = tokio::task::spawn_blocking(move || controller_repo::create(&record))
+            .await
+            .map_err(|_| "Worktree creation stopped.")?;
+        if let Err(error) = result {
+            self.block(error.clone()).await;
+            return Err(error);
+        }
+        self.save(|run| run.pending = None)
+    }
+
+    fn reconcile_queue(&mut self) -> Result<(), String> {
+        if let Some(run) = &self.run {
+            let state = match run.phase {
+                RunPhase::Completed => JobState::Completed,
+                RunPhase::Blocked => JobState::NeedsAttention,
+                RunPhase::Stopped => JobState::Cancelled,
+                _ => JobState::Running,
+            };
+            if self
+                .queue
+                .items
+                .iter()
+                .any(|job| job.id == run.id && job.state != state)
+            {
+                let id = run.id.clone();
+                let detail = run.detail.clone();
+                self.save_queue(|queue| queue.set_state(&id, state, detail))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn advance_queue(&mut self) -> Result<(), String> {
+        self.reconcile_queue()?;
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| !run.terminal() && run.phase != RunPhase::Blocked)
+        {
+            return Ok(());
+        }
+        if let Some(job) = self.queue.queued().cloned() {
+            let id = job.id.clone();
+            if let Err(error) = self.start_run(id.clone(), job, self.launch.clone()).await {
+                self.save_queue(|queue| queue.set_state(&id, JobState::NeedsAttention, error))?;
+            }
+        }
+        Ok(())
+    }
+
     async fn tick(&mut self) {
+        if let Err(error) = self.advance_queue().await {
+            self.queue.enabled = false;
+            self.publish_queue.send_replace(self.queue.clone());
+            self.block(error).await;
+            return;
+        }
         let Ok(run) = self.run() else { return };
         if run.intent != RunIntent::Running
             || run.terminal()
@@ -753,7 +894,7 @@ impl Controller {
     }
 }
 
-enum AttachError {
+pub(crate) enum AttachError {
     Blocked(String),
     Retry(String),
 }
@@ -768,11 +909,39 @@ pub(crate) async fn rpc(
         .map_err(|_| format!("{method} did not respond."))?
 }
 
-async fn identity_and_capacity(
+pub(crate) async fn identity_and_capacity(
     server: &WorkspaceSession,
     home: &Path,
     profile: Option<&str>,
 ) -> Result<(String, bool), AttachError> {
+    let (owner, workspace) = identity(server, home, profile).await?;
+    let usage = rpc(server, "account/rateLimits/read", Value::Null)
+        .await
+        .map_err(AttachError::Retry)?;
+    let capacity = usage["ordinaryUsageAllowed"].as_bool() == Some(true)
+        && usage["accountId"].as_str() == Some(workspace.as_str());
+    Ok((owner, capacity))
+}
+
+pub(crate) async fn queue_owner(
+    server: &WorkspaceSession,
+    launch: &Launch,
+) -> Result<String, String> {
+    let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
+    scoped_arguments(launch)?;
+    identity(server, &home, launch.args.as_deref())
+        .await
+        .map(|(owner, _)| owner)
+        .map_err(|error| match error {
+            AttachError::Blocked(s) | AttachError::Retry(s) => s,
+        })
+}
+
+async fn identity(
+    server: &WorkspaceSession,
+    home: &Path,
+    profile: Option<&str>,
+) -> Result<(String, String), AttachError> {
     let account = rpc(server, "account/read", json!({"refreshToken": false}))
         .await
         .map_err(AttachError::Retry)?;
@@ -814,12 +983,7 @@ async fn identity_and_capacity(
             .map_err(|error| AttachError::Blocked(error.to_string()))?
         )
     );
-    let usage = rpc(server, "account/rateLimits/read", Value::Null)
-        .await
-        .map_err(AttachError::Retry)?;
-    let capacity = usage["ordinaryUsageAllowed"].as_bool() == Some(true)
-        && usage["accountId"].as_str() == Some(workspace);
-    Ok((owner, capacity))
+    Ok((owner, workspace.to_owned()))
 }
 
 fn scoped_arguments(launch: &Launch) -> Result<String, String> {
@@ -988,6 +1152,8 @@ mod tests {
         (
             Controller {
                 run,
+                queue: ProjectQueue::default(),
+                publish_queue: watch::channel(ProjectQueue::default()).0,
                 store,
                 launch: Launch {
                     bin: None,
