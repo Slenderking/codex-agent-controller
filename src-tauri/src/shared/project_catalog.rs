@@ -210,6 +210,7 @@ pub(crate) struct GithubAccount {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ProviderStatus {
     github: Result<Vec<GithubAccount>, String>,
     drive: Result<Vec<String>, String>,
