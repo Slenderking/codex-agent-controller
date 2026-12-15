@@ -193,7 +193,11 @@ updates and `mcpServer/oauthLogin/completed`.
 
 Grouped recovery calls `mcpServerStatus/list` and `mcpServer/tool/call` in an
 ephemeral thread for the explicitly allowlisted, read-only GitHub connector
-operations. Recovery analysis runs in an owned app-server with a read-only
+operations. Individual recovery uses the same app-server methods to list
+and fetch selected text histories through the current Google Drive or Dropbox
+connection. It checks read-only tool metadata and lists the approved folder
+again before fetching a selected file by ID.
+Recovery analysis runs in an owned app-server with a read-only
 sandbox and inactive MCP tools. It reads the final answer from `item/completed`
 for the owned turn, with per-item `item/agentMessage/delta` as a compatibility
 fallback. It requires a successful `turn/completed`, uses `turn/start.outputSchema`

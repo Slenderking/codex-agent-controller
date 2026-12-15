@@ -21,6 +21,8 @@ pub(crate) enum SourceKind {
     Local,
     Drive,
     Dropbox,
+    ConnectedDrive,
+    ConnectedDropbox,
     Github,
 }
 
@@ -89,10 +91,21 @@ fn remote_path(value: &str) -> bool {
 }
 
 impl ProjectSource {
+    pub(crate) fn connected_history(&self) -> bool {
+        matches!(self.kind, SourceKind::ConnectedDrive | SourceKind::ConnectedDropbox)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         let valid = match self.kind {
             SourceKind::Local => Path::new(&self.location).is_absolute(),
             SourceKind::Github => slug(&self.location) && self.account.as_deref().is_none_or(slug),
+            SourceKind::ConnectedDrive => {
+                self.account.is_none() && connected_drive_folder(&self.location).is_some()
+            }
+            SourceKind::ConnectedDropbox => {
+                self.account.is_none()
+                    && self.location.strip_prefix('/').is_some_and(remote_path)
+            }
             SourceKind::Drive | SourceKind::Dropbox => self
                 .location
                 .split_once(':')
@@ -101,9 +114,29 @@ impl ProjectSource {
         if valid {
             Ok(())
         } else {
-            Err("Enter a folder path, a named rclone remote and folder, or a GitHub owner.".into())
+            Err("Enter a valid folder path, Google Drive folder URL, Dropbox folder path, rclone remote, or GitHub owner.".into())
         }
     }
+}
+
+pub(super) fn provider_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+pub(super) fn connected_drive_folder(value: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("drive.google.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let folder = url.path().strip_prefix("/drive/folders/")?;
+    provider_id(folder).then(|| folder.to_owned())
 }
 
 // Bytes from the provider go only to this reader. Credentials remain with
@@ -531,6 +564,9 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                 })
                 .collect()
         }
+        SourceKind::ConnectedDrive | SourceKind::ConnectedDropbox => {
+            return Err("Scan this backup folder using a connected Codex workspace.".into());
+        }
     };
     assets.sort_by(|a, b| {
         b.modified
@@ -568,7 +604,7 @@ async fn github_current_login() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
-fn timestamp(value: Option<&str>) -> i64 {
+pub(super) fn timestamp(value: Option<&str>) -> i64 {
     value
         .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
         .map(|t| t.timestamp())
@@ -745,6 +781,9 @@ pub(super) async fn retrieve(
             )
             .await
         }
+        SourceKind::ConnectedDrive | SourceKind::ConnectedDropbox => {
+            Err("Read this backup using its connected Codex workspace.".into())
+        }
         SourceKind::Github => {
             let (name, selected_revision) = asset
                 .reference
@@ -776,12 +815,21 @@ pub(crate) async fn recover(
     selected: &str,
     backups: &[(ProjectSource, String)],
     staging_parent: &Path,
+    connected: Option<&super::recovery_codex::ConnectedDiscovery<'_>>,
 ) -> Result<RecoveryDraft, String> {
     let asset = selected_asset(source, selected, false).await?;
     let mut notes = Vec::new();
     for (source, reference) in backups {
-        let backup = selected_asset(source, reference, true).await?;
-        let bytes = retrieve(source, &backup, NOTES_BYTES).await?;
+        let (backup, bytes) = if source.connected_history() {
+            connected
+                .ok_or("The connected backup app is unavailable in this workspace.")?
+                .read_history(source, reference)
+                .await?
+        } else {
+            let backup = selected_asset(source, reference, true).await?;
+            let bytes = retrieve(source, &backup, NOTES_BYTES).await?;
+            (backup, bytes)
+        };
         let is_zip = backup.name.to_ascii_lowercase().ends_with(".zip");
         let notes_text = tokio::task::spawn_blocking(move || read_backup(bytes, is_zip))
             .await

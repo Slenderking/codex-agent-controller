@@ -13,7 +13,10 @@ use crate::types::{WorkspaceEntry, WorkspaceKind};
 use super::controller_core::{
     confirm_mcp_scope, identity_and_capacity, rpc, scoped_arguments, AttachError, Launch,
 };
-use super::project_catalog::{AssetKind, ProjectAsset, ProjectSource};
+use super::project_catalog::{
+    connected_drive_folder, provider_id, timestamp, AssetKind, ProjectAsset, ProjectSource,
+    SourceKind,
+};
 use super::recovery_batch::SnapshotReport;
 
 #[derive(Clone)]
@@ -44,13 +47,13 @@ pub(super) async fn close_thread(server: &WorkspaceSession, thread: &str) {
     let _ = rpc(server, "thread/unsubscribe", json!({"threadId":thread})).await;
 }
 
-pub(crate) struct GithubDiscovery<'a> {
+pub(crate) struct ConnectedDiscovery<'a> {
     server: &'a WorkspaceSession,
     thread: String,
     tools: Value,
 }
 
-impl<'a> GithubDiscovery<'a> {
+impl<'a> ConnectedDiscovery<'a> {
     pub(crate) async fn open(server: &'a WorkspaceSession, cwd: &str) -> Result<Self, String> {
         let response = request(
             server,
@@ -88,7 +91,7 @@ impl<'a> GithubDiscovery<'a> {
             })
         } else {
             close_thread(server, &thread).await;
-            Err("The current Codex workspace did not expose a connected GitHub app.".into())
+            Err("The current Codex workspace did not expose connected app tools.".into())
         }
     }
 
@@ -97,9 +100,12 @@ impl<'a> GithubDiscovery<'a> {
     }
 
     async fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
-        if self.tools[tool]["annotations"]["readOnlyHint"].as_bool() != Some(true) {
+        if self.tools[tool]["annotations"]["readOnlyHint"].as_bool() != Some(true)
+            || self.tools[tool]["annotations"]["destructiveHint"].as_bool() == Some(true)
+        {
             return Err(
-                "The current Codex workspace did not expose that GitHub read operation.".into(),
+                "The current Codex workspace did not expose the requested read-only app operation."
+                    .into(),
             );
         }
         let result = request(
@@ -111,6 +117,112 @@ impl<'a> GithubDiscovery<'a> {
         )
         .await?;
         tool_value(&result)
+    }
+
+    pub(crate) async fn list_histories(
+        &self,
+        source: &ProjectSource,
+    ) -> Result<Vec<ProjectAsset>, String> {
+        source.validate()?;
+        let (tool, collection, continuation, mut arguments) = match source.kind {
+            SourceKind::ConnectedDrive => {
+                let folder =
+                    connected_drive_folder(&source.location).ok_or("Invalid Drive folder.")?;
+                (
+                    "google_drive.list_folder_page",
+                    "files",
+                    "next_page_token",
+                    json!({"url": format!("https://drive.google.com/drive/folders/{folder}"), "page_size": 100}),
+                )
+            }
+            SourceKind::ConnectedDropbox => (
+                "dropbox.list_folder",
+                "entries",
+                "cursor",
+                json!({"path":source.location, "recursive":false, "max_results":100}),
+            ),
+            _ => return Err("Select a connected conversation backup folder.".into()),
+        };
+        let mut assets = Vec::new();
+        for _ in 0..4 {
+            let response = self.call(tool, arguments.clone()).await?;
+            let rows = response[collection]
+                .as_array()
+                .ok_or("The connected app did not return the folder contents.")?;
+            assets.extend(
+                rows.iter()
+                    .filter_map(|row| history_asset(&source.kind, row)),
+            );
+            let more = if source.kind == SourceKind::ConnectedDropbox {
+                response["has_more"].as_bool() == Some(true)
+            } else {
+                response[continuation]
+                    .as_str()
+                    .is_some_and(|token| !token.is_empty())
+            };
+            if !more {
+                assets.sort_by(|a, b| {
+                    b.modified
+                        .cmp(&a.modified)
+                        .then(a.reference.cmp(&b.reference))
+                });
+                assets.dedup_by(|a, b| a.reference == b.reference);
+                return Ok(assets);
+            }
+            let next = response[continuation]
+                .as_str()
+                .filter(|token| !token.is_empty() && token.len() <= 16_384)
+                .ok_or("The connected app did not return a usable page token.")?;
+            if source.kind == SourceKind::ConnectedDrive {
+                arguments["page_token"] = json!(next);
+            } else {
+                arguments = json!({"cursor":next});
+            }
+        }
+        Err("The connected folder has too many entries. Select a smaller backup folder.".into())
+    }
+
+    pub(super) async fn read_history(
+        &self,
+        source: &ProjectSource,
+        reference: &str,
+    ) -> Result<(ProjectAsset, Vec<u8>), String> {
+        let asset = self
+            .list_histories(source)
+            .await?
+            .into_iter()
+            .find(|asset| asset.reference == reference)
+            .ok_or("The selected conversation is no longer in the connected folder.")?;
+        let (response, field) = if source.kind == SourceKind::ConnectedDrive {
+            (
+                self.call(
+                    "google_drive.fetch",
+                    json!({"url": format!("https://drive.google.com/file/d/{}/view", asset.reference)}),
+                )
+                .await?,
+                "content",
+            )
+        } else {
+            (
+                self.call("dropbox.fetch", json!({"id":asset.reference}))
+                    .await?,
+                "text",
+            )
+        };
+        if response["id"].as_str() != Some(asset.reference.as_str()) {
+            return Err(
+                "The connected app returned a different file than the selected backup.".into(),
+            );
+        }
+        let text = response[field]
+            .as_str()
+            .filter(|text| {
+                !text.trim().is_empty() && text.len() <= CONNECTED_HISTORY_BYTES as usize
+            })
+            .ok_or(
+                "The selected backup did not return usable text within the 1 MiB import limit.",
+            )?;
+        Ok((asset, text.as_bytes().to_vec()))
     }
 
     pub(crate) async fn list(&self, source: &ProjectSource) -> Result<Vec<ProjectAsset>, String> {
@@ -190,12 +302,15 @@ impl<'a> GithubDiscovery<'a> {
 
 fn tool_value(result: &Value) -> Result<Value, String> {
     if result["isError"].as_bool() == Some(true) {
-        return Err("The connected GitHub app denied the read or could not access it.".into());
+        return Err("The connected app denied the read or could not access it. Check the workspace, connected account, and folder.".into());
     }
     if let Some(value) = result
         .get("structuredContent")
         .filter(|value| !value.is_null())
     {
+        if value.get("error").is_some() || value.get("error_code").is_some() {
+            return Err("The connected app did not complete the read. Check the workspace, connected account, and folder.".into());
+        }
         return Ok(value.clone());
     }
     let text = result["content"]
@@ -203,12 +318,63 @@ fn tool_value(result: &Value) -> Result<Value, String> {
         .into_iter()
         .flatten()
         .find_map(|block| block["text"].as_str())
-        .ok_or("The connected GitHub app returned no data.")?;
+        .ok_or("The connected app returned no data.")?;
     if text.len() > 2 * 1024 * 1024 {
-        return Err("The connected GitHub response is too large.".into());
+        return Err("The connected app response is too large.".into());
     }
     serde_json::from_str(text)
-        .map_err(|_| "The connected GitHub app returned an unsupported result.".into())
+        .map_err(|_| "The connected app returned an unsupported result.".into())
+}
+
+const CONNECTED_HISTORY_BYTES: u64 = 1024 * 1024;
+
+fn history_asset(kind: &SourceKind, row: &Value) -> Option<ProjectAsset> {
+    let (name, reference, size, modified) = match kind {
+        SourceKind::ConnectedDrive if row["file_or_folder"] == "file" => {
+            let id = row["id"].as_str().filter(|id| provider_id(id))?;
+            let size = row["size"]
+                .as_u64()
+                .or_else(|| row["size"].as_str()?.parse().ok())?;
+            (
+                row["title"].as_str()?,
+                id.to_owned(),
+                size,
+                row["modified_time"].as_str(),
+            )
+        }
+        SourceKind::ConnectedDropbox if row["object_type"] == "file" => {
+            let raw = row["file_id"].as_str()?;
+            let id = raw.strip_prefix("id:").unwrap_or(raw);
+            if !provider_id(id) {
+                return None;
+            }
+            (
+                row["name"].as_str()?,
+                format!("id:{id}"),
+                row["file"]["size"].as_u64()?,
+                row["modified_time"].as_str(),
+            )
+        }
+        _ => return None,
+    };
+    if size == 0
+        || size > CONNECTED_HISTORY_BYTES
+        || name.len() > 255
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+        || !name.to_ascii_lowercase().ends_with(".md")
+            && !name.to_ascii_lowercase().ends_with(".txt")
+    {
+        return None;
+    }
+    Some(ProjectAsset {
+        kind: AssetKind::Conversation,
+        name: name.into(),
+        reference,
+        modified: timestamp(modified),
+        revision: None,
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -528,6 +694,67 @@ async fn collect_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connected_history_reads_only_selected_text_files_in_the_approved_folder() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/fixtures/controller-app-server.mjs");
+        let args = shell_words::join([
+            script.to_string_lossy().as_ref(),
+            "--connected-history-fixture",
+        ]);
+        let entry = WorkspaceEntry {
+            id: "fixture".into(),
+            name: "Connected history fixture".into(),
+            path: std::env::temp_dir().to_string_lossy().into_owned(),
+            kind: WorkspaceKind::Main,
+            parent_id: None,
+            settings: Default::default(),
+            worktree: None,
+        };
+        let cwd = entry.path.clone();
+        let server = spawn_workspace_session(
+            entry,
+            Some("node".into()),
+            Some(args),
+            None,
+            "fixture".into(),
+            SilentEvents,
+        )
+        .await
+        .unwrap();
+        let connected = ConnectedDiscovery::open(&server, &cwd).await.unwrap();
+        let drive = ProjectSource {
+            kind: SourceKind::ConnectedDrive,
+            location: "https://drive.google.com/drive/folders/allowed-folder?usp=sharing".into(),
+            account: None,
+        };
+        assert_eq!(connected.list_histories(&drive).await.unwrap().len(), 1);
+        assert!(connected
+            .read_history(&drive, "outside-folder")
+            .await
+            .is_err());
+        let (_, text) = connected
+            .read_history(&drive, "approved-file")
+            .await
+            .unwrap();
+        assert_eq!(text, b"An approved backup.");
+        let dropbox = ProjectSource {
+            kind: SourceKind::ConnectedDropbox,
+            location: "/Atlas backups".into(),
+            account: None,
+        };
+        assert_eq!(
+            connected.list_histories(&dropbox).await.unwrap()[0].reference,
+            "id:approved-file"
+        );
+        assert!(connected
+            .read_history(&dropbox, "id:approved-file")
+            .await
+            .is_err());
+        connected.close().await;
+        server.close_owned().await;
+    }
 
     #[tokio::test]
     async fn collects_structured_output_for_only_the_owned_recovery_turn() {

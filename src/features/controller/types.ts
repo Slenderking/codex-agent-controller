@@ -76,7 +76,7 @@ export type ProviderEdit =
   | { action: "githubSwitch"; login: string }
   | { action: "cloudLogin"; kind: "drive" | "dropbox"; name: string };
 export type ProjectSource = {
-  kind: "local" | "drive" | "dropbox" | "github";
+  kind: "local" | "drive" | "dropbox" | "connectedDrive" | "connectedDropbox" | "github";
   location: string;
   account?: string;
 };
