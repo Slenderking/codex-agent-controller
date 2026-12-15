@@ -69,6 +69,7 @@ export type ProviderStatus = {
   github: ProviderResult<GithubAccount[]>;
   drive: ProviderResult<string[]>;
   dropbox: ProviderResult<string[]>;
+  dependencies: Record<"codex" | "git" | "githubCli" | "rclone", boolean>;
 };
 export type ProviderEdit =
   | { action: "githubLogin" }

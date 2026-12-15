@@ -11,7 +11,7 @@ use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOu
 use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 use super::controller_core::{
-    confirm_mcp_scope, identity_and_capacity, rpc, scoped_arguments, Launch,
+    confirm_mcp_scope, identity_and_capacity, rpc, scoped_arguments, AttachError, Launch,
 };
 use super::project_catalog::{AssetKind, ProjectAsset, ProjectSource};
 use super::recovery_batch::SnapshotReport;
@@ -20,6 +20,8 @@ use super::recovery_batch::SnapshotReport;
 struct SilentEvents;
 
 pub(super) const USAGE_WAIT: &str = "The authorized Codex workspace is waiting for included usage.";
+pub(super) const RETRY_ANALYSIS: &str =
+    "The Codex recovery connection was interrupted. Retrying in the same workspace.";
 pub(super) const IDENTITY_CHANGED: &str =
     "The Codex account or workspace changed during recovery analysis.";
 
@@ -282,7 +284,10 @@ async fn analysis_turns(
     ) -> Result<(), String> {
         let (actual, capacity) = identity_and_capacity(server, home, launch.args.as_deref())
             .await
-            .map_err(|_| "Codex could not confirm the authorized workspace or its usage.")?;
+            .map_err(|e| match e {
+                AttachError::Retry(_) => RETRY_ANALYSIS,
+                _ => "Codex could not confirm the authorized workspace or its usage.",
+            })?;
         if actual != owner {
             return Err(IDENTITY_CHANGED.into());
         }
@@ -423,7 +428,16 @@ async fn collect_turn(
         if let Some(schema) = schema {
             params["outputSchema"] = schema;
         }
-        let start = rpc(server, "turn/start", params).await?;
+        let start = rpc(server, "turn/start", params).await.map_err(|error| {
+            if matches!(
+                error.as_str(),
+                "turn/start did not respond." | "request canceled" | "Codex session is closed"
+            ) {
+                RETRY_ANALYSIS.to_owned()
+            } else {
+                error
+            }
+        })?;
         let turn = start
             .pointer("/turn/id")
             .and_then(Value::as_str)
@@ -447,12 +461,30 @@ async fn collect_turn(
                     if params["turn"]["status"] == "completed" && !text.trim().is_empty() {
                         return Ok(text);
                     }
+                    let error = &params["turn"]["error"]["codexErrorInfo"];
+                    if error == "usageLimitExceeded" {
+                        return Err(USAGE_WAIT.into());
+                    }
+                    if matches!(
+                        error.as_str(),
+                        Some("rateLimitExceeded" | "serverOverloaded" | "internalServerError")
+                    ) || [
+                        "httpConnectionFailed",
+                        "responseStreamConnectionFailed",
+                        "responseStreamDisconnected",
+                        "responseTooManyFailedAttempts",
+                    ]
+                    .iter()
+                    .any(|key| error.get(*key).is_some())
+                    {
+                        return Err(RETRY_ANALYSIS.into());
+                    }
                     return Err("Codex did not finish the recovery analysis. Check the authorized workspace usage and retry.".into());
                 }
                 _ => {}
             }
         }
-        Err("The Codex recovery stream closed.".into())
+        Err(RETRY_ANALYSIS.into())
     };
     let result = tokio::time::timeout(Duration::from_secs(180), result).await;
     server
@@ -460,7 +492,7 @@ async fn collect_turn(
         .lock()
         .await
         .remove(thread);
-    result.map_err(|_| "Codex recovery analysis timed out.")?
+    result.map_err(|_| RETRY_ANALYSIS)?
 }
 
 #[cfg(test)]

@@ -14,6 +14,13 @@ const groups: Array<[IntegrationKind, string]> = [
   ["plugin", "Installed plugins"], ["skill", "Skills"], ["mcp", "MCP servers"], ["app", "ChatGPT connected apps"],
 ];
 
+const dependencyInstall = [
+  ["codex", "Codex", "https://learn.chatgpt.com/docs/windows/windows-app"],
+  ["git", "Git", "https://git-scm.com/install"],
+  ["githubCli", "GitHub CLI · independent GitHub access", "https://cli.github.com/"],
+  ["rclone", "rclone · Google Drive and Dropbox", "https://rclone.org/install/#windows"],
+] as const;
+
 export function IntegrationsPage() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [workspaceId, setWorkspaceId] = useState("");
@@ -90,6 +97,23 @@ export function IntegrationsPage() {
   return (
     <SettingsSection title="Integrations" subtitle="Manage Codex capabilities and connections for the selected project.">
       <div className="controller-environment">
+        <section className="controller-list" aria-label="Recovery requirements">
+          <div className="controller-list-row">
+            <h3>Recovery requirements</h3>
+            <button type="button" className="ghost" disabled={busy} onClick={() => void act(refreshProviders)}>Check recovery tools</button>
+          </div>
+          {dependencyInstall.map(([key, label, url]) => (
+            <div key={key} className="controller-list-row">
+              <span>{label}{providers && (providers.dependencies[key] ? " · Available" : " · Setup needed")}</span>
+              {(!providers || !providers.dependencies[key]) && (
+                <button type="button" className="ghost" disabled={busy}
+                  aria-label={`Open official installer for ${label}`}
+                  onClick={() => void act(() => openUrl(url))}>Get installer</button>
+              )}
+            </div>
+          ))}
+          <p className="settings-help">Restart the controller after installing a tool that updates your PATH.</p>
+        </section>
         <label>Local project
           <select value={workspaceId} disabled={busy} onChange={(event) => {
             identityVersion.current += 1;
@@ -171,7 +195,7 @@ export function IntegrationsPage() {
           <p>Use these to browse approved backup folders and GitHub repositories. Their authorizations are managed by rclone and GitHub CLI.</p>
           <div className="controller-actions">
             <button type="button" className="ghost" disabled={busy} onClick={() => void act(refreshProviders)}>Check connections</button>
-            <button type="button" className="ghost" disabled={busy}
+            <button type="button" className="ghost" disabled={busy || providers?.dependencies.githubCli === false}
               onClick={() => providerAction({ action: "githubLogin" })}>Authorize GitHub CLI</button>
           </div>
           <p className="settings-help">GitHub may ask you to paste the one-time code copied to the clipboard. Selecting an account changes the active account in GitHub CLI.</p>
@@ -191,7 +215,7 @@ export function IntegrationsPage() {
           <form className="controller-form" onSubmit={authorizeCloud}>
             <label>Cloud provider <select name="provider"><option value="drive">Google Drive</option><option value="dropbox">Dropbox</option></select></label>
             <label>New connection name <input name="connection" required maxLength={64} /></label>
-            <button type="submit" className="ghost" disabled={busy}>Authorize in browser</button>
+            <button type="submit" className="ghost" disabled={busy || providers?.dependencies.rclone === false}>Authorize in browser</button>
           </form>
         </section>
       </div>

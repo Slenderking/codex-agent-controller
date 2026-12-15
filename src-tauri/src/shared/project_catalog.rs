@@ -108,19 +108,22 @@ impl ProjectSource {
 
 // Bytes from the provider go only to this reader. Credentials remain with
 // the provider tool and no provider diagnostics are sent to the webview.
-fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
+fn provider_executable(program: &str) -> Option<PathBuf> {
     let executable = if cfg!(windows) {
         format!("{program}.exe")
     } else {
         program.to_owned()
     };
-    let path = std::env::var_os("PATH")
-        .and_then(|path| {
-            std::env::split_paths(&path)
-                .filter(|directory| directory.is_absolute())
-                .map(|directory| directory.join(&executable))
-                .find(|candidate| candidate.is_file())
-        })
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(&executable))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
+    let path = provider_executable(program)
         .ok_or_else(|| format!("Install {program} and add it to PATH to use this source."))?;
     let mut command = tokio_command(path);
     command
@@ -178,6 +181,16 @@ pub(crate) struct ProviderStatus {
     github: Result<Vec<GithubAccount>, String>,
     drive: Result<Vec<String>, String>,
     dropbox: Result<Vec<String>, String>,
+    dependencies: RecoveryDependencies,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryDependencies {
+    codex: bool,
+    git: bool,
+    github_cli: bool,
+    rclone: bool,
 }
 
 async fn github_accounts() -> Result<Vec<GithubAccount>, String> {
@@ -218,8 +231,9 @@ async fn list_remotes(kind: Option<&str>) -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub(crate) async fn providers() -> ProviderStatus {
-    let (github, drive, dropbox) = tokio::join!(
+pub(crate) async fn providers(codex_bin: Option<String>) -> ProviderStatus {
+    let (codex, github, drive, dropbox) = tokio::join!(
+        crate::backend::app_server::check_codex_installation(codex_bin),
         github_accounts(),
         list_remotes(Some("drive")),
         list_remotes(Some("dropbox"))
@@ -228,6 +242,12 @@ pub(crate) async fn providers() -> ProviderStatus {
         github,
         drive,
         dropbox,
+        dependencies: RecoveryDependencies {
+            codex: codex.is_ok(),
+            git: provider_executable("git").is_some(),
+            github_cli: provider_executable("gh").is_some(),
+            rclone: provider_executable("rclone").is_some(),
+        },
     }
 }
 
@@ -573,6 +593,9 @@ fn file_kind(path: &Path) -> Option<AssetKind> {
         && name != "package-lock.json"
         && (name.contains("conversation")
             || name.contains("transcript")
+            || name
+                .split(|character: char| !character.is_alphanumeric())
+                .any(|part| part == "history")
             || name.contains("backup")
             || name.starts_with("rollout-")
             || name == "project-plan.md"
@@ -1207,6 +1230,10 @@ mod tests {
 
     #[test]
     fn extracts_the_current_chatgpt_branch_and_latest_codex_goal() {
+        assert_eq!(
+            file_kind(Path::new("northstar-history.jsonl")),
+            Some(AssetKind::Conversation)
+        );
         let mut draft = RecoveryDraft {
             repository: PathBuf::new(),
             source_revision: String::new(),

@@ -30,10 +30,16 @@ pub(crate) struct ProjectJob {
     pub(crate) recovery_plan: Option<RecoveryPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_recovery_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "no_retries")]
+    pub(crate) recovery_attempts: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) context: Option<String>,
     pub state: JobState,
     pub detail: String,
+}
+
+fn no_retries(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

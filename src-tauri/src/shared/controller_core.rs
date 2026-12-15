@@ -51,7 +51,17 @@ pub(crate) struct ControllerHandle {
 impl ControllerHandle {
     pub(crate) fn spawn(root: PathBuf, launch: Launch) -> Result<Self, String> {
         let store = RunStore::open(root)?;
-        let run = store.load()?;
+        let mut run = store.load()?;
+        if let Some(record) = run.as_mut() {
+            if record.usage_wait_since.is_none() && record.phase == RunPhase::WaitingForUsage {
+                record.usage_wait_since = Some(
+                    record
+                        .next_retry_at
+                        .map(|time| time.saturating_sub(USAGE_WAIT_SECONDS))
+                        .unwrap_or_else(now),
+                );
+            }
+        }
         let queue = store.load_queue()?;
         let (commands, inbox) = mpsc::channel(8);
         let (publish, view) = watch::channel(run.clone());
@@ -291,6 +301,7 @@ impl Controller {
                         recovery: None,
                         recovery_plan: None,
                         next_recovery_at: None,
+                        recovery_attempts: 0,
                         context: None,
                         state: JobState::Running,
                         detail: String::new(),
@@ -397,7 +408,12 @@ impl Controller {
                 if run.terminal() || run.intent == RunIntent::Running {
                     return Err("This run cannot be resumed.".into());
                 }
-                if run.pending.is_some() || now() >= run.deadline {
+                if run
+                    .pending
+                    .as_deref()
+                    .is_some_and(|pending| pending != "createWorktree")
+                    || (run.usage_wait_since.is_none() && now() >= run.deadline)
+                {
                     return Err("Review the interrupted operation or start a new run.".into());
                 }
                 self.launch = launch;
@@ -460,6 +476,7 @@ impl Controller {
             retries: 0,
             repairs: 0,
             deadline: now() + RUN_LIFETIME_SECONDS,
+            usage_wait_since: None,
             detail: "Preparing an isolated worktree.".into(),
             evidence: None,
             pending: Some("createWorktree".into()),
@@ -643,6 +660,7 @@ impl Controller {
                     job.recovery_plan = Some(plan);
                     job.recovery = None;
                     job.next_recovery_at = None;
+                    job.recovery_attempts = 0;
                     job.state = if needs_review {
                         JobState::NeedsAttention
                     } else {
@@ -659,12 +677,20 @@ impl Controller {
                     job.next_recovery_at = Some(now() + USAGE_WAIT_SECONDS);
                     job.detail = error;
                 }
+                Err(error) if error == recovery_codex::RETRY_ANALYSIS && job.recovery_attempts < MAX_RETRIES => {
+                    job.recovery_attempts += 1;
+                    job.next_recovery_at = Some(now() + (10 << (job.recovery_attempts - 1)));
+                    job.state = JobState::Pending;
+                    job.detail = error;
+                }
                 Err(error) => {
                     if error == recovery_codex::IDENTITY_CHANGED {
                         queue.enabled = false;
                     }
                     job.state = JobState::NeedsAttention;
-                    job.detail = error;
+                    job.detail = if error == recovery_codex::RETRY_ANALYSIS {
+                        "The Codex recovery connection repeatedly failed. Check connectivity before rerunning this project.".into()
+                    } else { error };
                 }
             }
         })
@@ -684,7 +710,7 @@ impl Controller {
         {
             return;
         }
-        if now() >= run.deadline {
+        if run.usage_wait_since.is_none() && now() >= run.deadline {
             self.block("The 24-hour run deadline expired.".into()).await;
             return;
         }
@@ -704,7 +730,15 @@ impl Controller {
 
     async fn attach(&mut self) -> Result<(), AttachError> {
         let run = self.run().map_err(AttachError::Blocked)?.clone();
-        if run.pending.is_some() {
+        if run.pending.as_deref() == Some("createWorktree") {
+            let record = run.clone();
+            tokio::task::spawn_blocking(move || controller_repo::create(&record))
+                .await
+                .map_err(|_| AttachError::Blocked("Worktree recovery stopped.".into()))?
+                .map_err(AttachError::Blocked)?;
+            self.save(|record| record.pending = None)
+                .map_err(AttachError::Blocked)?;
+        } else if run.pending.is_some() {
             return Err(AttachError::Blocked("The previous operation lacked an acknowledgement. Review the saved worktree before starting again.".into()));
         }
         controller_repo::validate(&run).map_err(AttachError::Blocked)?;
@@ -749,6 +783,10 @@ impl Controller {
         if !capacity {
             self.wait_for_usage().await.map_err(AttachError::Blocked)?;
             return Ok(());
+        }
+        if run.usage_wait_since.is_some() {
+            self.save(|record| record.restore_usage_time(now()))
+                .map_err(AttachError::Blocked)?;
         }
         let mut params = thread_params(&run);
         let config = rpc(
@@ -1035,6 +1073,7 @@ impl Controller {
 
     async fn wait_for_usage(&mut self) -> Result<(), String> {
         self.save(|run| {
+            run.usage_wait_since.get_or_insert_with(now);
             run.phase = RunPhase::WaitingForUsage;
             run.next_retry_at = Some(now() + USAGE_WAIT_SECONDS);
             run.detail = "Waiting for confirmed usage capacity in the same Codex workspace.".into();
@@ -1429,6 +1468,7 @@ mod tests {
                         recovery: None,
                         recovery_plan: None,
                         next_recovery_at: None,
+                        recovery_attempts: 0,
                         context: Some("original owner".into()),
                         state: JobState::Pending,
                         detail: String::new(),
@@ -1446,12 +1486,36 @@ mod tests {
             .unwrap();
         original.advance_queue().await.unwrap();
         assert_eq!(original.run().unwrap().id, ids[0]);
+        let run = original.run().unwrap().clone();
+        controller_repo::create(&run).unwrap();
+        std::fs::write(run.worktree.join("interrupted-edit.txt"), b"keep this edit").unwrap();
+        assert!(controller_repo::create(&run).is_err());
+        assert_eq!(
+            std::fs::read(run.worktree.join("interrupted-edit.txt")).unwrap(),
+            b"keep this edit"
+        );
         original.wait_for_usage().await.unwrap();
+        let usage_started = now() - 3 * RUN_LIFETIME_SECONDS;
+        original
+            .save(|run| {
+                run.usage_wait_since = Some(usage_started);
+                run.deadline = usage_started + RUN_LIFETIME_SECONDS;
+            })
+            .unwrap();
         drop(original);
         let (mut resumed, _) = fixture_controller(private);
         resumed.advance_queue().await.unwrap();
         assert_eq!(resumed.run().unwrap().id, ids[0]);
         assert_eq!(resumed.run().unwrap().phase, RunPhase::WaitingForUsage);
+        assert_eq!(resumed.run().unwrap().usage_wait_since, Some(usage_started));
+        let capacity_restored = usage_started + 3 * RUN_LIFETIME_SECONDS;
+        resumed
+            .save(|run| run.restore_usage_time(capacity_restored))
+            .unwrap();
+        assert_eq!(
+            resumed.run().unwrap().deadline,
+            capacity_restored + RUN_LIFETIME_SECONDS
+        );
         resumed.block("Permission required.".into()).await;
         resumed.advance_queue().await.unwrap();
         assert_eq!(resumed.queue.items[0].state, JobState::NeedsAttention);

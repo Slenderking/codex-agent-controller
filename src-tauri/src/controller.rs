@@ -283,7 +283,7 @@ pub(crate) async fn controller_recover_groups(
                 id: uuid::Uuid::new_v4().to_string(), repo: snapshot.repository.clone(), base: snapshot.revision.clone(),
                 spec, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()),
                 state: JobState::Pending, detail: detail.clone(), recovery: Some(RecoveryInput { group, snapshot }),
-                recovery_plan: None, next_recovery_at: None,
+                recovery_plan: None, next_recovery_at: None, recovery_attempts: 0,
             }, launch.clone())).await?;
             Ok::<_, String>(detail)
         }.await;
@@ -314,8 +314,11 @@ pub(crate) async fn controller_recover_groups(
 }
 
 #[tauri::command]
-pub(crate) async fn controller_providers() -> project_catalog::ProviderStatus {
-    project_catalog::providers().await
+pub(crate) async fn controller_providers(
+    state: State<'_, AppState>,
+) -> project_catalog::ProviderStatus {
+    let bin = state.app_settings.lock().await.codex_bin.clone();
+    project_catalog::providers(bin).await
 }
 
 #[tauri::command]
@@ -572,6 +575,7 @@ pub(crate) async fn controller_enqueue_project(
                 recovery: None,
                 recovery_plan: None,
                 next_recovery_at: None,
+                recovery_attempts: 0,
                 context: Some(owner),
                 state: JobState::Pending,
                 detail: "Waiting for the project queue.".into(),

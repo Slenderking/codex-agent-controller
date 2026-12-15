@@ -31,6 +31,7 @@ it("manages independent connections without requiring a Codex project", async ()
     },
     drive: { Ok: ["my-drive"] },
     dropbox: { Ok: [] },
+    dependencies: { codex: true, git: true, githubCli: true, rclone: true },
   });
   vi.mocked(editDiscoveryProvider).mockResolvedValue();
   render(<IntegrationsPage />);
