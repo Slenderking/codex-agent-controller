@@ -1446,13 +1446,24 @@ mod tests {
             let repo = root.join(format!("project-{index}"));
             std::fs::create_dir(&repo).unwrap();
             let git = git2::Repository::init(&repo).unwrap();
-            let tree = git
-                .find_tree(git.index().unwrap().write_tree().unwrap())
-                .unwrap();
+            let mut index_entries = git.index().unwrap();
+            std::fs::write(repo.join(".gitignore"), b"/.pio/\n").unwrap();
+            index_entries.add_path(Path::new(".gitignore")).unwrap();
+            index_entries.write().unwrap();
+            let tree = git.find_tree(index_entries.write_tree().unwrap()).unwrap();
             let user = git2::Signature::now("Fixture", "test@example.invalid").unwrap();
             let base = git
                 .commit(Some("HEAD"), &user, &user, "Initialize fixture", &tree, &[])
                 .unwrap();
+            if index == 0 {
+                std::fs::create_dir(repo.join(".pio")).unwrap();
+                std::fs::write(repo.join(".pio/firmware.bin"), b"ignored build output").unwrap();
+                assert!(controller_repo::preflight(&repo).is_ok());
+                let source = repo.join("untracked-source.txt");
+                std::fs::write(&source, b"unfinished user work").unwrap();
+                assert!(controller_repo::preflight(&repo).is_err());
+                std::fs::remove_file(source).unwrap();
+            }
             let id = uuid::Uuid::new_v4().to_string();
             ids.push(id.clone());
             original

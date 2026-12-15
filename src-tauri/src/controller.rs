@@ -741,7 +741,11 @@ pub(crate) async fn controller_environment(
         .cloned()
         .ok_or("Connect the repository to Codex first.")?;
     let (accounts, rate_limits, plugins) = tokio::join!(
-        rpc(&server, "accountSession/list", json!({})),
+        rpc(
+            &server,
+            "accountSession/list",
+            json!({ "refreshWorkspaceMetadata": true }),
+        ),
         rpc(&server, "account/rateLimits/read", Value::Null),
         rpc(&server, "plugin/installed", json!({ "cwds": [cwd] }))
     );
