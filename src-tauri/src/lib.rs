@@ -289,6 +289,7 @@ pub fn run() {
             controller::controller_switch_workspace,
             #[cfg(desktop)]
             controller::controller_integrations,
+            controller::controller_integration_registry,
             #[cfg(desktop)]
             controller::controller_edit_integration,
             #[cfg(desktop)]

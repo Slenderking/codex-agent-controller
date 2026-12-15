@@ -45,6 +45,16 @@ export type ControllerEnvironment = {
 };
 
 export type IntegrationKind = "app" | "plugin" | "skill" | "mcp";
+export type RememberedIntegration = {
+  key: string;
+  kind: IntegrationKind | "github" | "drive" | "dropbox";
+  name: string;
+  scope: string;
+  enabled: boolean | null;
+  available: boolean | null;
+  status: string | null;
+  lastSeen: number;
+};
 export type IntegrationInventory = {
   items: Array<{
     id: string;
@@ -70,6 +80,7 @@ export type ProviderStatus = {
   drive: ProviderResult<string[]>;
   dropbox: ProviderResult<string[]>;
   dependencies: Record<"codex" | "git" | "githubCli" | "rclone", boolean>;
+  registryWarning?: string;
 };
 export type ProviderEdit =
   | { action: "githubLogin" }

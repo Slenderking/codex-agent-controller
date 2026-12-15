@@ -9,6 +9,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::shared::controller_core::{queue_owner, rpc, ControllerHandle, Launch, RunCommand};
 use crate::shared::controller_store::{RunIntent, RunRecord, RunSpec};
+use crate::shared::integration_registry::{ObservationScope, Registry, RememberedIntegration};
 use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
 use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue, RecoveryInput};
 use crate::shared::recovery_batch::{self, LocatedAsset, ProjectGroup};
@@ -20,6 +21,7 @@ pub(crate) struct ControllerState {
     handle: Result<ControllerHandle, String>,
     gate: tokio::sync::Mutex<()>,
     catalog_root: Option<PathBuf>,
+    integration_registry: tokio::sync::Mutex<()>,
     drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
     provider_edit: tokio::sync::Mutex<()>,
     grouped: tokio::sync::Mutex<Option<(String, Vec<ProjectGroup>)>>,
@@ -81,6 +83,7 @@ pub(crate) fn setup(app: &AppHandle) {
         handle,
         gate: tokio::sync::Mutex::new(()),
         catalog_root,
+        integration_registry: tokio::sync::Mutex::new(()),
         drafts: tokio::sync::Mutex::new(HashMap::new()),
         provider_edit: tokio::sync::Mutex::new(()),
         grouped: tokio::sync::Mutex::new(None),
@@ -319,9 +322,17 @@ pub(crate) async fn controller_recover_groups(
 #[tauri::command]
 pub(crate) async fn controller_providers(
     state: State<'_, AppState>,
+    controller: State<'_, ControllerState>,
 ) -> Result<project_catalog::ProviderStatus, String> {
     let bin = state.app_settings.lock().await.codex_bin.clone();
-    Ok(project_catalog::providers(bin).await)
+    let mut providers = project_catalog::providers(bin).await;
+    if update_integration_registry(&controller, |registry| providers.remember(registry))
+        .await
+        .is_err()
+    {
+        providers.registry_warning = Some("The independent connection registry could not be updated.");
+    }
+    Ok(providers)
 }
 
 #[tauri::command]
@@ -373,9 +384,50 @@ async fn workspace_session(
 pub(crate) async fn controller_integrations(
     workspace_id: String,
     state: State<'_, AppState>,
+    controller: State<'_, ControllerState>,
 ) -> Result<integrations::Inventory, String> {
+    let _guard = controller.gate.lock().await;
     let (cwd, server) = workspace_session(&state, &workspace_id).await?;
-    Ok(integrations::inventory(&server, &cwd, true).await)
+    let scope = || async {
+        let sessions = rpc(&server, "accountSession/list", json!({})).await.ok()?;
+        ObservationScope::codex(&sessions, &cwd, server.codex_args.as_deref())
+    };
+    let before = scope().await;
+    let mut inventory = integrations::inventory(&server, &cwd, true).await;
+    if before != scope().await {
+        return Err("The Codex account or workspace changed during discovery. Refresh again.".into());
+    }
+    if let Some(scope) = before {
+        if update_integration_registry(&controller, |registry| inventory.remember(registry, &scope))
+            .await
+            .is_err()
+        {
+            inventory.registry_unavailable("saved integration registry");
+        }
+    } else {
+        inventory.registry_unavailable("confirmed account for saving this inventory");
+    }
+    Ok(inventory)
+}
+
+#[tauri::command]
+pub(crate) fn controller_integration_registry(
+    controller: State<'_, ControllerState>,
+) -> Result<Vec<RememberedIntegration>, String> {
+    let root = controller.catalog_root.as_deref().ok_or("Cannot find private app storage.")?;
+    Ok(Registry::load(root)?.entries())
+}
+
+async fn update_integration_registry(
+    controller: &ControllerState,
+    update: impl FnOnce(&mut Registry),
+) -> Result<(), String> {
+    let _guard = controller.integration_registry.lock().await;
+    controller.handle.as_ref().map_err(Clone::clone)?;
+    let root = controller.catalog_root.as_deref().ok_or("Cannot find private app storage.")?;
+    let mut registry = Registry::load(root)?;
+    update(&mut registry);
+    registry.save(root)
 }
 
 #[tauri::command]
