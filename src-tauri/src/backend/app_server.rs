@@ -1172,6 +1172,8 @@ fn parent_codex_variable(key: &str) -> bool {
                 | "CODEX_SESSION_ID"
                 | "CODEX_THREAD_ID"
                 | "CODEX_TOOL_CALL_ID"
+                | "CODEX_WINDOWS_REGISTERED_CORE"
+                | "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY"
         )
 }
 
@@ -1182,6 +1184,8 @@ mod tests {
         assert!(super::parent_codex_variable("codex_app_tools_pipe_path"));
         assert!(super::parent_codex_variable("CODEX_MCP_PARENT_BINDING"));
         assert!(super::parent_codex_variable("CODEX_INTERNAL_ORIGINATOR_OVERRIDE"));
+        assert!(super::parent_codex_variable("CODEX_WINDOWS_REGISTERED_CORE"));
+        assert!(super::parent_codex_variable("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY"));
         assert!(!super::parent_codex_variable("CODEX_HOME"));
         assert!(!super::parent_codex_variable("OPENAI_API_KEY"));
     }

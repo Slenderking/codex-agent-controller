@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::controller_store::RunSpec;
+use super::recovery_batch::{ProjectGroup, SnapshotReport};
+use super::recovery_codex::RecoveryPlan;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,26 +22,51 @@ pub(crate) struct ProjectJob {
     pub spec: RunSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery: Option<RecoveryInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery_plan: Option<RecoveryPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) next_recovery_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "no_retries")]
+    pub(crate) recovery_attempts: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) context: Option<String>,
     pub state: JobState,
     pub detail: String,
 }
 
+fn no_retries(value: &u8) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum JobState {
     Pending,
+    Analyzing,
     Running,
     Completed,
     NeedsAttention,
     Cancelled,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct RecoveryInput {
+    pub(crate) group: ProjectGroup,
+    pub(crate) snapshot: SnapshotReport,
+}
+
 impl ProjectQueue {
     pub(crate) fn queued(&self) -> Option<&ProjectJob> {
         self.enabled
-            .then(|| self.items.iter().find(|job| job.state == JobState::Pending))
+            .then(|| {
+                self.items
+                    .iter()
+                    .find(|job| matches!(job.state, JobState::Pending | JobState::Analyzing))
+            })
             .flatten()
     }
 

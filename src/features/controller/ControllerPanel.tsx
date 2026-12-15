@@ -105,7 +105,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
               <div className="controller-actions">
                 {live
                   ? <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("pause"))}>Pause</button>
-                  : <button className="ghost" disabled={busy || Boolean(run.pending)} onClick={() => void execute(() => controlObjective("resume"))}>Resume</button>}
+                  : <button className="ghost" disabled={busy || Boolean(run.pending && run.pending !== "createWorktree")} onClick={() => void execute(() => controlObjective("resume"))}>Resume</button>}
                 <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("stop"))}>Stop</button>
               </div>
             )}

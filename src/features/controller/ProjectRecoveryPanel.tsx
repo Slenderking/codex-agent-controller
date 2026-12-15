@@ -1,18 +1,18 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  connectWorkspace, discoverProjects, enqueueProject, getDiscoveryProviders, getProjectQueue, getProjectSources,
-  recoverProject, saveProjectSources, updateProjectQueue,
+  connectWorkspace, discoverProjectGroups, discoverProjects, enqueueProject, getDiscoveryProviders, getProjectQueue, getProjectSources,
+  recoverProject, recoverProjectGroups, saveProjectSources, updateProjectQueue,
 } from "@services/tauri";
 import { subscribeProjectQueue } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
-import type { ProjectAsset, ProjectQueue, ProjectSource, RecoveryResult } from "./types";
+import type { GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, RecoveryResult } from "./types";
 import "./controller.css";
 
 const sourceNames: Record<ProjectSource["kind"], string> = {
   local: "Local folder", drive: "Google Drive", dropbox: "Dropbox", github: "GitHub",
 };
 const stateNames: Record<ProjectQueue["items"][number]["state"], string> = {
-  pending: "Queued", running: "Active", completed: "Verified", needsAttention: "Needs attention", cancelled: "Stopped",
+  pending: "Queued", analyzing: "Analyzing history", running: "Active", completed: "Verified", needsAttention: "Needs attention", cancelled: "Stopped",
 };
 const sourceKey = (source: ProjectSource) => JSON.stringify([source.kind, source.location, source.account]);
 
@@ -26,6 +26,9 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
   const [kind, setKind] = useState<ProjectSource["kind"]>("local");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [catalog, setCatalog] = useState<GroupCatalog | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [outcomes, setOutcomes] = useState<GroupOutcome[]>([]);
 
   useEffect(() => {
     if (!opened) return;
@@ -54,10 +57,11 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
     event.preventDefault();
     if (!sources) return;
     const form = event.currentTarget;
-    const location = String(new FormData(form).get("location") ?? "").trim();
+    const data = new FormData(form);
+    const location = String(data.get("location") ?? "").trim();
     void act(async () => {
       const source: ProjectSource = { kind, location };
-      if (kind === "github") {
+      if (kind === "github" && data.has("allowFallback")) {
         const { github } = await getDiscoveryProviders();
         if ("Err" in github) throw new Error(github.Err);
         const account = github.Ok.find((item) => item.active && item.state === "success");
@@ -69,7 +73,24 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
       await saveProjectSources(next);
       setSources(next);
       form.reset();
-      await scan(source);
+      setCatalog(null);
+      if (kind !== "github" || source.account) await scan(source);
+    });
+  };
+  const discoverGroups = () => void act(async () => {
+    await connectWorkspace(workspace.id);
+    setCatalog(await discoverProjectGroups(workspace.id));
+    setOutcomes([]);
+    setSelected([]);
+  });
+  const recoverGroups = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    void act(async () => {
+      setOutcomes(await recoverProjectGroups(
+        workspace.id, selected, String(data.get("batchVerify") ?? "").trimEnd().split(/\r?\n/), Number(data.get("batchBudget")),
+      ));
+      setSelected([]);
     });
   };
   const prepare = (source: ProjectSource, asset: ProjectAsset) => void act(async () => {
@@ -99,7 +120,6 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
       <summary>Project recovery and queue</summary>
       <div className="controller-panel-body">
         <form className="controller-form" onSubmit={add}>
-          <p>For backups available through an existing Codex connection, save the files from a Codex thread and select the local folder here.</p>
           <label>Discovery source
             <select value={kind} onChange={(event) => setKind(event.target.value as ProjectSource["kind"])}>
               {Object.entries(sourceNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
@@ -108,10 +128,14 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
           <label>{kind === "local" ? "Folder path" : kind === "github" ? "GitHub owner" : "Configured rclone remote and folder"}
             <input name="location" required placeholder={kind === "local" ? "C:\\Projects\\Backups" : kind === "github" ? "owner" : "remote:Backups"} />
           </label>
-          <button type="submit" className="ghost" disabled={busy || !sources}>Add and scan</button>
+          {kind === "github" && <label className="controller-consent"><input name="allowFallback" type="checkbox" />
+            Allow the active GitHub CLI account for archive retrieval when needed
+          </label>}
+          <button type="submit" className="ghost" disabled={busy || !sources}>{kind === "github" ? "Save source" : "Add and scan"}</button>
           {!!sources?.length && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
             const failures: string[] = [];
             for (const source of sources) {
+              if (source.kind === "github" && !source.account) continue;
               try {
                 await scan(source);
               } catch (failure) {
@@ -129,11 +153,13 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               <div className="controller-list-row">
                 <div><strong>{sourceNames[source.kind]}</strong><div className="controller-path">{source.location} {source.account && `· ${source.account}`}</div></div>
                 <div className="controller-actions">
-                  <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => scan(source))}>Scan</button>
+                  {(source.kind !== "github" || source.account) && <button type="button" className="ghost" disabled={busy}
+                    onClick={() => void act(() => scan(source))}>Scan</button>}
                   <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
                     const next = sources.filter((item) => sourceKey(item) !== sourceKey(source));
                     await saveProjectSources(next);
                     setSources(next);
+                    setCatalog(null);
                     setBackups((items) => items.filter(([item]) => sourceKey(item) !== sourceKey(source)));
                   })}>Remove source</button>
                 </div>
@@ -164,6 +190,44 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             </section>
           );
         })}
+        <section className="controller-list" aria-label="Autonomous recovery">
+          <div className="controller-list-row">
+            <h3>Autonomous recovery</h3>
+            <button type="button" className="primary" disabled={busy || !sources?.length} onClick={discoverGroups}>Discover project groups</button>
+          </div>
+          {catalog && <form className="controller-form" onSubmit={recoverGroups}>
+            {catalog.errors.map((failure) => <p role="status" key={failure}>{failure}</p>)}
+            {!catalog.groups.length && <p>No project groups found in the approved sources.</p>}
+            {catalog.groups.map((group) => <details className="controller-list" key={group.id}>
+              <summary>{group.name} · {group.snapshots.length} source backups · {group.histories.length} history candidates</summary>
+              <label className="controller-consent">
+                <input type="checkbox" checked={selected.includes(group.id)} disabled={busy}
+                  onChange={(event) => {
+                    if (event.target.checked) setSelected([...selected, group.id]);
+                    else setSelected(selected.filter((id) => id !== group.id));
+                  }} />
+                Include {group.name}
+              </label>
+              <ul>{[...group.snapshots, ...group.histories].map(({ source, asset }, index) =>
+                <li key={index}>{asset.name} · {sourceNames[source.kind]} · {source.location}</li>,
+              )}</ul>
+            </details>)}
+            {selected.length > 0 && <>
+              <label>Verification command for selected projects
+                <textarea name="batchVerify" rows={3} required placeholder={"Executable on the first line\nOne argument per line"} />
+              </label>
+              <label>Token budget per goal <input name="batchBudget" type="number" defaultValue={50000} min={1000} max={5000000} required /></label>
+              <label className="controller-consent"><input type="checkbox" required />
+                Allow Codex to analyze related history and run these projects sequentially with the sandboxed verification command.
+              </label>
+              <button type="submit" className="primary" disabled={busy}>Recover and run selected projects</button>
+            </>}
+          </form>}
+          {outcomes.map((outcome) => <div key={outcome.name} className="controller-list-row">
+            <strong>{outcome.name}</strong>
+            <span>{outcome.queued ? "Queued" : "Needs attention"} · {outcome.detail}</span>
+          </div>)}
+        </section>
         <section className="controller-list" aria-label="Project queue">
           <div className="controller-list-row">
             <h3>Project queue</h3>
@@ -178,8 +242,17 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               <div>{stateNames[job.state]} · {job.detail}</div>
               <div className="controller-path">{job.repo}</div>
               {job.sourceRevision && <div className="settings-help">Source revision {job.sourceRevision.slice(0, 12)}</div>}
+              {job.recoveryPlan && <details>
+                <summary>Recovery analysis</summary>
+                {job.recoveryPlan.originalObjective && <p>{job.recoveryPlan.originalObjective}</p>}
+                <p>{job.recoveryPlan.latestState}</p>
+                <p>{job.recoveryPlan.criteria}</p>
+                <ul>{[...job.recoveryPlan.decisions, ...job.recoveryPlan.priorErrors, ...job.recoveryPlan.unfinished].map((line, index) =>
+                  <li key={index}>{line}</li>,
+                )}</ul>
+              </details>}
             </div>
-            {job.state !== "running" && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
+            {job.state !== "running" && job.state !== "analyzing" && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
               await updateProjectQueue({ remove: job.id });
               setQueue(await getProjectQueue());
             })}>Remove</button>}

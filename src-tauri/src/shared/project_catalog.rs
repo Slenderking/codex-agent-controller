@@ -9,9 +9,10 @@ use tokio::io::AsyncReadExt;
 use super::process_core::tokio_command;
 
 const LIST_BYTES: u64 = 2 * 1024 * 1024;
-const ARCHIVE_BYTES: u64 = 96 * 1024 * 1024;
-const EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const ARCHIVE_BYTES: u64 = 96 * 1024 * 1024;
+pub(super) const EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 const NOTES_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROJECTS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +64,7 @@ pub(crate) struct RecoveryDraft {
     pub evidence: Vec<String>,
 }
 
-fn slug(value: &str) -> bool {
+pub(super) fn slug(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 100
         && !value.starts_with('-')
@@ -91,7 +92,7 @@ impl ProjectSource {
     pub(crate) fn validate(&self) -> Result<(), String> {
         let valid = match self.kind {
             SourceKind::Local => Path::new(&self.location).is_absolute(),
-            SourceKind::Github => slug(&self.location) && self.account.as_deref().is_some_and(slug),
+            SourceKind::Github => slug(&self.location) && self.account.as_deref().is_none_or(slug),
             SourceKind::Drive | SourceKind::Dropbox => self
                 .location
                 .split_once(':')
@@ -107,19 +108,22 @@ impl ProjectSource {
 
 // Bytes from the provider go only to this reader. Credentials remain with
 // the provider tool and no provider diagnostics are sent to the webview.
-fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
+fn provider_executable(program: &str) -> Option<PathBuf> {
     let executable = if cfg!(windows) {
         format!("{program}.exe")
     } else {
         program.to_owned()
     };
-    let path = std::env::var_os("PATH")
-        .and_then(|path| {
-            std::env::split_paths(&path)
-                .filter(|directory| directory.is_absolute())
-                .map(|directory| directory.join(&executable))
-                .find(|candidate| candidate.is_file())
-        })
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(&executable))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn provider_command(program: &str) -> Result<tokio::process::Command, String> {
+    let path = provider_executable(program)
         .ok_or_else(|| format!("Install {program} and add it to PATH to use this source."))?;
     let mut command = tokio_command(path);
     command
@@ -177,6 +181,16 @@ pub(crate) struct ProviderStatus {
     github: Result<Vec<GithubAccount>, String>,
     drive: Result<Vec<String>, String>,
     dropbox: Result<Vec<String>, String>,
+    dependencies: RecoveryDependencies,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryDependencies {
+    codex: bool,
+    git: bool,
+    github_cli: bool,
+    rclone: bool,
 }
 
 async fn github_accounts() -> Result<Vec<GithubAccount>, String> {
@@ -217,8 +231,9 @@ async fn list_remotes(kind: Option<&str>) -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub(crate) async fn providers() -> ProviderStatus {
-    let (github, drive, dropbox) = tokio::join!(
+pub(crate) async fn providers(codex_bin: Option<String>) -> ProviderStatus {
+    let (codex, github, drive, dropbox) = tokio::join!(
+        crate::backend::app_server::check_codex_installation(codex_bin),
         github_accounts(),
         list_remotes(Some("drive")),
         list_remotes(Some("dropbox"))
@@ -227,6 +242,12 @@ pub(crate) async fn providers() -> ProviderStatus {
         github,
         drive,
         dropbox,
+        dependencies: RecoveryDependencies {
+            codex: codex.is_ok(),
+            git: provider_executable("git").is_some(),
+            github_cli: provider_executable("gh").is_some(),
+            rclone: provider_executable("rclone").is_some(),
+        },
     }
 }
 
@@ -408,6 +429,9 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                 .map_err(|_| "Local scan stopped.")??
         }
         SourceKind::Github => {
+            if source.account.is_none() {
+                return Err("Use grouped discovery for a Codex-connected GitHub source.".into());
+            }
             let query = "query($owner:String!){viewer{login} repositoryOwner(login:$owner){repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{nameWithOwner isArchived pushedAt defaultBranchRef{target{oid}}}}}}";
             let output = capture(
                 "gh",
@@ -466,7 +490,7 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                     "lsjson",
                     &source.location,
                     "--max-depth",
-                    "3",
+                    "4",
                     "--files-only",
                     "--include",
                     "*.zip",
@@ -492,7 +516,7 @@ pub(crate) async fn discover(source: &ProjectSource) -> Result<Vec<ProjectAsset>
                     let limit = if kind == AssetKind::Archive {
                         ARCHIVE_BYTES
                     } else {
-                        NOTES_BYTES
+                        HISTORY_BYTES
                     };
                     if !remote_path(path) || row["Size"].as_u64().unwrap_or(u64::MAX) > limit {
                         return None;
@@ -569,6 +593,9 @@ fn file_kind(path: &Path) -> Option<AssetKind> {
         && name != "package-lock.json"
         && (name.contains("conversation")
             || name.contains("transcript")
+            || name
+                .split(|character: char| !character.is_alphanumeric())
+                .any(|part| part == "history")
             || name.contains("backup")
             || name.starts_with("rollout-")
             || name == "project-plan.md"
@@ -590,7 +617,7 @@ fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
     let mut assets = Vec::new();
     let mut scanned = 0;
     while let Some((directory, depth)) = pending.pop() {
-        if directory.join(".git").exists() {
+        if let Some((revision, modified)) = local_revision(&directory) {
             let name = directory
                 .file_name()
                 .unwrap_or_default()
@@ -600,8 +627,8 @@ fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
                 kind: AssetKind::Repository,
                 name,
                 reference: directory.to_string_lossy().into_owned(),
-                modified: 0,
-                revision: None,
+                modified,
+                revision: Some(revision),
             });
         }
         for item in std::fs::read_dir(&directory)
@@ -619,7 +646,7 @@ fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
             }
             let Ok(kind) = item.file_type() else { continue };
             if kind.is_dir()
-                && depth < 2
+                && depth < 4
                 && !["node_modules", "target", "dist", "vendor"].contains(&name.as_str())
             {
                 pending.push((path, depth + 1));
@@ -633,7 +660,7 @@ fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
                 let max = if kind == AssetKind::Archive {
                     ARCHIVE_BYTES
                 } else {
-                    NOTES_BYTES
+                    HISTORY_BYTES
                 };
                 if meta.len() > max {
                     continue;
@@ -656,7 +683,19 @@ fn local_assets(root: &Path) -> Result<Vec<ProjectAsset>, String> {
     Ok(assets)
 }
 
-fn safe_local(source: &ProjectSource, reference: &str) -> Result<PathBuf, String> {
+fn local_revision(directory: &Path) -> Option<(String, i64)> {
+    if !directory.join(".git").exists() {
+        return None;
+    }
+    let repository = git2::Repository::open(directory).ok()?;
+    if repository.is_worktree() || repository.is_bare() {
+        return None;
+    }
+    let commit = repository.head().ok()?.peel_to_commit().ok()?;
+    Some((commit.id().to_string(), commit.time().seconds()))
+}
+
+pub(super) fn safe_local(source: &ProjectSource, reference: &str) -> Result<PathBuf, String> {
     let root = Path::new(&source.location)
         .canonicalize()
         .map_err(|_| "The discovery folder is unavailable.")?;
@@ -672,7 +711,7 @@ fn safe_local(source: &ProjectSource, reference: &str) -> Result<PathBuf, String
     Ok(path)
 }
 
-async fn retrieve(
+pub(super) async fn retrieve(
     source: &ProjectSource,
     asset: &ProjectAsset,
     max: u64,
@@ -847,7 +886,7 @@ async fn selected_asset(
         .ok_or_else(|| "The selected backup or repository is no longer in scope.".into())
 }
 
-fn archive_path(relative: &Path) -> bool {
+pub(super) fn archive_path(relative: &Path) -> bool {
     relative.components().all(|part| {
         let Component::Normal(part) = part else {
             return false;
@@ -887,6 +926,18 @@ fn archive_path(relative: &Path) -> bool {
 }
 
 fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
+    let root = reserve_snapshot(parent)?;
+    let result = unpack_archive(&root, data).and_then(|path| {
+        initialize_snapshot(&path)?;
+        Ok(path)
+    });
+    if result.is_err() && root.canonicalize().ok().as_deref() == Some(root.as_path()) {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    result
+}
+
+pub(super) fn unpack_archive(root: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(data)).map_err(|_| "Select a supported ZIP archive.")?;
     if archive.is_empty() || archive.len() > 25_000 {
@@ -908,6 +959,10 @@ fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
             return Err("The expanded ZIP exceeds the import limit.".into());
         }
     }
+    extract_snapshot(archive, root)
+}
+
+pub(super) fn reserve_snapshot(parent: &Path) -> Result<PathBuf, String> {
     let parent = parent
         .canonicalize()
         .map_err(|_| "The staging parent is unavailable.")?;
@@ -918,11 +973,7 @@ fn import_archive(parent: &Path, data: Vec<u8>) -> Result<PathBuf, String> {
     }
     let root = base.join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&root).map_err(|_| "Cannot reserve local project staging.")?;
-    let result = extract_snapshot(archive, &root);
-    if result.is_err() && root.canonicalize().ok().as_deref() == Some(root.as_path()) {
-        let _ = std::fs::remove_dir_all(&root);
-    }
-    result
+    Ok(root)
 }
 
 fn extract_snapshot(
@@ -967,15 +1018,14 @@ fn extract_snapshot(
     } else {
         root.to_path_buf()
     };
-    initialize_snapshot(&path)?;
     Ok(path)
 }
 
-fn initialize_snapshot(path: &Path) -> Result<(), String> {
+pub(super) fn initialize_snapshot(path: &Path) -> Result<(), String> {
     let init = || -> Result<(), git2::Error> {
         let repo = git2::Repository::init(path)?;
         let mut index = repo.index()?;
-        index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
+        index.add_all(["*"], git2::IndexAddOption::FORCE, None)?;
         index.write()?;
         let tree = repo.find_tree(index.write_tree()?)?;
         let author = git2::Signature::now("Codex Agent Controller", "controller@localhost")?;
@@ -1162,7 +1212,10 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         assert!(import_archive(&dir, zip_sample("../outside.txt", b"sample source")).is_err());
         assert!(import_archive(&dir, zip_sample("source/.env.local", b"sample source")).is_err());
-        assert!(!dir.join(".codex-recovered-projects").exists());
+        assert!(std::fs::read_dir(dir.join(".codex-recovered-projects"))
+            .unwrap()
+            .next()
+            .is_none());
         let repository =
             import_archive(&dir, zip_sample("source/src/main.txt", b"sample source")).unwrap();
         assert_eq!(
@@ -1177,6 +1230,10 @@ mod tests {
 
     #[test]
     fn extracts_the_current_chatgpt_branch_and_latest_codex_goal() {
+        assert_eq!(
+            file_kind(Path::new("northstar-history.jsonl")),
+            Some(AssetKind::Conversation)
+        );
         let mut draft = RecoveryDraft {
             repository: PathBuf::new(),
             source_revision: String::new(),

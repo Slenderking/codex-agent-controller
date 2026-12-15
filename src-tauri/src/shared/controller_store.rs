@@ -101,6 +101,8 @@ pub(crate) struct RunRecord {
     pub retries: u8,
     pub repairs: u8,
     pub deadline: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_wait_since: Option<i64>,
     pub detail: String,
     pub evidence: Option<CheckEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +114,14 @@ pub(crate) struct RunRecord {
 impl RunRecord {
     pub(crate) fn terminal(&self) -> bool {
         matches!(self.phase, RunPhase::Completed | RunPhase::Stopped)
+    }
+
+    pub(crate) fn restore_usage_time(&mut self, now: i64) {
+        if let Some(started) = self.usage_wait_since.take() {
+            self.deadline = self
+                .deadline
+                .saturating_add(now.saturating_sub(started).max(0));
+        }
     }
 }
 

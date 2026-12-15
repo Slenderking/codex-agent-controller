@@ -69,6 +69,7 @@ export type ProviderStatus = {
   github: ProviderResult<GithubAccount[]>;
   drive: ProviderResult<string[]>;
   dropbox: ProviderResult<string[]>;
+  dependencies: Record<"codex" | "git" | "githubCli" | "rclone", boolean>;
 };
 export type ProviderEdit =
   | { action: "githubLogin" }
@@ -85,6 +86,24 @@ export type ProjectAsset = {
   reference: string;
   revision: string | null;
   modified: number;
+};
+export type ProjectGroup = {
+  id: string;
+  name: string;
+  snapshots: Array<{ source: ProjectSource; asset: ProjectAsset }>;
+  histories: Array<{ source: ProjectSource; asset: ProjectAsset }>;
+};
+export type GroupCatalog = { groups: ProjectGroup[]; errors: string[] };
+export type GroupOutcome = { name: string; queued: boolean; detail: string };
+export type RecoveryPlan = {
+  objective: string;
+  criteria: string;
+  originalObjective?: string;
+  decisions: string[];
+  priorErrors: string[];
+  unfinished: string[];
+  latestState: string;
+  humanReview: boolean;
 };
 export type RecoveryResult = {
   id: string;
@@ -104,7 +123,8 @@ export type ProjectQueue = {
     repo: string;
     spec: RunSpec;
     sourceRevision?: string;
-    state: "pending" | "running" | "needsAttention" | "completed" | "cancelled";
+    recoveryPlan?: RecoveryPlan;
+    state: "pending" | "analyzing" | "running" | "needsAttention" | "completed" | "cancelled";
     detail: string;
   }>;
 };

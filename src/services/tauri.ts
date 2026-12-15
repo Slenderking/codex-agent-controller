@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ControllerEnvironment, ControllerRun, IntegrationEdit, IntegrationInventory,
-  ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RunSpec,
+  GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RunSpec,
 } from "@/features/controller/types";
 
 export function getControllerRun() {
@@ -50,6 +50,14 @@ export function saveProjectSources(sources: ProjectSource[]) {
 
 export function discoverProjects(source: ProjectSource) {
   return invoke<ProjectAsset[]>("controller_discover", { source });
+}
+
+export function discoverProjectGroups(workspaceId: string) {
+  return invoke<GroupCatalog>("controller_group_projects", { workspaceId });
+}
+
+export function recoverProjectGroups(workspaceId: string, projects: string[], verificationCommand: string[], tokenBudget: number) {
+  return invoke<GroupOutcome[]>("controller_recover_groups", { workspaceId, projects, verificationCommand, tokenBudget });
 }
 
 export function recoverProject(workspaceId: string, source: ProjectSource, reference: string, backups: Array<[ProjectSource, string]>) {

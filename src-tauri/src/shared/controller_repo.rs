@@ -46,14 +46,32 @@ fn branch(run: &RunRecord) -> String {
 }
 
 pub(crate) fn create(run: &RunRecord) -> Result<(), String> {
+    if worktree_path(&run.repo, &run.id).as_ref() != Some(&run.worktree) {
+        return Err("The run worktree path changed.".into());
+    }
     let parent = run
         .worktree
         .parent()
         .ok_or("The worktree has no parent directory.")?;
     std::fs::create_dir_all(parent)
         .map_err(|_| "Cannot create the controller worktree directory.")?;
-    if run.worktree.exists() || parent.canonicalize().ok().as_deref() != Some(parent) {
+    if parent.canonicalize().ok().as_deref() != Some(parent) {
         return Err("The controller worktree directory is occupied or redirected.".into());
+    }
+    if run.worktree.exists() {
+        validate(run)?;
+        let repository = git2::Repository::open(&run.worktree)
+            .map_err(|_| "Cannot open the interrupted worktree.")?;
+        if repository
+            .statuses(None)
+            .map_err(|_| "Cannot inspect the interrupted worktree.")?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        return Err(
+            "The interrupted worktree contains changes. Review it before continuing.".into(),
+        );
     }
     // Use the linked worktree API before Codex starts. This avoids Git CLI
     // hooks, configured external filters, and repository-provided shell helpers.
@@ -63,9 +81,15 @@ pub(crate) fn create(run: &RunRecord) -> Result<(), String> {
     let commit = repository
         .find_commit(base)
         .map_err(|_| "The base commit is unavailable.")?;
-    let branch = repository
-        .branch(&branch(run), &commit, false)
-        .map_err(|_| "Cannot create an isolated branch.")?;
+    let name = branch(run);
+    let branch = match repository.find_branch(&name, git2::BranchType::Local) {
+        Ok(existing) if existing.get().target() == Some(base) => existing,
+        Ok(_) => return Err("The isolated branch changed. Review it before continuing.".into()),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => repository
+            .branch(&name, &commit, false)
+            .map_err(|_| "Cannot create an isolated branch.")?,
+        Err(_) => return Err("Cannot inspect the isolated branch.".into()),
+    };
     let mut options = git2::WorktreeAddOptions::new();
     options.reference(Some(branch.get()));
     let worktree = crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy());
