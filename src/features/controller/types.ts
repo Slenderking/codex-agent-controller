@@ -68,6 +68,10 @@ export type IntegrationInventory = {
   }>;
   unavailable: string[];
 };
+export type IntegrationDiscovery = {
+  inventory: IntegrationInventory;
+  accounts: ControllerEnvironment["accounts"];
+};
 export type IntegrationEdit =
   | { action: "toggle"; kind: IntegrationKind; id: string; enabled: boolean }
   | { action: "addHttps"; name: string; url: string }

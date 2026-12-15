@@ -11,11 +11,18 @@ use super::controller_store::replace;
 
 const REGISTRY_FILE: &str = "integration-registry.json";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct ObservationScope {
     key: String,
     session: String,
     label: String,
+    has_workspace_label: bool,
+}
+
+impl PartialEq for ObservationScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.session == other.session
+    }
 }
 
 impl ObservationScope {
@@ -39,14 +46,17 @@ impl ObservationScope {
         }
         let workspace_name = workspace
             .and_then(|row| row["name"].as_str())
-            .and_then(label)
-            .unwrap_or_else(|| {
-                if workspace.is_some_and(|row| row["kind"] == "personal") {
-                    "Personal workspace".into()
-                } else {
-                    "ChatGPT workspace".into()
-                }
-            });
+            .and_then(label);
+        let is_personal = workspace.is_some_and(|row| row["kind"] == "personal");
+        let has_workspace_label = workspace_name.is_some() || is_personal;
+        let workspace_label = workspace_name.unwrap_or_else(|| {
+            if is_personal {
+                "Personal workspace".into()
+            } else {
+                let id = digest(&json!(account_id));
+                format!("ChatGPT workspace ({})", &id[..8])
+            }
+        });
         let email = session["email"].as_str().and_then(label);
         let project_name = Path::new(project)
             .file_name()
@@ -59,7 +69,8 @@ impl ObservationScope {
         Some(Self {
             key: digest(&json!([user, account_id, project, profile])),
             session: digest(&json!(session_id)),
-            label: [Some(workspace_name), email, project_name]
+            has_workspace_label,
+            label: [Some(workspace_label), email, project_name]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -72,6 +83,7 @@ impl ObservationScope {
             key: tool.into(),
             session: String::new(),
             label: format!("This Windows user · {tool}"),
+            has_workspace_label: true,
         }
     }
 }
@@ -134,13 +146,20 @@ impl Registry {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let scope_label = if scope.has_workspace_label {
+            scope.label.clone()
+        } else {
+            self.entries
+                .get(&key)
+                .map_or_else(|| scope.label.clone(), |entry| entry.scope.clone())
+        };
         self.entries.insert(
             key.clone(),
             RememberedIntegration {
                 key,
                 kind: kind.into(),
                 name,
-                scope: scope.label.clone(),
+                scope: scope_label,
                 enabled,
                 available,
                 status: status.map(str::to_owned),
@@ -249,8 +268,15 @@ mod tests {
         )
         .unwrap();
         assert_ne!(personal, renewed);
+        let unnamed = ObservationScope::codex(
+            &account("replacement-session", "one", "personal", ""),
+            path,
+            None,
+        )
+        .unwrap();
+        assert_eq!(renewed, unnamed);
         reopened.observe(
-            &renewed,
+            &unnamed,
             "app",
             "dropbox",
             "Dropbox",

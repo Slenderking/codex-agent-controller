@@ -380,12 +380,18 @@ async fn workspace_session(
     Ok((cwd, server))
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct IntegrationDiscovery {
+    inventory: integrations::Inventory,
+    accounts: Option<Value>,
+}
+
 #[tauri::command]
 pub(crate) async fn controller_integrations(
     workspace_id: String,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
-) -> Result<integrations::Inventory, String> {
+) -> Result<IntegrationDiscovery, String> {
     let _guard = controller.gate.lock().await;
     let (cwd, server) = workspace_session(&state, &workspace_id).await?;
     let scope = || async {
@@ -393,11 +399,27 @@ pub(crate) async fn controller_integrations(
         ObservationScope::codex(&sessions, &cwd, server.codex_args.as_deref())
     };
     let before = scope().await;
-    let mut inventory = integrations::inventory(&server, &cwd, true).await;
+    let (mut inventory, metadata) = tokio::join!(
+        integrations::inventory(&server, &cwd, true),
+        rpc(
+            &server,
+            "accountSession/list",
+            json!({"refreshWorkspaceMetadata":true}),
+        )
+    );
     if before != scope().await {
         return Err("The Codex account or workspace changed during discovery. Refresh again.".into());
     }
-    if let Some(scope) = before {
+    let observed = if let Ok(metadata) = &metadata {
+        let observed = ObservationScope::codex(metadata, &cwd, server.codex_args.as_deref());
+        if before != observed {
+            return Err("The Codex account or workspace changed during discovery. Refresh again.".into());
+        }
+        observed
+    } else {
+        before
+    };
+    if let Some(scope) = observed {
         if update_integration_registry(&controller, |registry| inventory.remember(registry, &scope))
             .await
             .is_err()
@@ -407,7 +429,10 @@ pub(crate) async fn controller_integrations(
     } else {
         inventory.registry_unavailable("confirmed account for saving this inventory");
     }
-    Ok(inventory)
+    Ok(IntegrationDiscovery {
+        inventory,
+        accounts: metadata.as_ref().ok().map(account_session_view),
+    })
 }
 
 #[tauri::command]
@@ -835,20 +860,8 @@ pub(crate) async fn controller_environment(
         rpc(&server, "account/rateLimits/read", Value::Null),
         rpc(&server, "plugin/installed", json!({ "cwds": [cwd] }))
     );
-    let accounts = accounts.map(|value| {
-        let sessions: Vec<_> = value["sessions"].as_array().into_iter().flatten().map(|session| {
-            let workspaces: Vec<_> = session["workspaces"].as_array().into_iter().flatten().map(|workspace| {
-                json!({"accountId": workspace["accountId"], "name": workspace["name"]})
-            }).collect();
-            json!({
-                "sessionId": session["sessionId"], "email": session["email"],
-                "selectedWorkspaceAccountId": session["selectedWorkspaceAccountId"], "workspaces": workspaces
-            })
-        }).collect();
-        json!({"activeSessionId": value["activeSessionId"], "sessions": sessions})
-    });
     Ok(json!({
-        "accounts": accounts.ok(),
+        "accounts": accounts.as_ref().ok().map(account_session_view),
         "usage": rate_limits.ok().map(|usage| json!({
             "ordinaryUsageAllowed": usage["ordinaryUsageAllowed"],
             "rateLimits": usage["rateLimits"],
@@ -856,6 +869,24 @@ pub(crate) async fn controller_environment(
         })),
         "installedPlugins": plugins.ok().map(|plugins| plugin_names(&plugins)),
     }))
+}
+
+fn account_session_view(value: &Value) -> Value {
+    let sessions: Vec<_> = value["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|session| {
+            let workspaces: Vec<_> = session["workspaces"].as_array().into_iter().flatten().map(|workspace| {
+                json!({"accountId": workspace["accountId"], "name": workspace["name"]})
+            }).collect();
+            json!({
+                "sessionId": session["sessionId"], "email": session["email"],
+                "selectedWorkspaceAccountId": session["selectedWorkspaceAccountId"], "workspaces": workspaces
+            })
+        })
+        .collect();
+    json!({"activeSessionId": value["activeSessionId"], "sessions": sessions})
 }
 
 fn plugin_names(value: &Value) -> Vec<String> {

@@ -2,12 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
-  connectWorkspace, editDiscoveryProvider, getControllerEnvironment, getDiscoveryProviders, getIntegrationRegistry,
+  connectWorkspace, editDiscoveryProvider, getDiscoveryProviders, getIntegrationRegistry,
   getIntegrations, listWorkspaces,
 } from "@services/tauri";
 import { subscribeAppServerEvents } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
-import type { IntegrationInventory } from "./types";
+import type { IntegrationDiscovery } from "./types";
 import { IntegrationsPage } from "./IntegrationsPage";
 
 vi.mock("@services/tauri", () => ({
@@ -17,7 +17,6 @@ vi.mock("@services/tauri", () => ({
   connectWorkspace: vi.fn(),
   getIntegrations: vi.fn(),
   getIntegrationRegistry: vi.fn().mockResolvedValue([]),
-  getControllerEnvironment: vi.fn(),
 }));
 vi.mock("@services/events", () => ({ subscribeAppServerEvents: vi.fn(() => () => {}) }));
 afterEach(cleanup);
@@ -58,13 +57,12 @@ it("keeps the remembered registry while discarding a live response from before a
   const project = { id: "fixture", connected: true, name: "Fixture" } as WorkspaceInfo;
   vi.mocked(listWorkspaces).mockResolvedValue([project]);
   vi.mocked(connectWorkspace).mockResolvedValue();
-  vi.mocked(getControllerEnvironment).mockResolvedValue({ accounts: null, usage: null, installedPlugins: null });
   vi.mocked(getIntegrationRegistry).mockResolvedValue([{
     key: "historical-dropbox", kind: "app", name: "Dropbox",
     scope: "Personal workspace · previous@example.invalid",
     enabled: true, available: true, status: null, lastSeen: 1800000000,
   }]);
-  let finish: (value: IntegrationInventory) => void = () => {};
+  let finish: (value: IntegrationDiscovery) => void = () => {};
   vi.mocked(getIntegrations).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
   render(<IntegrationsPage />);
 
@@ -76,7 +74,7 @@ it("keeps the remembered registry while discarding a live response from before a
   const receive = calls[calls.length - 1]?.[0];
   await act(async () => {
     receive?.({ workspace_id: "another-project", message: { method: "account/updated" } });
-    finish({ items: [], unavailable: ["old workspace"] });
+    finish({ inventory: { items: [], unavailable: ["old workspace"] }, accounts: null });
   });
   expect(screen.queryByText(/old workspace/)).toBeNull();
   expect(screen.getByText(/Personal workspace · previous@example.invalid/)).toBeTruthy();

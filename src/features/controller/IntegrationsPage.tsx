@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import {
-  connectWorkspace, editDiscoveryProvider, editIntegration, getControllerEnvironment, getDiscoveryProviders,
+  connectWorkspace, editDiscoveryProvider, editIntegration, getDiscoveryProviders,
   getIntegrationRegistry, getIntegrations, listWorkspaces, runCodexLogin, switchControllerWorkspace,
 } from "@services/tauri";
 import { subscribeAppServerEvents } from "@services/events";
@@ -29,7 +29,7 @@ export function IntegrationsPage() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [workspaceId, setWorkspaceId] = useState("");
   const [inventory, setInventory] = useState<IntegrationInventory | null>(null);
-  const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
+  const [accounts, setAccounts] = useState<ControllerEnvironment["accounts"]>(null);
   const [providers, setProviders] = useState<ProviderStatus | null>(null);
   const [remembered, setRemembered] = useState<RememberedIntegration[]>([]);
   const [registryError, setRegistryError] = useState("");
@@ -64,7 +64,7 @@ export function IntegrationsPage() {
     if (method === "account/updated" || method === "account/login/completed") {
       identityVersion.current += 1;
       setInventory(null);
-      setEnvironment(null);
+      setAccounts(null);
     } else if (event.workspace_id === workspaceId
       && (method === "app/list/updated" || method === "skills/changed" || method === "mcpServer/oauthLogin/completed")) {
       setInventory(null);
@@ -74,13 +74,11 @@ export function IntegrationsPage() {
   const refresh = async () => {
     await connectWorkspace(workspaceId);
     const revision = identityVersion.current;
-    const [current, account] = await Promise.all([
-      getIntegrations(workspaceId), getControllerEnvironment(workspaceId),
-    ]);
+    const discovery = await getIntegrations(workspaceId);
     void refreshRegistry();
     if (identityVersion.current !== revision) return;
-    setInventory(current);
-    setEnvironment(account);
+    setInventory(discovery.inventory);
+    setAccounts(discovery.accounts);
   };
   const act = async (operation: () => Promise<void>) => {
     setError("");
@@ -88,7 +86,7 @@ export function IntegrationsPage() {
     try { await operation(); } catch (failure) { setError(String(failure)); }
     finally { setBusy(false); }
   };
-  const session = environment?.accounts?.sessions.find((item) => item.sessionId === environment.accounts?.activeSessionId);
+  const session = accounts?.sessions.find((item) => item.sessionId === accounts.activeSessionId);
   const refreshProviders = async () => {
     setProviders(await getDiscoveryProviders());
     await refreshRegistry();
@@ -142,7 +140,7 @@ export function IntegrationsPage() {
             identityVersion.current += 1;
             setWorkspaceId(event.target.value);
             setInventory(null);
-            setEnvironment(null);
+            setAccounts(null);
           }}>
             {!workspaces.length && <option value="">Add a project to use integrations</option>}
             {workspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
