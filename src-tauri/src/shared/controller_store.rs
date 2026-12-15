@@ -1,9 +1,28 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::project_queue::ProjectQueue;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspacePreferences {
+    pub preferred_workspace: Option<String>,
+    pub models: BTreeMap<String, String>,
+}
+
+pub(crate) type ControllerPreferences = BTreeMap<String, WorkspacePreferences>;
+
+pub(crate) fn read_preferences(path: &Path) -> Result<ControllerPreferences, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Cannot read saved workspace preferences.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err("Cannot read saved workspace preferences.".into()),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +115,10 @@ pub(crate) struct RunRecord {
     pub generation: u64,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_models: Vec<String>,
     pub tokens_used: u64,
     pub next_retry_at: Option<i64>,
     pub retries: u8,

@@ -7,8 +7,10 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::shared::controller_core::{queue_owner, rpc, ControllerHandle, Launch, RunCommand};
-use crate::shared::controller_store::{RunIntent, RunRecord, RunSpec};
+use crate::shared::controller_core::{
+    model_catalog, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
+};
+use crate::shared::controller_store::{read_preferences, replace, RunIntent, RunRecord, RunSpec};
 use crate::shared::integration_registry::{ObservationScope, Registry, RememberedIntegration};
 use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
 use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue, RecoveryInput};
@@ -726,12 +728,139 @@ pub(crate) async fn controller_queue_action(
         .await
 }
 
+#[tauri::command]
+pub(crate) async fn controller_requeue_project(
+    workspace_id: String,
+    job_id: String,
+    state: State<'_, AppState>,
+    controller: State<'_, ControllerState>,
+) -> Result<(), String> {
+    let _guard = controller.gate.lock().await;
+    let handle = controller.handle.as_ref().map_err(Clone::clone)?;
+    let mut job = handle
+        .queue()
+        .items
+        .into_iter()
+        .find(|job| job.id == job_id)
+        .filter(|job| {
+            matches!(job.state, JobState::NeedsAttention | JobState::Cancelled)
+                && job.recovery.is_none()
+                && !job.recovery_plan.as_ref().is_some_and(|plan| plan.human_review)
+        })
+        .ok_or("Select a previously reviewed, stopped objective.")?;
+    let (_, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let owner = queue_owner(&server, &launch).await?;
+    let repository = job.repo.clone();
+    let (_, base) = tokio::task::spawn_blocking(move || controller_repo::preflight(&repository))
+        .await
+        .map_err(|_| "Repository check stopped.")??;
+    if job.base != base {
+        return Err(
+            "The recovered source advanced. Review its current revision before queueing.".into(),
+        );
+    }
+    job.id = uuid::Uuid::new_v4().to_string();
+    job.context = Some(owner);
+    job.recovery_key = None;
+    job.state = JobState::Pending;
+    job.detail = "Waiting for the project queue in the approved workspace.".into();
+    handle.command(RunCommand::Enqueue(job, launch)).await
+}
+
 async fn launch(state: &AppState) -> Launch {
     let settings = state.app_settings.lock().await;
     Launch {
         bin: settings.codex_bin.clone(),
         args: settings.codex_args.clone(),
+        preferences: Some(preferences_path(state)),
     }
+}
+
+fn preferences_path(state: &AppState) -> PathBuf {
+    state
+        .settings_path
+        .with_file_name("controller-workspace-preferences.json")
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspacePreferenceEdit {
+    account_id: String,
+    prefer_workspace: bool,
+    model: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn controller_workspace_preferences(
+    workspace_id: String,
+    edit: Option<WorkspacePreferenceEdit>,
+    state: State<'_, AppState>,
+    controller: State<'_, ControllerState>,
+) -> Result<Value, String> {
+    let _guard = controller.gate.lock().await;
+    let (_, server) = workspace_session(&state, &workspace_id).await?;
+    let read_scope = || async {
+        let sessions = rpc(&server, "accountSession/list", json!({})).await?;
+        let active = sessions["activeSessionId"]
+            .as_str()
+            .ok_or("Sign in to Codex first.")?;
+        let session = sessions["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["sessionId"].as_str() == Some(active))
+            .ok_or("Cannot verify the active account.")?;
+        let user = session["userId"].as_str().unwrap_or(active);
+        let workspace = session["selectedWorkspaceAccountId"]
+            .as_str()
+            .ok_or("Select a ChatGPT workspace first.")?;
+        Ok::<_, String>((user.to_owned(), workspace.to_owned(), active.to_owned()))
+    };
+    let (user, workspace, session) = read_scope().await?;
+    let catalog = model_catalog(&server).await?;
+    if read_scope().await? != (user.clone(), workspace.clone(), session) {
+        return Err("The Codex workspace changed. Refresh its model preferences.".into());
+    }
+    let models: Vec<_> = catalog["data"]
+        .as_array()
+        .ok_or("Codex did not return a model catalog.")?
+        .iter()
+        .filter_map(|row| row["model"].as_str())
+        .collect();
+    let path = preferences_path(&state);
+    let mut preferences = read_preferences(&path)?;
+    let account = preferences.entry(user).or_default();
+    let writing = edit.is_some();
+    if let Some(edit) = edit {
+        controller.handle.as_ref().map_err(Clone::clone)?;
+        if edit.account_id != workspace
+            || edit.model.as_deref().is_some_and(|model| {
+                !models.contains(&model)
+                    && account.models.get(&workspace).map(String::as_str) != Some(model)
+            })
+        {
+            return Err("Select a model available in the active ChatGPT workspace.".into());
+        }
+        if edit.prefer_workspace {
+            account.preferred_workspace = Some(workspace.clone());
+        } else if account.preferred_workspace.as_ref() == Some(&workspace) {
+            account.preferred_workspace = None;
+        }
+        if let Some(model) = edit.model {
+            account.models.insert(workspace.clone(), model);
+        } else {
+            account.models.remove(&workspace);
+        }
+    }
+    let view = json!({"accountId":workspace, "preferredWorkspace":account.preferred_workspace, "model":account.models.get(&workspace), "models":models});
+    if writing {
+        let root = path.parent().ok_or("Cannot find private app storage.")?;
+        let bytes =
+            serde_json::to_vec(&preferences).map_err(|_| "Cannot save workspace preferences.")?;
+        replace(root, &path, &bytes)?;
+    }
+    Ok(view)
 }
 
 pub(crate) async fn quit(app: &AppHandle) {

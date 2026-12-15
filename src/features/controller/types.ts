@@ -18,6 +18,7 @@ export type ControllerRun = {
   phase: RunPhase;
   detail: string;
   threadId: string | null;
+  model?: string;
   nextRetryAt: number | null;
   tokensUsed: number;
   pending?: string;
@@ -71,6 +72,15 @@ export type IntegrationInventory = {
 export type IntegrationDiscovery = {
   inventory: IntegrationInventory;
   accounts: ControllerEnvironment["accounts"];
+};
+export type WorkspacePreferences = {
+  accountId: string;
+  preferredWorkspace: string | null;
+  model: string | null;
+  models: string[];
+};
+export type WorkspacePreferenceEdit = Pick<WorkspacePreferences, "accountId" | "model"> & {
+  preferWorkspace: boolean;
 };
 export type IntegrationEdit =
   | { action: "toggle"; kind: IntegrationKind; id: string; enabled: boolean }

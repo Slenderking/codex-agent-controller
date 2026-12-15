@@ -184,6 +184,13 @@ verification command inside the worktree sandbox. It uses no custom turn
 continuation request. The desktop account panel uses `accountSession/list`,
 `accountSession/switch` and `plugin/installed`.
 
+Before starting or resuming a goal, the supervisor requests `model/list` for
+the verified workspace and passes the selected model to `thread/start` or
+`thread/resume`. It refreshes the account and checks the owner before attaching
+the thread. `turn/completed` with `modelNotFound` excludes that model from
+subsequent attempts for the saved run. The composer invalidates its model
+catalog and selection on account updates or completed sign-in.
+
 The Integrations page uses `plugin/installed`, `skills/list`,
 `mcpServerStatus/list`, `app/installed` and `config/read`. It falls back to
 `app/list` for compatible Codex versions. User changes go through
