@@ -180,6 +180,7 @@ mod tests {
             owner_workspace_id: "test-owner".to_string(),
             workspace_ids: Mutex::new(HashSet::from(["test-owner".to_string()])),
             workspace_roots: Mutex::new(HashMap::new()),
+            usage_workspace_label: Mutex::new(None),
         }
     }
 

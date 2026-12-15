@@ -28,6 +28,7 @@ const RUN_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
 pub(crate) struct Launch {
     pub bin: Option<String>,
     pub args: Option<String>,
+    pub preferences: Option<PathBuf>,
 }
 
 pub(crate) enum RunCommand {
@@ -46,6 +47,14 @@ pub(crate) struct ControllerHandle {
     commands: mpsc::Sender<(RunCommand, oneshot::Sender<Result<(), String>>)>,
     view: watch::Receiver<Option<RunRecord>>,
     queue: watch::Receiver<ProjectQueue>,
+    usage_session: watch::Receiver<Option<UsageSession>>,
+}
+
+#[derive(Clone)]
+struct UsageSession {
+    server: Arc<WorkspaceSession>,
+    login: String,
+    workspace: String,
 }
 
 impl ControllerHandle {
@@ -67,6 +76,7 @@ impl ControllerHandle {
         let (publish, view) = watch::channel(run.clone());
         let (publish_queue, queue_view) = watch::channel(queue.clone());
         let (events, notices) = mpsc::channel(128);
+        let (publish_usage_session, usage_session) = watch::channel(None);
         let controller = Controller {
             run,
             queue,
@@ -77,6 +87,7 @@ impl ControllerHandle {
             events,
             connection: 0,
             server: None,
+            publish_usage_session,
             verification: None,
             recovery: None,
         };
@@ -85,11 +96,35 @@ impl ControllerHandle {
             commands,
             view,
             queue: queue_view,
+            usage_session,
         })
     }
 
     pub(crate) fn state(&self) -> Option<RunRecord> {
         self.view.borrow().clone()
+    }
+
+    pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
+        if !self.view.borrow().as_ref().is_some_and(|run| {
+            run.intent == RunIntent::Running && !run.terminal()
+        }) {
+            return None;
+        }
+        let session = self.usage_session.borrow().clone();
+        let Some(session) = session else {
+            return Some(Err("Waiting for the autonomous run's verified Codex session.".into()));
+        };
+        let result = super::codex_core::verified_rate_limits(
+            &session.server,
+            Some((&session.login, &session.workspace)),
+        ).await;
+        let same_server = self.usage_session.borrow().as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.server, &session.server));
+        Some(if same_server {
+            result
+        } else {
+            Err("The autonomous Codex session changed during usage refresh.".into())
+        })
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<RunRecord>> {
@@ -134,6 +169,7 @@ enum Notice {
         id: String,
         status: String,
         quota: bool,
+        model_unavailable: bool,
     },
     Activity(&'static str),
     Interaction,
@@ -172,15 +208,15 @@ impl EventSink for ControllerEvents {
                     .pointer("/params/turn/status")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let quota = message
+                let error_info = message
                     .pointer("/params/turn/error/codexErrorInfo")
-                    .and_then(Value::as_str)
-                    == Some("usageLimitExceeded");
+                    .and_then(Value::as_str);
                 Notice::TurnEnded {
                     thread: thread.to_owned(),
                     id: id.to_owned(),
                     status: status.to_owned(),
-                    quota,
+                    quota: error_info == Some("usageLimitExceeded"),
+                    model_unavailable: error_info == Some("modelNotFound"),
                 }
             }
             Some("item/started") => {
@@ -220,6 +256,7 @@ struct Controller {
     events: mpsc::Sender<(u64, Notice)>,
     connection: u64,
     server: Option<Arc<WorkspaceSession>>,
+    publish_usage_session: watch::Sender<Option<UsageSession>>,
     verification: Option<tokio::task::JoinHandle<()>>,
     recovery: Option<(String, Option<oneshot::Sender<()>>)>,
 }
@@ -471,6 +508,8 @@ impl Controller {
             generation: 1,
             thread_id: None,
             turn_id: None,
+            model: None,
+            rejected_models: Vec::new(),
             tokens_used: 0,
             next_retry_at: None,
             retries: 0,
@@ -815,6 +854,29 @@ impl Controller {
             .map(|name| (name.clone(), json!({"enabled": false})))
             .collect();
         params["config"] = json!({"mcp_servers": disabled_servers});
+        let current = identity(&server, &home, self.launch.args.as_deref()).await?;
+        let preferred = preferred_model(&self.launch, &current)?;
+        let model = apply_eligible_model(
+            &server,
+            &config,
+            preferred.as_deref(),
+            &run.rejected_models,
+            &mut params,
+        )
+        .await?;
+        let confirmed = identity(&server, &home, self.launch.args.as_deref()).await?;
+        if self.run.as_ref().and_then(|run| run.owner.as_ref()) != Some(&confirmed.owner)
+            || current.owner != confirmed.owner
+        {
+            return Err(AttachError::ScopeChanged);
+        }
+        self.publish_usage_session.send_replace(Some(UsageSession {
+            server: server.clone(),
+            login: confirmed.login,
+            workspace: confirmed.workspace,
+        }));
+        self.save(|run| run.model = Some(model.clone()))
+            .map_err(AttachError::Blocked)?;
         if let Some(thread) = run.thread_id.as_deref() {
             let previous = rpc(
                 &server,
@@ -846,6 +908,7 @@ impl Controller {
                 .await
                 .map_err(AttachError::Retry)?;
             assert_scope(&run.worktree, &resumed).map_err(AttachError::Blocked)?;
+            confirm_model(&resumed, &model).map_err(AttachError::Blocked)?;
             confirm_mcp_scope(&server, thread)
                 .await
                 .map_err(AttachError::Blocked)?;
@@ -861,6 +924,7 @@ impl Controller {
                 .await
                 .map_err(AttachError::Blocked)?;
             assert_scope(&run.worktree, &result).map_err(AttachError::Blocked)?;
+            confirm_model(&result, &model).map_err(AttachError::Blocked)?;
             let thread = result
                 .pointer("/thread/id")
                 .and_then(Value::as_str)
@@ -980,12 +1044,19 @@ impl Controller {
                 run.turn_id = Some(id);
                 run.detail = "Codex started a goal turn.".into();
             })?,
-            Notice::TurnEnded { thread, id, status, quota }
+            Notice::TurnEnded { thread, id, status, quota, model_unavailable }
                 if run.thread_id.as_deref() == Some(thread.as_str())
                     && run.turn_id.as_deref().is_none_or(|active| active == id) => {
                 self.save(|run| run.turn_id = None)?;
                 if quota {
                     self.wait_for_usage().await?;
+                } else if model_unavailable {
+                    if let Some(model) = self.run()?.model.clone() {
+                        self.save(|run| run.rejected_models.push(model))?;
+                        self.retry("The workspace rejected the selected model. Checking for an eligible alternative.".into()).await;
+                    } else {
+                        self.block("The workspace rejected the selected Codex model.".into()).await;
+                    }
                 } else if status == "failed" {
                     self.retry("The Codex turn failed.".into()).await;
                 } else if status == "interrupted" {
@@ -1143,6 +1214,7 @@ impl Controller {
     }
 
     async fn disconnect(&mut self) {
+        self.publish_usage_session.send_replace(None);
         if let Some(verification) = self.verification.take() {
             verification.abort();
         }
@@ -1168,18 +1240,81 @@ pub(crate) async fn rpc(
         .map_err(|_| format!("{method} did not respond."))?
 }
 
+pub(super) async fn apply_eligible_model(
+    server: &WorkspaceSession,
+    config: &Value,
+    preferred: Option<&str>,
+    rejected: &[String],
+    params: &mut Value,
+) -> Result<String, AttachError> {
+    let catalog = model_catalog(server).await.map_err(AttachError::Retry)?;
+    let model = eligible_model(&catalog, preferred, config.pointer("/config/model").and_then(Value::as_str), rejected)
+        .ok_or_else(|| AttachError::Blocked("Codex did not list an eligible model for this workspace. Check the workspace and model configuration.".into()))?;
+    let name = model["model"]
+        .as_str()
+        .expect("model selection requires a name");
+    params["model"] = json!(name);
+    if let Some(effort) = model["defaultReasoningEffort"].as_str() {
+        let configured = config
+            .pointer("/config/model_reasoning_effort")
+            .and_then(Value::as_str);
+        let supported = model["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|option| option["reasoningEffort"].as_str() == configured);
+        params["config"]["model_reasoning_effort"] =
+            json!(configured.filter(|_| supported).unwrap_or(effort));
+    }
+    Ok(name.to_owned())
+}
+
+fn eligible_model<'a>(
+    catalog: &'a Value,
+    preferred: Option<&str>,
+    configured: Option<&str>,
+    rejected: &[String],
+) -> Option<&'a Value> {
+    catalog["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            let name = row["model"].as_str().filter(|name| !name.is_empty())?;
+            if rejected.iter().any(|rejected| rejected == name)
+                || row["hidden"].as_bool() == Some(true)
+                || row["inputModalities"]
+                    .as_array()
+                    .is_some_and(|modes| !modes.iter().any(|mode| mode == "text"))
+            {
+                return None;
+            }
+            let priority = if Some(name) == preferred {
+                0
+            } else if Some(name) == configured {
+                1
+            } else if row["isDefault"].as_bool() == Some(true) {
+                2
+            } else {
+                3
+            };
+            Some((priority, row))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, model)| model)
+}
+
 pub(crate) async fn identity_and_capacity(
     server: &WorkspaceSession,
     home: &Path,
     profile: Option<&str>,
 ) -> Result<(String, bool), AttachError> {
-    let (owner, workspace) = identity(server, home, profile).await?;
+    let identity = identity(server, home, profile).await?;
     let usage = rpc(server, "account/rateLimits/read", Value::Null)
         .await
         .map_err(AttachError::Retry)?;
     let capacity = usage["ordinaryUsageAllowed"].as_bool() == Some(true)
-        && usage["accountId"].as_str() == Some(workspace.as_str());
-    Ok((owner, capacity))
+        && usage["accountId"].as_str() == Some(identity.workspace.as_str());
+    Ok((identity.owner, capacity))
 }
 
 pub(crate) async fn queue_owner(
@@ -1190,18 +1325,64 @@ pub(crate) async fn queue_owner(
     scoped_arguments(launch)?;
     identity(server, &home, launch.args.as_deref())
         .await
-        .map(|(owner, _)| owner)
+        .map(|identity| identity.owner)
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::Retry(s) => s,
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
         })
 }
 
-async fn identity(
+pub(super) struct WorkspaceIdentity {
+    pub owner: String,
+    login: String,
+    user: String,
+    workspace: String,
+}
+
+pub(crate) async fn model_catalog(server: &WorkspaceSession) -> Result<Value, String> {
+    rpc(
+        server,
+        "model/list",
+        json!({"modelProvider":"openai", "includeHidden":false}),
+    )
+    .await
+}
+
+pub(super) fn confirm_model(response: &Value, expected: &str) -> Result<(), String> {
+    if response["model"].as_str() == Some(expected) {
+        Ok(())
+    } else {
+        Err("Codex did not confirm the selected model for the authorized workspace.".into())
+    }
+}
+
+pub(super) fn preferred_model(
+    launch: &Launch,
+    identity: &WorkspaceIdentity,
+) -> Result<Option<String>, AttachError> {
+    let Some(path) = launch.preferences.as_deref() else {
+        return Ok(None);
+    };
+    let preferences =
+        super::controller_store::read_preferences(path).map_err(AttachError::Blocked)?;
+    let Some(account) = preferences.get(&identity.user) else {
+        return Ok(None);
+    };
+    if account
+        .preferred_workspace
+        .as_ref()
+        .is_some_and(|id| id != &identity.workspace)
+    {
+        return Err(AttachError::Blocked("Select your preferred ChatGPT workspace in Integrations before running this objective.".into()));
+    }
+    Ok(account.models.get(&identity.workspace).cloned())
+}
+
+pub(super) async fn identity(
     server: &WorkspaceSession,
     home: &Path,
     profile: Option<&str>,
-) -> Result<(String, String), AttachError> {
+) -> Result<WorkspaceIdentity, AttachError> {
     let account = rpc(server, "account/read", json!({"refreshToken": false}))
         .await
         .map_err(AttachError::Retry)?;
@@ -1213,14 +1394,15 @@ async fn identity(
     let sessions = rpc(server, "accountSession/list", json!({}))
         .await
         .map_err(AttachError::Blocked)?;
-    let active = sessions["activeSessionId"].as_str();
+    let active = sessions["activeSessionId"].as_str()
+        .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex login.".into()))?;
     let session = sessions["sessions"]
         .as_array()
         .and_then(|sessions| {
             sessions.iter().find(|session| {
                 session["sessionId"]
                     .as_str()
-                    .is_some_and(|id| Some(id) == active)
+                    .is_some_and(|id| id == active)
             })
         })
         .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex login.".into()))?;
@@ -1243,7 +1425,13 @@ async fn identity(
             .map_err(|error| AttachError::Blocked(error.to_string()))?
         )
     );
-    Ok((owner, workspace.to_owned()))
+    let user = session["userId"].as_str().unwrap_or(active);
+    Ok(WorkspaceIdentity {
+        owner,
+        login: active.into(),
+        user: user.into(),
+        workspace: workspace.into(),
+    })
 }
 
 pub(super) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
@@ -1423,11 +1611,13 @@ mod tests {
                 launch: Launch {
                     bin: None,
                     args: None,
+                    preferences: None,
                 },
                 publish,
                 events,
                 connection: 1,
                 server: None,
+                publish_usage_session: watch::channel(None).0,
                 verification: None,
                 recovery: None,
             },
@@ -1694,10 +1884,53 @@ mod tests {
     }
 
     #[test]
+    fn model_selection_uses_workspace_preference_and_skips_rejected_models() {
+        let catalog = json!({"data":[
+            {"model":"default", "isDefault":true},
+            {"model":"configured"},
+            {"model":"workspace-choice"},
+            {"model":"hidden", "hidden":true},
+        ]});
+        let pick = |preferred, configured, rejected: &[String]| {
+            eligible_model(&catalog, preferred, configured, rejected)
+                .and_then(|row| row["model"].as_str())
+        };
+        assert_eq!(
+            pick(Some("workspace-choice"), Some("configured"), &[]),
+            Some("workspace-choice")
+        );
+        assert_eq!(
+            pick(
+                Some("workspace-choice"),
+                Some("configured"),
+                &["workspace-choice".into()]
+            ),
+            Some("configured")
+        );
+        assert_eq!(
+            pick(Some("hidden"), Some("unavailable"), &[]),
+            Some("default")
+        );
+        assert_eq!(
+            pick(
+                None,
+                None,
+                &[
+                    "default".into(),
+                    "configured".into(),
+                    "workspace-choice".into()
+                ]
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn a_profile_argument_cannot_widen_run_permissions() {
         let launch = |args: &str| Launch {
             bin: None,
             args: Some(args.to_owned()),
+            preferences: None,
         };
         assert!(scoped_arguments(&launch("--profile work")).is_ok());
         assert!(scoped_arguments(&launch("--profile work -c sandbox_mode=full-access")).is_err());

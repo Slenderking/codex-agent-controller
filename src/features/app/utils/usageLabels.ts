@@ -13,13 +13,36 @@ type UsageLabels = {
 const clampPercent = (value: number) =>
   Math.min(Math.max(Math.round(value), 0), 100);
 
-function formatResetLabel(resetsAt?: number | null) {
+export function usageResetTime(resetsAt?: number | null) {
   if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt)) {
     return null;
   }
-  const resetMs = resetsAt > 1_000_000_000_000 ? resetsAt : resetsAt * 1000;
+  return resetsAt > 1_000_000_000_000 ? resetsAt : resetsAt * 1000;
+}
+
+function formatResetLabel(resetsAt?: number | null) {
+  const resetMs = usageResetTime(resetsAt);
+  if (resetMs === null) return null;
   const relative = formatRelativeTime(resetMs).replace(/^in\s+/i, "");
   return `Resets ${relative}`;
+}
+
+export function usageRefreshStatus(snapshot: RateLimitSnapshot | null, now: number) {
+  const refreshedAt = snapshot?.refreshedAt;
+  const lastRefresh = refreshedAt ? new Date(refreshedAt) : null;
+  const resetPassed = [snapshot?.primary, snapshot?.secondary].some((window) => {
+    const reset = usageResetTime(window?.resetsAt);
+    return reset !== null && reset <= now;
+  });
+  const stale = Boolean(snapshot && (snapshot.refreshFailed || !refreshedAt || now - refreshedAt >= 120_000 || resetPassed));
+  const verified = snapshot?.workspaceVerified === true;
+  const status = !lastRefresh ? "Usage unavailable" : stale ? "Stale" : !verified ? "Workspace unverified" : "Last refreshed";
+  return {
+    stale,
+    verified,
+    status: lastRefresh ? `${status} · ${lastRefresh.toLocaleTimeString()}` : status,
+    lastRefresh,
+  };
 }
 
 function formatCreditsLabel(accountRateLimits: RateLimitSnapshot | null) {

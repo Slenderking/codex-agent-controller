@@ -2,6 +2,8 @@
 
 The implementation branch preserves the audited CodexMonitor history. Windows Actions builds an x64 NSIS artifact. The workflow tests a fresh install, main-window launch, clean shutdown and uninstall. Use the artifact from the specific revision under review. The CI installer is unsigned.
 
+For daily use, install in a stable per-user directory. Run subsequent installers against that same location. Settings and saved workspaces are under `%APPDATA%\io.github.slenderking.codex-agent-controller`. The integration registry, queue and recovery checkpoints are in `%LOCALAPPDATA%\io.github.slenderking.codex-agent-controller\controller`. Keep these directories when updating and keep recovered repositories in their existing locations. Settings → About shows the running version, full source commit and executable path.
+
 ## Verified locally on Windows
 
 - The frontend type check and production build passed. Vitest 5.1.2 passed all 999 frontend tests. The production npm audit reported zero advisories. The full npm audit reported 11 moderate tooling findings.

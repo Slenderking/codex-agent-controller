@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
   connectWorkspace, discoverProjectGroups, discoverProjects, enqueueProject, getDiscoveryProviders, getProjectQueue, getProjectSources,
-  recoverProject, recoverProjectGroups, saveProjectSources, updateProjectQueue,
+  recoverProject, recoverProjectGroups, requeueProject, saveProjectSources, updateProjectQueue,
 } from "@services/tauri";
 import { subscribeProjectQueue } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
@@ -264,6 +264,16 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
                 )}</ul>
               </details>}
             </div>
+            {(job.state === "cancelled" || job.state === "needsAttention") && !job.recoveryPlan?.humanReview &&
+              <details>
+                <summary>Run in the current ChatGPT workspace</summary>
+                <p className="settings-help">Approve the saved objective and source revision for the selected workspace. The previous thread and worktree remain available for review.</p>
+                <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
+                  await connectWorkspace(workspace.id);
+                  await requeueProject(workspace.id, job.id);
+                  setQueue(await getProjectQueue());
+                })}>Approve and queue again</button>
+              </details>}
             {job.state !== "running" && job.state !== "analyzing" && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
               await updateProjectQueue({ remove: job.id });
               setQueue(await getProjectQueue());

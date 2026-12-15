@@ -3,12 +3,14 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceInfo } from "../../../types";
 import { getConfigModel, getModelList } from "../../../services/tauri";
+import { subscribeAppServerEvents } from "../../../services/events";
 import { useModels } from "./useModels";
 
 vi.mock("../../../services/tauri", () => ({
   getModelList: vi.fn(),
   getConfigModel: vi.fn(),
 }));
+vi.mock("../../../services/events", () => ({ subscribeAppServerEvents: vi.fn(() => () => {}) }));
 
 const workspace: WorkspaceInfo = {
   id: "workspace-1",
@@ -23,7 +25,7 @@ describe("useModels", () => {
     vi.clearAllMocks();
   });
 
-  it("adds the config model when it is missing from model/list", async () => {
+  it("selects an eligible fallback when the configured model is missing from model/list", async () => {
     vi.mocked(getModelList).mockResolvedValueOnce({
       result: {
         data: [
@@ -47,11 +49,8 @@ describe("useModels", () => {
     await waitFor(() => expect(result.current.models.length).toBeGreaterThan(0));
 
     expect(getConfigModel).toHaveBeenCalledWith("workspace-1");
-    expect(result.current.models[0]).toMatchObject({
-      id: "custom-model",
-      model: "custom-model",
-    });
-    expect(result.current.selectedModel?.model).toBe("custom-model");
+    expect(result.current.models.map(({ model }) => model)).toEqual(["gpt-5.1"]);
+    expect(result.current.selectedModel?.model).toBe("gpt-5.1");
     expect(result.current.reasoningSupported).toBe(false);
   });
 
@@ -86,7 +85,7 @@ describe("useModels", () => {
     expect(result.current.reasoningSupported).toBe(true);
   });
 
-  it("keeps the selected reasoning effort when switching models", async () => {
+  it("refreshes the catalog and selected model after a shared account update", async () => {
     vi.mocked(getModelList).mockResolvedValueOnce({
       result: {
         data: [
@@ -104,22 +103,27 @@ describe("useModels", () => {
         ],
       },
     });
-    vi.mocked(getConfigModel).mockResolvedValueOnce("custom-model");
+    vi.mocked(getModelList).mockResolvedValueOnce({ result: { data: [
+      { id: "business", model: "business-model", displayName: "Business model", isDefault: true },
+    ] } });
+    vi.mocked(getConfigModel).mockResolvedValue("gpt-5.1");
 
     const { result } = renderHook(() =>
       useModels({ activeWorkspace: workspace }),
     );
 
-    await waitFor(() => expect(result.current.models.length).toBeGreaterThan(1));
+    await waitFor(() => expect(result.current.selectedModelId).toBe("remote-1"));
 
     act(() => {
-      result.current.setSelectedEffort("high");
-      result.current.setSelectedModelId("custom-model");
+      const subscriptions = vi.mocked(subscribeAppServerEvents).mock.calls;
+      subscriptions[subscriptions.length - 1]?.[0]({
+        workspace_id: "workspace-2", message: { method: "account/updated" },
+      });
     });
 
     await waitFor(() => {
-      expect(result.current.selectedModelId).toBe("custom-model");
-      expect(result.current.selectedEffort).toBe("high");
+      expect(result.current.selectedModelId).toBe("business");
+      expect(result.current.models.map(({ model }) => model)).toEqual(["business-model"]);
     });
   });
 });

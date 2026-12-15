@@ -42,6 +42,12 @@ GitHub grouped discovery first tries the connected ChatGPT app through read-only
 
 The scanner caps files, response sizes, depth and archive expansion. ZIP extraction rejects path escapes, links, device names, credential-related paths and nested Git metadata. Review imported code before approving execution and keep archives within the scope of the selected Codex workspace.
 
+## Workspace and model preferences
+
+Under **Settings → Integrations**, refresh the selected local project and save a preferred ChatGPT workspace for the current login. Save a model preference separately in each workspace. The controller checks the effective workspace and its model catalog before starting or resuming a goal. It uses the workspace preference when eligible, then the eligible configured model, then the catalog default or another listed model. A model rejected by Codex is skipped on subsequent attempts for that goal.
+
+The saved source, objective and review results stay local. To continue a reviewed stopped objective in another authorized workspace, select that workspace and approve **Run in the current ChatGPT workspace** on the queue entry. This creates a fresh thread and isolated worktree from the approved source revision. The original workspace still owns its thread. Its worktree and any edits remain available for review.
+
 ## Verification
 
 Windows CI covers the Rust supervisor and queue, deterministic protocol fixtures, archive safety, frontend checks and installer smoke tests. Local Windows checks exercised remote-type filtering, folder listing and bounded reads with [rclone v1.76.1](https://github.com/rclone/rclone/tree/3f37f040b8c8eb13ec633489cf3a44ab60dca308) and account-status schema and auth help with [GitHub CLI v2.107.0](https://github.com/cli/cli/tree/402901daf95f1035868ff9b3ca73ed4e5a9c9e5c). A read-only probe against the installed Codex CLI 0.178.0-alpha.5 reused the managed ChatGPT sign-in and returned 20 installed plugins and eight callable apps, including GitHub. An ephemeral, read-only thread successfully called the existing GitHub app for public metadata of this repository without invoking the model. Live provider sign-in, authenticated archive transfers and workspace switches remain unverified.

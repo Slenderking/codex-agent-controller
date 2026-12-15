@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DebugEntry, ModelOption, WorkspaceInfo } from "../../../types";
 import { getConfigModel, getModelList } from "../../../services/tauri";
+import { subscribeAppServerEvents } from "../../../services/events";
 import {
   normalizeEffortValue,
   parseModelListResponse,
@@ -13,8 +14,6 @@ type UseModelsOptions = {
   preferredEffort?: string | null;
   selectionKey?: string | null;
 };
-
-const CONFIG_MODEL_DESCRIPTION = "Configured in CODEX_HOME/config.toml";
 
 const findModelByIdOrModel = (
   models: ModelOption[],
@@ -49,6 +48,8 @@ export function useModels({
   const [selectedEffort, setSelectedEffortState] = useState<string | null>(null);
   const lastFetchedWorkspaceId = useRef<string | null>(null);
   const inFlight = useRef(false);
+  const catalogRevision = useRef(0);
+  const [accountRevision, setAccountRevision] = useState(0);
   const hasUserSelectedModel = useRef(false);
   const hasUserSelectedEffort = useRef(false);
   const lastWorkspaceId = useRef<string | null>(null);
@@ -73,8 +74,30 @@ export function useModels({
     hasUserSelectedModel.current = false;
     hasUserSelectedEffort.current = false;
     lastWorkspaceId.current = workspaceId;
+    catalogRevision.current += 1;
+    inFlight.current = false;
+    lastFetchedWorkspaceId.current = null;
+    setModels([]);
     setConfigModel(null);
+    setSelectedModelIdState(null);
+    setSelectedEffortState(null);
   }, [workspaceId]);
+
+  useEffect(() => subscribeAppServerEvents(({ message }) => {
+    if (message.method !== "account/updated" && message.method !== "account/login/completed") {
+      return;
+    }
+    catalogRevision.current += 1;
+    inFlight.current = false;
+    lastFetchedWorkspaceId.current = null;
+    hasUserSelectedModel.current = false;
+    hasUserSelectedEffort.current = false;
+    setModels([]);
+    setConfigModel(null);
+    setSelectedModelIdState(null);
+    setSelectedEffortState(null);
+    setAccountRevision((value) => value + 1);
+  }), []);
 
   useEffect(() => {
     if (selectedEffort === null) {
@@ -129,7 +152,7 @@ export function useModels({
         (effort) => effort.reasoningEffort,
       );
       const currentEffort = normalizeEffortValue(selectedEffort);
-      if (preferCurrent && currentEffort) {
+      if (preferCurrent && currentEffort && supportedEfforts.includes(currentEffort)) {
         return currentEffort;
       }
       if (supportedEfforts.length === 0) {
@@ -152,6 +175,7 @@ export function useModels({
       return;
     }
     inFlight.current = true;
+    const revision = catalogRevision.current;
     onDebug?.({
       id: `${Date.now()}-client-model-list`,
       timestamp: Date.now(),
@@ -164,6 +188,7 @@ export function useModels({
         getModelList(workspaceId),
         getConfigModel(workspaceId),
       ]);
+      if (revision !== catalogRevision.current) return;
       const configModelFromConfig =
         configModelResult.status === "fulfilled"
           ? configModelResult.value
@@ -202,28 +227,7 @@ export function useModels({
         payload: response,
       });
       setConfigModel(configModelFromConfig);
-      const dataFromServer: ModelOption[] = parseModelListResponse(response);
-      const data = (() => {
-        if (!configModelFromConfig) {
-          return dataFromServer;
-        }
-        const hasConfigModel = dataFromServer.some(
-          (model) => model.model === configModelFromConfig,
-        );
-        if (hasConfigModel) {
-          return dataFromServer;
-        }
-        const configOption: ModelOption = {
-          id: configModelFromConfig,
-          model: configModelFromConfig,
-          displayName: `${configModelFromConfig} (config)`,
-          description: CONFIG_MODEL_DESCRIPTION,
-          supportedReasoningEfforts: [],
-          defaultReasoningEffort: null,
-          isDefault: false,
-        };
-        return [configOption, ...dataFromServer];
-      })();
+      const data = parseModelListResponse(response);
       setModels(data);
       lastFetchedWorkspaceId.current = workspaceId;
       const defaultModel = pickDefaultModel(data, configModelFromConfig);
@@ -250,9 +254,12 @@ export function useModels({
         if (nextEffort !== selectedEffort) {
           setSelectedEffortState(nextEffort);
         }
+      } else {
+        setSelectedModelIdState(null);
+        setSelectedEffortState(null);
       }
     } finally {
-      inFlight.current = false;
+      if (revision === catalogRevision.current) inFlight.current = false;
     }
   }, [
     isConnected,
@@ -268,11 +275,11 @@ export function useModels({
     if (!workspaceId || !isConnected) {
       return;
     }
-    if (lastFetchedWorkspaceId.current === workspaceId && models.length > 0) {
+    if (lastFetchedWorkspaceId.current === workspaceId) {
       return;
     }
     refreshModels();
-  }, [isConnected, models.length, refreshModels, workspaceId]);
+  }, [accountRevision, isConnected, refreshModels, workspaceId]);
 
   useEffect(() => {
     if (!selectedModel) {

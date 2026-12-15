@@ -608,9 +608,54 @@ pub(crate) async fn account_rate_limits_core(
     workspace_id: String,
 ) -> Result<Value, String> {
     let session = get_session_clone(sessions, &workspace_id).await?;
-    session
-        .send_request_for_workspace(&workspace_id, "account/rateLimits/read", Value::Null)
-        .await
+    verified_rate_limits(&session, None).await
+}
+
+pub(super) async fn verified_rate_limits(
+    session: &WorkspaceSession,
+    expected: Option<(&str, &str)>,
+) -> Result<Value, String> {
+    let active_scope = || async {
+        let sessions = session
+            .request_result("accountSession/list", json!({}))
+            .await
+            .ok()?;
+        let active = sessions["activeSessionId"].as_str()?;
+        let account = sessions["sessions"]
+            .as_array()?
+            .iter()
+            .find(|row| row["sessionId"].as_str() == Some(active))?;
+        Some((active.to_owned(), account["selectedWorkspaceAccountId"].as_str()?.to_owned()))
+    };
+    let before = active_scope().await;
+    if let Some((login, workspace)) = expected {
+        if !before.as_ref().is_some_and(|(active, id)| active == login && id == workspace) {
+            return Err("The Codex session no longer matches the autonomous run.".into());
+        }
+    }
+    let mut response = session
+        .send_request("account/rateLimits/read", Value::Null)
+        .await?;
+    let account = response.pointer("/result/accountId")
+        .or_else(|| response.get("accountId"))
+        .and_then(Value::as_str);
+    let workspace_name = if let (Some((login, workspace)), Some(account)) = (&before, account) {
+        if workspace != account {
+            return Err("Codex returned usage for a different workspace.".into());
+        }
+        session.usage_workspace_name(login, workspace).await
+    } else {
+        None
+    };
+    let after = active_scope().await;
+    if before != after {
+        return Err("The Codex workspace changed during usage refresh.".into());
+    }
+    let verified = after.is_some() && account.is_some();
+    response["workspaceVerified"] = json!(verified);
+    response["workspaceName"] = json!(workspace_name);
+    response["controllerScope"] = json!(expected.is_some());
+    Ok(response)
 }
 
 pub(crate) async fn account_read_core(

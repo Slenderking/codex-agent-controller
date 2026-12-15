@@ -98,6 +98,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <strong>{run.spec.objective}</strong>
             <div>{run.detail}</div>
             <div className="controller-path">{run.worktree}</div>
+            {run.model && <div>Model · {run.model}</div>}
             <div>{run.tokensUsed.toLocaleString()} of {run.spec.tokenBudget.toLocaleString()} tokens used</div>
             {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleTimeString()}</div>}
             {run.evidence && <div>Verification exit code {run.evidence.exitCode} on {run.evidence.head.slice(0, 8)}</div>}

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ControllerEnvironment, ControllerRun, IntegrationDiscovery, IntegrationEdit,
   GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RememberedIntegration, RunSpec,
+  WorkspacePreferenceEdit, WorkspacePreferences,
 } from "@/features/controller/types";
 
 export function getControllerRun() {
@@ -26,6 +27,14 @@ export function switchControllerWorkspace(workspaceId: string, sessionId: string
 
 export function getIntegrations(workspaceId: string) {
   return invoke<IntegrationDiscovery>("controller_integrations", { workspaceId });
+}
+
+export function getWorkspacePreferences(workspaceId: string, edit?: WorkspacePreferenceEdit) {
+  return invoke<WorkspacePreferences>("controller_workspace_preferences", { workspaceId, edit });
+}
+
+export function requeueProject(workspaceId: string, jobId: string) {
+  return invoke<void>("controller_requeue_project", { workspaceId, jobId });
 }
 
 export function getIntegrationRegistry() {
@@ -1199,6 +1208,10 @@ export type AppBuildType = "debug" | "release";
 
 export async function getAppBuildType(): Promise<AppBuildType> {
   return invoke<AppBuildType>("app_build_type");
+}
+
+export function getAppExecutablePath() {
+  return invoke<string>("app_executable_path");
 }
 
 export async function sendNotification(

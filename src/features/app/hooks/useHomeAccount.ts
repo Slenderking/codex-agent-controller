@@ -333,6 +333,12 @@ export function useHomeAccount({
     }
     void refreshAccountInfoRef.current(stableHomeAccountWorkspaceId);
     void refreshAccountRateLimitsRef.current(stableHomeAccountWorkspaceId);
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") void refreshAccountRateLimitsRef.current(stableHomeAccountWorkspaceId);
+    };
+    const timer = window.setInterval(refreshVisible, 60_000);
+    window.addEventListener("focus", refreshVisible);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", refreshVisible); };
   }, [
     homeAccountWorkspace?.connected,
     showHome,

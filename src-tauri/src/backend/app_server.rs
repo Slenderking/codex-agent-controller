@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -431,6 +431,13 @@ fn build_initialize_params(client_version: &str) -> Value {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+pub(crate) struct WorkspaceLabel {
+    login: String,
+    workspace: String,
+    name: Option<String>,
+    checked_at: Instant,
+}
+
 pub(crate) struct WorkspaceSession {
     pub(crate) codex_args: Option<String>,
     pub(crate) child: Mutex<Child>,
@@ -445,9 +452,54 @@ pub(crate) struct WorkspaceSession {
     pub(crate) owner_workspace_id: String,
     pub(crate) workspace_ids: Mutex<HashSet<String>>,
     pub(crate) workspace_roots: Mutex<HashMap<String, String>>,
+    pub(crate) usage_workspace_label: Mutex<Option<WorkspaceLabel>>,
 }
 
 impl WorkspaceSession {
+    pub(crate) async fn usage_workspace_name(&self, login: &str, workspace: &str) -> Option<String> {
+        let mut cached = self.usage_workspace_label.lock().await;
+        if let Some(label) = cached.as_ref().filter(|label| {
+            let max_age = if label.name.is_some() { 600 } else { 60 };
+            label.login == login
+                && label.workspace == workspace
+                && label.checked_at.elapsed() < Duration::from_secs(max_age)
+        }) {
+            return label.name.clone();
+        }
+        let name = timeout(
+            Duration::from_secs(5),
+            self.request_result(
+                "accountSession/list",
+                json!({ "refreshWorkspaceMetadata": true }),
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|metadata| {
+            let session = metadata["sessions"]
+                .as_array()?
+                .iter()
+                .find(|row| row["sessionId"].as_str() == Some(login))?;
+            let row = session["workspaces"]
+                .as_array()?
+                .iter()
+                .find(|row| row["accountId"].as_str() == Some(workspace))?;
+            row["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| (row["kind"].as_str() == Some("personal")).then_some("Personal"))
+                .map(str::to_owned)
+        });
+        *cached = Some(WorkspaceLabel {
+            login: login.into(),
+            workspace: workspace.into(),
+            name: name.clone(),
+            checked_at: Instant::now(),
+        });
+        name
+    }
+
     pub(crate) async fn close_owned(&self) {
         self.stdin.lock().await.take();
         let mut child = self.child.lock().await;
@@ -838,6 +890,7 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
         background_thread_callbacks: Mutex::new(HashMap::new()),
         owner_workspace_id: entry.id.clone(),
         workspace_ids: Mutex::new(HashSet::from([entry.id.clone()])),
+        usage_workspace_label: Mutex::new(None),
         workspace_roots: Mutex::new(HashMap::from([(
             entry.id.clone(),
             normalize_root_path(&entry.path),

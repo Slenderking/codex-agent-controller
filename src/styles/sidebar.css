@@ -1663,6 +1663,24 @@
   gap: 8px;
 }
 
+.sidebar-usage-refresh {
+  display: grid;
+  place-items: center;
+  padding: 3px;
+  margin-left: auto;
+}
+
+.sidebar-usage-workspace {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-usage-panel[data-stale="true"] .sidebar-usage-list {
+  opacity: 0.6;
+}
+
 .sidebar-usage-header {
   display: flex;
   align-items: baseline;

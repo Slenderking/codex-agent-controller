@@ -3,11 +3,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import {
   connectWorkspace, editDiscoveryProvider, editIntegration, getDiscoveryProviders,
-  getIntegrationRegistry, getIntegrations, listWorkspaces, runCodexLogin, switchControllerWorkspace,
+  getIntegrationRegistry, getIntegrations, getWorkspacePreferences, listWorkspaces, runCodexLogin, switchControllerWorkspace,
 } from "@services/tauri";
 import { subscribeAppServerEvents } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
-import type { ControllerEnvironment, IntegrationInventory, IntegrationKind, ProviderEdit, ProviderStatus, RememberedIntegration } from "./types";
+import type { ControllerEnvironment, IntegrationInventory, IntegrationKind, ProviderEdit, ProviderStatus, RememberedIntegration, WorkspacePreferences } from "./types";
 import "./controller.css";
 
 const groups: Array<[IntegrationKind, string]> = [
@@ -30,6 +30,7 @@ export function IntegrationsPage() {
   const [workspaceId, setWorkspaceId] = useState("");
   const [inventory, setInventory] = useState<IntegrationInventory | null>(null);
   const [accounts, setAccounts] = useState<ControllerEnvironment["accounts"]>(null);
+  const [preferences, setPreferences] = useState<WorkspacePreferences | null>(null);
   const [providers, setProviders] = useState<ProviderStatus | null>(null);
   const [remembered, setRemembered] = useState<RememberedIntegration[]>([]);
   const [registryError, setRegistryError] = useState("");
@@ -65,6 +66,7 @@ export function IntegrationsPage() {
       identityVersion.current += 1;
       setInventory(null);
       setAccounts(null);
+      setPreferences(null);
     } else if (event.workspace_id === workspaceId
       && (method === "app/list/updated" || method === "skills/changed" || method === "mcpServer/oauthLogin/completed")) {
       setInventory(null);
@@ -79,6 +81,11 @@ export function IntegrationsPage() {
     if (identityVersion.current !== revision) return;
     setInventory(discovery.inventory);
     setAccounts(discovery.accounts);
+    setPreferences(null);
+    if (discovery.accounts?.activeSessionId) {
+      const current = await getWorkspacePreferences(workspaceId);
+      if (identityVersion.current === revision) setPreferences(current);
+    }
   };
   const act = async (operation: () => Promise<void>) => {
     setError("");
@@ -141,6 +148,7 @@ export function IntegrationsPage() {
             setWorkspaceId(event.target.value);
             setInventory(null);
             setAccounts(null);
+            setPreferences(null);
           }}>
             {!workspaces.length && <option value="">Add a project to use integrations</option>}
             {workspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -169,6 +177,31 @@ export function IntegrationsPage() {
             {session.workspaces.map((item) => <option key={item.accountId} value={item.accountId}>{item.name || "Personal workspace"}</option>)}
           </select>
         </label>}
+        {session && preferences && <form className="controller-form" key={`${session.sessionId}:${preferences.accountId}`} onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          const revision = identityVersion.current;
+          void act(async () => {
+            const updated = await getWorkspacePreferences(workspaceId, {
+              accountId: preferences.accountId,
+              preferWorkspace: form.has("preferredWorkspace"),
+              model: String(form.get("model") ?? "") || null,
+            });
+            if (identityVersion.current === revision) setPreferences(updated);
+          });
+        }}>
+          <label><input type="checkbox" name="preferredWorkspace" defaultChecked={preferences.preferredWorkspace === preferences.accountId} /> Use this workspace for autonomous objectives</label>
+          <label>Preferred model for this workspace
+            <select name="model" defaultValue={preferences.model ?? ""} disabled={busy}>
+              <option value="">Use the Codex configuration and eligible default</option>
+              {preferences.model && !preferences.models.includes(preferences.model) && <option value={preferences.model}>{preferences.model} (currently unavailable)</option>}
+              {preferences.models.map((model) => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </label>
+          {preferences.model && !preferences.models.includes(preferences.model) && <p className="settings-help">The saved model is currently unavailable. Autonomous objectives will use an eligible model.</p>}
+          {preferences.preferredWorkspace && preferences.preferredWorkspace !== preferences.accountId && <p className="settings-help">Select your preferred workspace before running autonomous objectives.</p>}
+          <button type="submit" className="ghost" disabled={busy}>Save workspace preferences</button>
+        </form>}
         {error && <div role="alert" className="controller-error">{error}</div>}
         <details className="controller-list">
           <summary>Remembered integrations{remembered.length > 0 && ` · ${remembered.length}`}</summary>

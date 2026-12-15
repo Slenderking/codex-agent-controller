@@ -271,6 +271,7 @@ pub fn run() {
             local_usage::local_usage_snapshot,
             notifications::is_macos_debug_build,
             notifications::app_build_type,
+            notifications::app_executable_path,
             notifications::send_notification_fallback,
             tailscale::tailscale_status,
             tailscale::tailscale_daemon_command_preview,
@@ -285,6 +286,8 @@ pub fn run() {
             controller::controller_control,
             #[cfg(desktop)]
             controller::controller_environment,
+            controller::controller_workspace_preferences,
+            controller::controller_requeue_project,
             #[cfg(desktop)]
             controller::controller_switch_workspace,
             #[cfg(desktop)]
