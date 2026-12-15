@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import {
-  connectWorkspace, editDiscoveryProvider, editIntegration, getControllerEnvironment, getDiscoveryProviders, getIntegrations,
-  listWorkspaces, runCodexLogin, switchControllerWorkspace,
+  connectWorkspace, editDiscoveryProvider, editIntegration, getDiscoveryProviders,
+  getIntegrationRegistry, getIntegrations, listWorkspaces, runCodexLogin, switchControllerWorkspace,
 } from "@services/tauri";
 import { subscribeAppServerEvents } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
-import type { ControllerEnvironment, IntegrationInventory, IntegrationKind, ProviderEdit, ProviderStatus } from "./types";
+import type { ControllerEnvironment, IntegrationInventory, IntegrationKind, ProviderEdit, ProviderStatus, RememberedIntegration } from "./types";
 import "./controller.css";
 
 const groups: Array<[IntegrationKind, string]> = [
   ["plugin", "Installed plugins"], ["skill", "Skills"], ["mcp", "MCP servers"], ["app", "ChatGPT connected apps"],
 ];
+const rememberedKind: Record<RememberedIntegration["kind"], string> = {
+  app: "Connected app", plugin: "Plugin", skill: "Skill", mcp: "MCP server",
+  github: "GitHub account", drive: "Google Drive remote", dropbox: "Dropbox remote",
+};
 
 const dependencyInstall = [
   ["codex", "Codex", "https://learn.chatgpt.com/docs/windows/windows-app"],
@@ -25,27 +29,42 @@ export function IntegrationsPage() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [workspaceId, setWorkspaceId] = useState("");
   const [inventory, setInventory] = useState<IntegrationInventory | null>(null);
-  const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
+  const [accounts, setAccounts] = useState<ControllerEnvironment["accounts"]>(null);
   const [providers, setProviders] = useState<ProviderStatus | null>(null);
+  const [remembered, setRemembered] = useState<RememberedIntegration[]>([]);
+  const [registryError, setRegistryError] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const identityVersion = useRef(0);
+  const registryVersion = useRef(0);
+  const refreshRegistry = useCallback(async () => {
+    const revision = ++registryVersion.current;
+    try {
+      const entries = await getIntegrationRegistry();
+      if (revision !== registryVersion.current) return;
+      setRemembered(entries);
+      setRegistryError("");
+    } catch (failure) {
+      if (revision === registryVersion.current) setRegistryError(String(failure));
+    }
+  }, []);
   useEffect(() => {
     let active = true;
+    void refreshRegistry();
     void listWorkspaces().then((items) => {
       if (!active) return;
       setWorkspaces(items);
       setWorkspaceId((items.find((item) => item.connected) ?? items[0])?.id ?? "");
     }).catch((failure) => { if (active) setError(String(failure)); });
-    return () => { active = false; };
-  }, []);
+    return () => { active = false; registryVersion.current += 1; };
+  }, [refreshRegistry]);
 
   useEffect(() => subscribeAppServerEvents((event) => {
     const method = event.message.method;
     if (method === "account/updated" || method === "account/login/completed") {
       identityVersion.current += 1;
       setInventory(null);
-      setEnvironment(null);
+      setAccounts(null);
     } else if (event.workspace_id === workspaceId
       && (method === "app/list/updated" || method === "skills/changed" || method === "mcpServer/oauthLogin/completed")) {
       setInventory(null);
@@ -55,12 +74,11 @@ export function IntegrationsPage() {
   const refresh = async () => {
     await connectWorkspace(workspaceId);
     const revision = identityVersion.current;
-    const [current, account] = await Promise.all([
-      getIntegrations(workspaceId), getControllerEnvironment(workspaceId),
-    ]);
+    const discovery = await getIntegrations(workspaceId);
+    void refreshRegistry();
     if (identityVersion.current !== revision) return;
-    setInventory(current);
-    setEnvironment(account);
+    setInventory(discovery.inventory);
+    setAccounts(discovery.accounts);
   };
   const act = async (operation: () => Promise<void>) => {
     setError("");
@@ -68,8 +86,11 @@ export function IntegrationsPage() {
     try { await operation(); } catch (failure) { setError(String(failure)); }
     finally { setBusy(false); }
   };
-  const session = environment?.accounts?.sessions.find((item) => item.sessionId === environment.accounts?.activeSessionId);
-  const refreshProviders = async () => setProviders(await getDiscoveryProviders());
+  const session = accounts?.sessions.find((item) => item.sessionId === accounts.activeSessionId);
+  const refreshProviders = async () => {
+    setProviders(await getDiscoveryProviders());
+    await refreshRegistry();
+  };
   const providerAction = (edit: ProviderEdit) => void act(async () => {
     await editDiscoveryProvider(edit);
     await refreshProviders();
@@ -119,7 +140,7 @@ export function IntegrationsPage() {
             identityVersion.current += 1;
             setWorkspaceId(event.target.value);
             setInventory(null);
-            setEnvironment(null);
+            setAccounts(null);
           }}>
             {!workspaces.length && <option value="">Add a project to use integrations</option>}
             {workspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -149,6 +170,24 @@ export function IntegrationsPage() {
           </select>
         </label>}
         {error && <div role="alert" className="controller-error">{error}</div>}
+        <details className="controller-list">
+          <summary>Remembered integrations{remembered.length > 0 && ` · ${remembered.length}`}</summary>
+          <p className="settings-help">Past discoveries on this device. Refresh the active Codex workspace or check independent connections for current access.</p>
+          {registryError && <p role="status">{registryError}</p>}
+          {!registryError && !remembered.length && <p>No integrations remembered yet.</p>}
+          {remembered.map((item) => <div key={item.key} className="controller-list-row">
+            <div>
+              <strong>{item.name}</strong>
+              <div className="settings-help">{rememberedKind[item.kind]} · {item.scope}</div>
+            </div>
+            <span className="settings-help">{[
+              item.enabled === null ? null : item.enabled ? "Enabled" : "Disabled",
+              item.available === null ? null : item.available ? "Available" : "Unavailable",
+              item.status,
+              `Seen ${new Date(item.lastSeen * 1000).toLocaleDateString()}`,
+            ].filter(Boolean).join(" · ")}</span>
+          </div>)}
+        </details>
         {inventory && (
           <>
             {inventory.unavailable.length > 0 && <p role="status">Unavailable · {inventory.unavailable.join(", ")}</p>}
@@ -199,6 +238,7 @@ export function IntegrationsPage() {
               onClick={() => providerAction({ action: "githubLogin" })}>Authorize GitHub CLI</button>
           </div>
           <p className="settings-help">GitHub may ask you to paste the one-time code copied to the clipboard. Selecting an account changes the active account in GitHub CLI.</p>
+          {providers?.registryWarning && <p role="status">{providers.registryWarning}</p>}
           {providers && ("Err" in providers.github
             ? <p>{providers.github.Err}</p>
             : providers.github.Ok.map((account) => <div key={account.login} className="controller-list-row">

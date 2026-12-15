@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::controller_core::rpc;
+use super::integration_registry::{ObservationScope, Registry};
 use crate::backend::app_server::WorkspaceSession;
 
 #[derive(Serialize)]
@@ -47,6 +48,26 @@ fn row(item: &Value, id: &str, kind: &'static str, editable: bool) -> Option<Int
 pub(crate) struct Inventory {
     items: Vec<Integration>,
     unavailable: Vec<&'static str>,
+}
+
+impl Inventory {
+    pub(crate) fn registry_unavailable(&mut self, reason: &'static str) {
+        self.unavailable.push(reason);
+    }
+
+    pub(crate) fn remember(&self, registry: &mut Registry, scope: &ObservationScope) {
+        for item in &self.items {
+            let status = match (item.kind, item.status.as_deref()) {
+                ("mcp", Some("oAuth" | "oauth")) => Some("OAuth"),
+                ("mcp", Some("bearerToken")) => Some("Bearer token authentication"),
+                ("mcp", Some("notLoggedIn")) => Some("Sign-in needed"),
+                ("mcp", Some("unsupported")) => Some("OAuth unavailable"),
+                ("mcp", _) if item.editable => Some("Configured server"),
+                _ => None,
+            };
+            registry.observe(scope, item.kind, &item.id, &item.name, item.enabled, item.accessible, status);
+        }
+    }
 }
 
 pub(crate) async fn inventory(
@@ -165,7 +186,7 @@ pub(crate) async fn inventory(
         return result;
     }
     match apps {
-        Some(v) if v["apps"].as_array().is_some_and(|rows| !rows.is_empty()) => {
+        Some(v) if v["apps"].is_array() => {
             result.items.extend(
                 v["apps"]
                     .as_array()

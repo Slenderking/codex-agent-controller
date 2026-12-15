@@ -210,11 +210,35 @@ pub(crate) struct GithubAccount {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ProviderStatus {
     github: Result<Vec<GithubAccount>, String>,
     drive: Result<Vec<String>, String>,
     dropbox: Result<Vec<String>, String>,
     dependencies: RecoveryDependencies,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) registry_warning: Option<&'static str>,
+}
+
+impl ProviderStatus {
+    pub(crate) fn remember(&self, registry: &mut super::integration_registry::Registry) {
+        use super::integration_registry::ObservationScope;
+        if let Ok(accounts) = &self.github {
+            let scope = ObservationScope::independent("GitHub CLI");
+            for account in accounts {
+                registry.observe(&scope, "github", &account.login, &account.login, None,
+                    Some(account.state == "success"), None);
+            }
+        }
+        let scope = ObservationScope::independent("rclone");
+        for (kind, remotes) in [("drive", &self.drive), ("dropbox", &self.dropbox)] {
+            if let Ok(remotes) = remotes {
+                for remote in remotes {
+                    registry.observe(&scope, kind, remote, remote, None, None, Some("Configured remote"));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -275,6 +299,7 @@ pub(crate) async fn providers(codex_bin: Option<String>) -> ProviderStatus {
         github,
         drive,
         dropbox,
+        registry_warning: None,
         dependencies: RecoveryDependencies {
             codex: codex.is_ok(),
             git: provider_executable("git").is_some(),

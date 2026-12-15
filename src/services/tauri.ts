@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  ControllerEnvironment, ControllerRun, IntegrationEdit, IntegrationInventory,
-  GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RunSpec,
+  ControllerEnvironment, ControllerRun, IntegrationDiscovery, IntegrationEdit,
+  GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RememberedIntegration, RunSpec,
 } from "@/features/controller/types";
 
 export function getControllerRun() {
@@ -25,7 +25,11 @@ export function switchControllerWorkspace(workspaceId: string, sessionId: string
 }
 
 export function getIntegrations(workspaceId: string) {
-  return invoke<IntegrationInventory>("controller_integrations", { workspaceId });
+  return invoke<IntegrationDiscovery>("controller_integrations", { workspaceId });
+}
+
+export function getIntegrationRegistry() {
+  return invoke<RememberedIntegration[]>("controller_integration_registry");
 }
 
 export function editIntegration(workspaceId: string, edit: IntegrationEdit) {

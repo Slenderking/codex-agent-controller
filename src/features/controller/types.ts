@@ -45,6 +45,16 @@ export type ControllerEnvironment = {
 };
 
 export type IntegrationKind = "app" | "plugin" | "skill" | "mcp";
+export type RememberedIntegration = {
+  key: string;
+  kind: IntegrationKind | "github" | "drive" | "dropbox";
+  name: string;
+  scope: string;
+  enabled: boolean | null;
+  available: boolean | null;
+  status: string | null;
+  lastSeen: number;
+};
 export type IntegrationInventory = {
   items: Array<{
     id: string;
@@ -58,6 +68,10 @@ export type IntegrationInventory = {
   }>;
   unavailable: string[];
 };
+export type IntegrationDiscovery = {
+  inventory: IntegrationInventory;
+  accounts: ControllerEnvironment["accounts"];
+};
 export type IntegrationEdit =
   | { action: "toggle"; kind: IntegrationKind; id: string; enabled: boolean }
   | { action: "addHttps"; name: string; url: string }
@@ -70,6 +84,7 @@ export type ProviderStatus = {
   drive: ProviderResult<string[]>;
   dropbox: ProviderResult<string[]>;
   dependencies: Record<"codex" | "git" | "githubCli" | "rclone", boolean>;
+  registryWarning?: string;
 };
 export type ProviderEdit =
   | { action: "githubLogin" }

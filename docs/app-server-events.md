@@ -190,6 +190,9 @@ The Integrations page uses `plugin/installed`, `skills/list`,
 `config/batchWrite`, `skills/config/write` and `mcpServer/oauth/login`.
 Its feature-specific subscription invalidates stale inventory after account
 updates and `mcpServer/oauthLogin/completed`.
+Desktop integration discovery verifies the account and selected workspace using
+`accountSession/list` around the live inventory read. Past observations remain
+visible in a local registry and never authorize a current request.
 
 Grouped recovery calls `mcpServerStatus/list` and `mcpServer/tool/call` in an
 ephemeral thread for the explicitly allowlisted, read-only GitHub connector
