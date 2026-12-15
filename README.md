@@ -4,6 +4,8 @@ A Windows desktop controller for Codex, built on CodexMonitor by Thomas Ricouard
 
 Windows validation runs in GitHub Actions. The Windows job publishes the NSIS installer as a workflow artifact after the build and smoke checks. Install or update the official Codex application or CLI separately if it is unavailable on the system.
 
+Development installer uploads expire after two days. Use `retention-days: 1` for temporary test artifacts. The current smoke test uses runner-local files and uploads only the installer.
+
 ```powershell
 npm ci
 npm run tauri:dev:win
