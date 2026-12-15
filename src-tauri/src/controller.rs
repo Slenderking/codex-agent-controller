@@ -12,7 +12,7 @@ use crate::shared::controller_store::{RunIntent, RunRecord, RunSpec};
 use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
 use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue, RecoveryInput};
 use crate::shared::recovery_batch::{self, LocatedAsset, ProjectGroup};
-use crate::shared::recovery_codex::GithubDiscovery;
+use crate::shared::recovery_codex::ConnectedDiscovery;
 use crate::shared::{controller_repo, integrations, project_catalog};
 use crate::state::AppState;
 
@@ -129,11 +129,14 @@ pub(crate) async fn controller_group_projects(
         .iter()
         .any(|source| source.kind == SourceKind::Github)
     {
-        GithubDiscovery::open(&server, &cwd).await.ok()
+        ConnectedDiscovery::open(&server, &cwd).await.ok()
     } else {
         None
     };
     for source in sources {
+        if source.connected_history() {
+            continue;
+        }
         let result = if source.kind == SourceKind::Github {
             let connected = if let Some(native) = &native {
                 native.list(&source).await
@@ -239,7 +242,7 @@ pub(crate) async fn controller_recover_groups(
             .any(|item| item.asset.reference.starts_with("codex:"))
     });
     let native = if use_native {
-        GithubDiscovery::open(&server, &cwd).await.ok()
+        ConnectedDiscovery::open(&server, &cwd).await.ok()
     } else {
         None
     };
@@ -443,17 +446,37 @@ pub(crate) async fn controller_save_sources(
 
 #[tauri::command]
 pub(crate) async fn controller_discover(
+    workspace_id: Option<String>,
     source: ProjectSource,
     controller: State<'_, ControllerState>,
+    state: State<'_, AppState>,
 ) -> Result<Vec<ProjectAsset>, String> {
     let _provider = controller
         .provider_edit
         .try_lock()
         .map_err(|_| "Another provider operation is active.")?;
+    let _gate = if source.connected_history() {
+        Some(controller.gate.lock().await)
+    } else {
+        None
+    };
     if !read_sources(&controller)?.contains(&source) {
         return Err("Save the discovery source before scanning.".into());
     }
-    project_catalog::discover(&source).await
+    if !source.connected_history() {
+        return project_catalog::discover(&source).await;
+    }
+    let workspace_id = workspace_id.ok_or("Connect a Codex workspace to scan this folder.")?;
+    let (cwd, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let owner = queue_owner(&server, &launch).await?;
+    let connected = ConnectedDiscovery::open(&server, &cwd).await?;
+    let result = connected.list_histories(&source).await;
+    connected.close().await;
+    if queue_owner(&server, &launch).await? != owner {
+        return Err("The workspace changed during discovery. Scan again.".into());
+    }
+    result
 }
 
 #[derive(serde::Serialize)]
@@ -476,6 +499,7 @@ pub(crate) async fn controller_recover_project(
         .provider_edit
         .try_lock()
         .map_err(|_| "Another provider operation is active.")?;
+    let _gate = controller.gate.lock().await;
     let approved = read_sources(&controller)?;
     if !approved.contains(&source)
         || backups.len() > 4
@@ -486,13 +510,23 @@ pub(crate) async fn controller_recover_project(
     let (cwd, server) = workspace_session(&state, &workspace_id).await?;
     let launch = launch(&state).await;
     let owner = queue_owner(&server, &launch).await?;
-    let path = PathBuf::from(cwd)
+    let path = PathBuf::from(&cwd)
         .canonicalize()
         .map_err(|_| "The staging workspace is unavailable.")?;
     let parent = path
         .parent()
         .ok_or("Select a staging workspace with a parent folder.")?;
-    let mut draft = project_catalog::recover(&source, &reference, &backups, parent).await?;
+    let connected = if backups.iter().any(|(source, _)| source.connected_history()) {
+        Some(ConnectedDiscovery::open(&server, &cwd).await?)
+    } else {
+        None
+    };
+    let draft =
+        project_catalog::recover(&source, &reference, &backups, parent, connected.as_ref()).await;
+    if let Some(connected) = connected {
+        connected.close().await;
+    }
+    let mut draft = draft?;
     if queue_owner(&server, &launch).await? != owner {
         return Err(
             "The Codex workspace changed during recovery. Review the project before queueing it."

@@ -9,8 +9,18 @@ import type { GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSou
 import "./controller.css";
 
 const sourceNames: Record<ProjectSource["kind"], string> = {
-  local: "Local folder", drive: "Google Drive", dropbox: "Dropbox", github: "GitHub",
+  local: "Local folder", connectedDrive: "Google Drive via Codex", connectedDropbox: "Dropbox via Codex",
+  drive: "Google Drive via rclone", dropbox: "Dropbox via rclone", github: "GitHub",
 };
+const sourceLocation: Record<ProjectSource["kind"], [string, string]> = {
+  local: ["Folder path", "C:\\Projects\\Backups"],
+  connectedDrive: ["Google Drive folder URL", "https://drive.google.com/drive/folders/…"],
+  connectedDropbox: ["Dropbox folder path", "/Conversation Backup"],
+  drive: ["Configured rclone remote and folder", "remote:Backups"],
+  dropbox: ["Configured rclone remote and folder", "remote:Backups"],
+  github: ["GitHub owner", "owner"],
+};
+const isConnectedHistory = (kind: ProjectSource["kind"]) => kind === "connectedDrive" || kind === "connectedDropbox";
 const stateNames: Record<ProjectQueue["items"][number]["state"], string> = {
   pending: "Queued", analyzing: "Analyzing history", running: "Active", completed: "Verified", needsAttention: "Needs attention", cancelled: "Stopped",
 };
@@ -50,7 +60,8 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
     finally { setBusy(false); }
   };
   const scan = async (source: ProjectSource) => {
-    const items = await discoverProjects(source);
+    if (isConnectedHistory(source.kind)) await connectWorkspace(workspace.id);
+    const items = await discoverProjects(workspace.id, source);
     setScans((previous) => ({ ...previous, [sourceKey(source)]: items }));
   };
   const add = (event: FormEvent<HTMLFormElement>) => {
@@ -125,9 +136,10 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               {Object.entries(sourceNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
             </select>
           </label>
-          <label>{kind === "local" ? "Folder path" : kind === "github" ? "GitHub owner" : "Configured rclone remote and folder"}
-            <input name="location" required placeholder={kind === "local" ? "C:\\Projects\\Backups" : kind === "github" ? "owner" : "remote:Backups"} />
+          <label>{sourceLocation[kind][0]}
+            <input name="location" required placeholder={sourceLocation[kind][1]} />
           </label>
+          {isConnectedHistory(kind) && <p className="settings-help">Select text conversations from this folder, then open a project with Review project to include them.</p>}
           {kind === "github" && <label className="controller-consent"><input name="allowFallback" type="checkbox" />
             Allow the active GitHub CLI account for archive retrieval when needed
           </label>}
@@ -193,7 +205,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
         <section className="controller-list" aria-label="Autonomous recovery">
           <div className="controller-list-row">
             <h3>Autonomous recovery</h3>
-            <button type="button" className="primary" disabled={busy || !sources?.length} onClick={discoverGroups}>Discover project groups</button>
+            <button type="button" className="primary" disabled={busy || !sources?.some((source) => !isConnectedHistory(source.kind))} onClick={discoverGroups}>Discover project groups</button>
           </div>
           {catalog && <form className="controller-form" onSubmit={recoverGroups}>
             {catalog.errors.map((failure) => <p role="status" key={failure}>{failure}</p>)}

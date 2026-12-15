@@ -48,8 +48,8 @@ export function saveProjectSources(sources: ProjectSource[]) {
   return invoke<void>("controller_save_sources", { sources });
 }
 
-export function discoverProjects(source: ProjectSource) {
-  return invoke<ProjectAsset[]>("controller_discover", { source });
+export function discoverProjects(workspaceId: string, source: ProjectSource) {
+  return invoke<ProjectAsset[]>("controller_discover", { workspaceId, source });
 }
 
 export function discoverProjectGroups(workspaceId: string) {
