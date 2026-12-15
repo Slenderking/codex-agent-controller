@@ -1680,6 +1680,7 @@ mod tests {
             background_thread_callbacks: Mutex::new(HashMap::new()),
             workspace_ids: Mutex::new(HashSet::from([owner_workspace_id.clone()])),
             workspace_roots: Mutex::new(HashMap::new()),
+            usage_workspace_label: Mutex::new(None),
             owner_workspace_id,
         })
     }

@@ -54,7 +54,7 @@ function UsageRow({ label, percent, resetAt, now, usageMode }: UsageRowProps) {
           {percent === null ? "--" : `${percent}%`}
         </span>
       </div>
-      <div className="sidebar-usage-bar" role="progressbar" aria-label={`${label} usage ${usageMode.toLowerCase()}`} aria-valuenow={percent ?? undefined} aria-valuetext={percent === null ? "Unavailable" : undefined}>
+      <div className="sidebar-usage-bar" role={percent === null ? undefined : "progressbar"} aria-label={`${label} usage ${usageMode.toLowerCase()}`} aria-valuenow={percent ?? undefined}>
         <span className="sidebar-usage-bar-fill" style={{ width: `${percent ?? 0}%` }} />
       </div>
       {reset !== null && <div className="sidebar-usage-reset" title={new Date(reset).toLocaleString()}>{countdown}</div>}
@@ -88,7 +88,9 @@ export function SidebarBottomRail({
     getUsageLabels(rateLimits, usageShowRemaining);
   const { status, stale, verified, lastRefresh } = usageRefreshStatus(rateLimits, now);
   const mode = usageShowRemaining ? "Remaining" : "Used";
-  const workspace = rateLimits?.workspaceName || (verified ? "ChatGPT workspace" : "Workspace unverified");
+  const planType = rateLimits?.planType;
+  const workspace = !verified ? "Workspace unverified" : rateLimits?.workspaceName ||
+    (planType === "team" || planType === "business" ? "Business workspace" : "ChatGPT workspace");
   const accountMenu = useMenuController();
   const {
     isOpen: accountMenuOpen,

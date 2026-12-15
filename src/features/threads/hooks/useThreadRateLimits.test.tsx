@@ -270,9 +270,9 @@ describe("useThreadRateLimits", () => {
 
     const { rerender } = render(<UsageSidebar />);
     const refresh = screen.getByRole("button", { name: "Refresh Codex usage" });
-    const short = screen.getByRole("progressbar", { name: "Session usage used" });
     fireEvent.click(refresh);
     await screen.findByText("23%");
+    const short = screen.getByRole("progressbar", { name: "Session usage used" });
     expect(short.firstElementChild?.getAttribute("style")).toContain("width: 23%");
     expect(screen.getByText("Business · Autonomous run")).toBeTruthy();
     expect(screen.getByText("Resets in 1m")).toBeTruthy();
