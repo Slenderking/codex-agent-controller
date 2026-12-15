@@ -241,7 +241,7 @@ describe("useThreadRateLimits", () => {
       .mockResolvedValueOnce(usage(73, 39))
       .mockRejectedValueOnce(new Error("Offline"));
 
-    function UsageSidebar() {
+    function UsageSidebar({ remaining = false }: { remaining?: boolean }) {
       const [snapshot, setSnapshot] = useState<RateLimitSnapshot | null>(null);
       const { refreshAccountRateLimits } = useThreadRateLimits({
         activeWorkspaceId: "ws-1",
@@ -252,7 +252,7 @@ describe("useThreadRateLimits", () => {
       });
       return <SidebarBottomRail
         rateLimits={snapshot}
-        usageShowRemaining={false}
+        usageShowRemaining={remaining}
         onRefreshUsage={() => void refreshAccountRateLimits()}
         onOpenSettings={() => {}}
         onOpenDebug={() => {}}
@@ -268,7 +268,7 @@ describe("useThreadRateLimits", () => {
       />;
     }
 
-    render(<UsageSidebar />);
+    const { rerender } = render(<UsageSidebar />);
     const refresh = screen.getByRole("button", { name: "Refresh Codex usage" });
     const short = screen.getByRole("progressbar", { name: "Session usage used" });
     fireEvent.click(refresh);
@@ -284,8 +284,13 @@ describe("useThreadRateLimits", () => {
     expect(weekly.firstElementChild?.getAttribute("style")).toContain("width: 39%");
     expect(screen.getByText(/^Last refreshed · /)).toBeTruthy();
 
+    rerender(<UsageSidebar remaining />);
+    const remaining = screen.getByRole("progressbar", { name: "Session usage remaining" });
+    expect(remaining.firstElementChild?.getAttribute("style")).toContain("width: 27%");
+    expect(screen.getByRole("progressbar", { name: "Weekly usage remaining" }).getAttribute("aria-valuenow")).toBe("61");
+
     fireEvent.click(refresh);
     expect(await screen.findByText(/^Stale · /)).toBeTruthy();
-    expect(short.getAttribute("aria-valuenow")).toBe("73");
+    expect(remaining.getAttribute("aria-valuenow")).toBe("27");
   });
 });

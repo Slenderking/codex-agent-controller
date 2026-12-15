@@ -118,7 +118,7 @@ export function SidebarBottomRail({
         </div>}
         <div className="sidebar-usage-list">
           <UsageRow
-            label="Session"
+            label={rateLimits?.primary?.windowDurationMins === 300 ? "5-hour" : "Session"}
             percent={sessionPercent}
             now={now}
             resetAt={rateLimits?.primary?.resetsAt}
