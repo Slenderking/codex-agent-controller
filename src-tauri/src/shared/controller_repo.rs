@@ -31,8 +31,10 @@ pub(crate) fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
         .map_err(|_| "The repository needs a base commit.")?
         .id()
         .to_string();
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).include_ignored(false);
     if !repo
-        .statuses(None)
+        .statuses(Some(&mut options))
         .map_err(|_| "Cannot inspect repository status.")?
         .is_empty()
     {
