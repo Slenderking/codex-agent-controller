@@ -357,8 +357,13 @@ async fn analysis_turns(
     let output = recovery_turn(server, &thread_params, &prompt, Some(schema)).await;
     check(server, home, launch, owner).await?;
     let output = output?;
-    let plan: RecoveryPlan =
-        serde_json::from_str(&output).map_err(|_| "Codex returned an invalid recovery plan.")?;
+    let plan: RecoveryPlan = serde_json::from_str(&output)
+        .ok()
+        .or_else(|| {
+            super::codex_aux_core::extract_json_value(&output)
+                .and_then(|value| serde_json::from_value(value).ok())
+        })
+        .ok_or("Codex returned an invalid recovery plan.")?;
     if plan.objective.trim().is_empty()
         || plan.criteria.trim().is_empty()
         || plan.objective.len() > 2000
@@ -442,7 +447,10 @@ async fn collect_turn(
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or("Codex did not acknowledge the analysis turn.")?;
-        let mut text = String::new();
+        let mut streamed = String::new();
+        let mut streamed_item = None::<String>;
+        let mut answer = None::<String>;
+        let mut final_answer = false;
         while let Some(event) = rx.recv().await {
             let params = &event["params"];
             if event.get("id").is_some() && event["method"].is_string() {
@@ -450,14 +458,36 @@ async fn collect_turn(
             }
             match event["method"].as_str() {
                 Some("item/agentMessage/delta") if params["turnId"] == turn => {
-                    if let Some(delta) = params["delta"].as_str() {
-                        text.push_str(delta);
+                    if params["itemId"].as_str() != streamed_item.as_deref() {
+                        streamed.clear();
+                        streamed_item = params["itemId"].as_str().map(str::to_owned);
                     }
-                    if text.len() > 32_000 {
+                    if let Some(delta) = params["delta"].as_str() {
+                        streamed.push_str(delta);
+                    }
+                    if streamed.len() > 32_000 {
                         return Err("Codex exceeded the recovery response limit.".into());
                     }
                 }
+                Some("item/completed")
+                    if params["turnId"] == turn && params["item"]["type"] == "agentMessage" =>
+                {
+                    let item = &params["item"];
+                    let phase = item["phase"].as_str();
+                    if phase == Some("final_answer") || (phase.is_none() && !final_answer) {
+                        if let Some(text) =
+                            item["text"].as_str().filter(|text| !text.trim().is_empty())
+                        {
+                            if text.len() > 32_000 {
+                                return Err("Codex exceeded the recovery response limit.".into());
+                            }
+                            final_answer = phase == Some("final_answer");
+                            answer = Some(text.to_owned());
+                        }
+                    }
+                }
                 Some("turn/completed") if params["turn"]["id"] == turn => {
+                    let text = answer.unwrap_or(streamed);
                     if params["turn"]["status"] == "completed" && !text.trim().is_empty() {
                         return Ok(text);
                     }

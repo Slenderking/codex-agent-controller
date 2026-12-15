@@ -29,10 +29,19 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       respond(id, { turn: { id: "fixture-analysis" } });
-      process.stdout.write(JSON.stringify({
-        method: "item/agentMessage/delta",
-        params: { threadId: "fixture-recovery", turnId: "fixture-analysis", delta: '{"objective":"Repair Atlas search"}' },
-      }) + "\n");
+      for (const [itemId, phase, text] of [
+        ["progress", "commentary", "I am reviewing the backed-up evidence."],
+        ["answer", "final_answer", '{"objective":"Repair Atlas search"}'],
+      ]) {
+        process.stdout.write(JSON.stringify({
+          method: "item/agentMessage/delta",
+          params: { threadId: "fixture-recovery", turnId: "fixture-analysis", itemId, delta: text },
+        }) + "\n");
+        process.stdout.write(JSON.stringify({
+          method: "item/completed",
+          params: { threadId: "fixture-recovery", turnId: "fixture-analysis", item: { id: itemId, type: "agentMessage", phase, text } },
+        }) + "\n");
+      }
       process.stdout.write(JSON.stringify({
         method: "turn/completed",
         params: { threadId: "fixture-recovery", turn: { id: "fixture-analysis", status: "completed" } },

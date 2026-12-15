@@ -954,6 +954,10 @@ impl Controller {
             }
             Some("complete") => {}
             Some("usageLimited") => self.wait_for_usage().await?,
+            Some("budgetLimited") => {
+                self.block("The native goal reached this project's token budget.".into())
+                    .await
+            }
             _ => {
                 self.block("The native goal paused, blocked or exhausted its run budget.".into())
                     .await

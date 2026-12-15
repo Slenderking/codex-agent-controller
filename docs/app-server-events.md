@@ -194,10 +194,11 @@ updates and `mcpServer/oauthLogin/completed`.
 Grouped recovery calls `mcpServerStatus/list` and `mcpServer/tool/call` in an
 ephemeral thread for the explicitly allowlisted, read-only GitHub connector
 operations. Recovery analysis runs in an owned app-server with a read-only
-sandbox and inactive MCP tools. It collects `item/agentMessage/delta` for the
-specific recovery turn, requires a successful `turn/completed`, uses
-`turn/start.outputSchema` for the proposed objective and criteria, and
-discards the ephemeral threads with `thread/unsubscribe`.
+sandbox and inactive MCP tools. It reads the final answer from `item/completed`
+for the owned turn, with per-item `item/agentMessage/delta` as a compatibility
+fallback. It requires a successful `turn/completed`, uses `turn/start.outputSchema`
+for the proposed objective and criteria, and discards the ephemeral threads with
+`thread/unsubscribe`. Usage and transport errors use the typed Codex error info.
 Notes:
 - `turn/start` now forwards the optional `serviceTier` override (`"fast"` for `/fast`, `null` for default/off) alongside `model`, `effort`, and `collaborationMode`.
 
