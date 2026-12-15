@@ -561,72 +561,66 @@ mod tests {
         assert_eq!(groups[0].histories.len(), 2);
     }
 
-    #[test]
-    fn retains_older_unique_files_without_touching_originals_and_rejects_timestamp_ties() {
+    #[tokio::test]
+    async fn reconstructs_two_archives_without_touching_originals_and_rejects_timestamp_ties() {
         let base =
             std::env::temp_dir().join(format!("controller-overlay-{}", uuid::Uuid::new_v4()));
-        for (dir, version, unique) in [("new", "new", false), ("old", "old", true)] {
-            let path = base.join(dir);
-            std::fs::create_dir_all(path.join("src")).unwrap();
-            for name in ["src/shared.txt", "src/other.txt"] {
-                std::fs::write(path.join(name), name).unwrap();
-            }
-            std::fs::write(path.join("src/version.txt"), version).unwrap();
-            if unique {
-                std::fs::write(path.join("src/unique.txt"), b"keep").unwrap();
-            }
-        }
+        std::fs::create_dir_all(&base).unwrap();
         let root = base.canonicalize().unwrap();
-        let staging = SnapshotStaging::new(&root).unwrap();
-        let mut report = SnapshotReport {
-            repository: staging.output.clone(),
-            revision: String::new(),
-            files: 0,
-            retained: 0,
-            replaced_versions: 0,
-            origins: Vec::new(),
+        let mut originals = Vec::new();
+        let mut snapshots = Vec::new();
+        for (version, unique) in [("new", false), ("old", true)] {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            for name in ["project.txt", "src/shared.txt", "src/other.txt"] {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(name.as_bytes()).unwrap();
+            }
+            writer.start_file("src/version.txt", options).unwrap();
+            writer.write_all(version.as_bytes()).unwrap();
+            if unique {
+                writer.start_file("src/unique.txt", options).unwrap();
+                writer.write_all(b"keep").unwrap();
+            }
+            let bytes = writer.finish().unwrap().into_inner();
+            let path = root.join(format!("project-{version}.zip"));
+            std::fs::write(&path, &bytes).unwrap();
+            let mut snapshot = asset(AssetKind::Archive, &format!("project-{version}.zip"), 20);
+            snapshot.source.kind = SourceKind::Local;
+            snapshot.source.location = root.to_string_lossy().into_owned();
+            snapshot.asset.reference = path.to_string_lossy().into_owned();
+            snapshots.push(snapshot);
+            originals.push((path, bytes));
+        }
+        let mut group = ProjectGroup {
+            id: "project".into(),
+            name: "project".into(),
+            snapshots,
+            histories: Vec::new(),
         };
-        let mut versions = BTreeMap::new();
-        merge_snapshot(
-            &root.join("new"),
-            &staging.output,
-            &mut versions,
-            20,
-            &mut report,
-        )
-        .unwrap();
-        assert!(merge_snapshot(
-            &root.join("old"),
-            &staging.output,
-            &mut versions,
-            20,
-            &mut report
-        )
-        .is_err());
-        assert!(!staging.output.join("src/unique.txt").exists());
-        merge_snapshot(
-            &root.join("old"),
-            &staging.output,
-            &mut versions,
-            10,
-            &mut report,
-        )
-        .unwrap();
+        assert!(reconstruct(&group, &root, &HashSet::new())
+            .await
+            .unwrap_err()
+            .contains("same or unknown timestamp"));
+        assert!(std::fs::read_dir(root.join(".codex-recovered-projects"))
+            .unwrap()
+            .next()
+            .is_none());
+        group.snapshots[1].asset.modified = 10;
+        let report = reconstruct(&group, &root, &HashSet::new()).await.unwrap();
         assert_eq!(report.retained, 1);
         assert_eq!(report.replaced_versions, 1);
         assert_eq!(
-            std::fs::read_to_string(staging.output.join("src/version.txt")).unwrap(),
+            std::fs::read_to_string(report.repository.join("src/version.txt")).unwrap(),
             "new"
         );
         assert_eq!(
-            std::fs::read_to_string(staging.output.join("src/unique.txt")).unwrap(),
+            std::fs::read_to_string(report.repository.join("src/unique.txt")).unwrap(),
             "keep"
         );
-        assert_eq!(
-            std::fs::read_to_string(root.join("old/src/version.txt")).unwrap(),
-            "old"
-        );
-        drop(staging);
+        for (path, original) in originals {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
