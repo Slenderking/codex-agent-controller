@@ -46,7 +46,11 @@ The scanner caps files, response sizes, depth and archive expansion. ZIP extract
 
 Under **Settings → Integrations**, refresh the selected local project and save a preferred ChatGPT workspace for the current login. Save a model preference separately in each workspace. The controller checks the effective workspace and its model catalog before starting or resuming a goal. It uses the workspace preference when eligible, then the eligible configured model, then the catalog default or another listed model. A model rejected by Codex is skipped on subsequent attempts for that goal.
 
-The saved source, objective and review results stay local. To continue a reviewed stopped objective in another authorized workspace, select that workspace and approve **Run in the current ChatGPT workspace** on the queue entry. This creates a fresh thread and isolated worktree from the approved source revision. The original workspace still owns its thread. Its worktree and any edits remain available for review.
+After pausing an active run and switching the account or workspace, open **Approve projects for the current ChatGPT workspace**. Check the displayed identity, select the reviewed jobs you are authorized to share with it, then choose **Approve selected and run**. Approval uses each saved job and worktree, keeping its objective, acceptance criteria, verifier, remaining budget and previous results. A job that still needs recovery review or has an unavailable source stays out of execution. Other eligible jobs can continue.
+
+The controller resumes the native thread under its existing authorization scope. After a scope change it can start a goal with the remaining budget in the existing worktree. The prior thread stays under its original authorization, and the new goal uses the saved objective and local files. ChatGPT queue approval grants no Git or provider permissions.
+
+An approval request can block execution before the verification command runs. The controller reports that separately from a verification command that ran and returned a failure. For a blocked or stopped job with a saved worktree, use **Record independent verification** after running the saved verification command, checking every acceptance criterion and resolving applicable approvals. The controller records the operator's results with a worktree fingerprint and timestamp.
 
 ## Verification
 

@@ -61,11 +61,16 @@ pub(crate) struct RecoveryInput {
 
 impl ProjectQueue {
     pub(crate) fn queued(&self) -> Option<&ProjectJob> {
+        self.ready(i64::MAX)
+    }
+
+    pub(crate) fn ready(&self, now: i64) -> Option<&ProjectJob> {
         self.enabled
             .then(|| {
-                self.items
-                    .iter()
-                    .find(|job| matches!(job.state, JobState::Pending | JobState::Analyzing))
+                self.items.iter().find(|job| {
+                    matches!(job.state, JobState::Pending | JobState::Analyzing)
+                        && job.next_recovery_at.is_none_or(|retry| retry <= now)
+                })
             })
             .flatten()
     }

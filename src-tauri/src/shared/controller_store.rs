@@ -46,7 +46,7 @@ pub(crate) enum RunPhase {
     Blocked,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunSpec {
     pub objective: String,
@@ -98,6 +98,8 @@ pub(crate) struct CheckEvidence {
     pub head: String,
     pub fingerprint: String,
     pub checked_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_review: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,12 +116,16 @@ pub(crate) struct RunRecord {
     pub phase: RunPhase,
     pub generation: u64,
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_threads: Vec<String>,
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_models: Vec<String>,
     pub tokens_used: u64,
+    #[serde(default)]
+    pub tokens_before_thread: u64,
     pub next_retry_at: Option<i64>,
     pub retries: u8,
     pub repairs: u8,
@@ -183,17 +189,35 @@ impl RunStore {
             }
             Err(error) => return Err(storage_error(error)),
         };
-        let run: RunRecord = serde_json::from_slice(&bytes)
-            .map_err(|_| "The active checkpoint is invalid.".to_string())?;
+        Self::decode_run(&bytes).map(Some)
+    }
+
+    fn decode_run(bytes: &[u8]) -> Result<RunRecord, String> {
+        let run: RunRecord = serde_json::from_slice(bytes)
+            .map_err(|_| "The run checkpoint is invalid.".to_string())?;
         if run.version != 1
             || uuid::Uuid::parse_str(&run.id).is_err()
             || super::controller_repo::worktree_path(&run.repo, &run.id).as_ref()
                 != Some(&run.worktree)
             || !run.repo.is_absolute()
         {
-            return Err("The active checkpoint does not describe a supported local run.".into());
+            return Err("The checkpoint does not describe a supported local run.".into());
         }
         run.spec.validate()?;
+        Ok(run)
+    }
+
+    pub(crate) fn load_archived(&self, id: &str) -> Result<Option<RunRecord>, String> {
+        uuid::Uuid::parse_str(id).map_err(|_| "Invalid run identifier.")?;
+        let bytes = match fs::read(self.root.join("runs").join(format!("{id}.json"))) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(storage_error(error)),
+        };
+        let run = Self::decode_run(&bytes)?;
+        if run.id != id {
+            return Err("The archived run identifier changed.".into());
+        }
         Ok(Some(run))
     }
 

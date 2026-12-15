@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  connectWorkspace, discoverProjectGroups, discoverProjects, enqueueProject, getDiscoveryProviders, getProjectQueue, getProjectSources,
-  recoverProject, recoverProjectGroups, requeueProject, saveProjectSources, updateProjectQueue,
+  approveProjectQueue, connectWorkspace, discoverProjectGroups, discoverProjects, enqueueProject,
+  getDiscoveryProviders, getProjectQueue, getProjectQueueScope, getProjectSources,
+  recordIndependentCheck, recoverProject, recoverProjectGroups, saveProjectSources, updateProjectQueue,
 } from "@services/tauri";
-import { subscribeProjectQueue } from "@services/events";
+import { subscribeAppServerEvents, subscribeProjectQueue } from "@services/events";
 import type { WorkspaceInfo } from "@/types";
 import type { GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, RecoveryResult } from "./types";
 import "./controller.css";
@@ -33,12 +34,18 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
   const [backups, setBackups] = useState<Array<[ProjectSource, string]>>([]);
   const [draft, setDraft] = useState<RecoveryResult | null>(null);
   const [queue, setQueue] = useState<ProjectQueue | null>(null);
+  const [approving, setApproving] = useState(false);
+  const [queueSelection, setQueueSelection] = useState<string[]>([]);
+  const [scope, setScope] = useState<Awaited<ReturnType<typeof getProjectQueueScope>> | null>(null);
+  const [scopeRevision, setScopeRevision] = useState(0);
   const [kind, setKind] = useState<ProjectSource["kind"]>("local");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [catalog, setCatalog] = useState<GroupCatalog | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [outcomes, setOutcomes] = useState<GroupOutcome[]>([]);
+
+  useEffect(() => setQueueSelection([]), [workspace.id]);
 
   useEffect(() => {
     if (!opened) return;
@@ -52,6 +59,27 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
     }).catch((failure) => { if (active) setError(String(failure)); });
     return () => { active = false; unsubscribe(); };
   }, [opened]);
+
+  useEffect(() => {
+    if (!opened || !approving) return;
+    let active = true;
+    setScope(null);
+    void connectWorkspace(workspace.id).then(() => getProjectQueueScope(workspace.id)).then((current) => {
+      if (active) setScope(current);
+    }).catch((failure) => { if (active) setError(String(failure)); });
+    return () => { active = false; };
+  }, [opened, approving, workspace.id, scopeRevision]);
+
+  useEffect(() => {
+    if (!opened || !approving) return;
+    return subscribeAppServerEvents(({ message }) => {
+      if (message.method === "account/updated" || message.method === "account/login/completed") {
+        setScope(null);
+        setQueueSelection([]);
+        setScopeRevision((revision) => revision + 1);
+      }
+    });
+  }, [opened, approving]);
 
   const act = async (operation: () => Promise<void>) => {
     setBusy(true);
@@ -249,8 +277,37 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             })}>{queue?.enabled ? "Pause queue" : "Run queue"}</button>
           </div>
           {!queue?.items.length && <p>Review a project to queue it.</p>}
+          {queue && queue.items.some((job) => job.state !== "completed") && <details
+            onToggle={(event) => {
+              const open = event.currentTarget.open;
+              setApproving(open);
+              if (!open) setQueueSelection([]);
+            }}>
+            <summary>Approve projects for the current ChatGPT workspace</summary>
+            <p className="settings-help">Select the saved objectives and local worktrees you are authorized to share with this workspace. Git and provider permissions still apply. If a project is active, pause it before approving.</p>
+            {scope && <p>Signed in to {scope.label}</p>}
+            {!scope && <button type="button" className="ghost" disabled={busy} onClick={() => setScopeRevision((revision) => revision + 1)}>Refresh authenticated workspace</button>}
+            <button type="button" className="primary" disabled={busy || !scope || !queueSelection.length} onClick={() => void act(async () => {
+              if (!scope) return;
+              try {
+                await approveProjectQueue(workspace.id, queueSelection, scope.authorization);
+                setQueueSelection([]);
+                setQueue(await getProjectQueue());
+              } finally {
+                setScopeRevision((revision) => revision + 1);
+              }
+            })}>Approve selected and run</button>
+          </details>}
           {queue?.items.map((job) => <div key={job.id} className="controller-list-row">
             <div><strong>{job.spec.objective}</strong>
+              {approving && job.state !== "completed" && job.state !== "analyzing" && !job.recoveryReviewRequired &&
+                <label className="controller-actions">
+                  <input type="checkbox" checked={queueSelection.includes(job.id)} disabled={busy} onChange={(event) => {
+                    const checked = event.currentTarget.checked;
+                    setQueueSelection((previous) => checked ? [...previous, job.id] : previous.filter((id) => id !== job.id));
+                  }} />
+                  Include in queue approval
+                </label>}
               <div>{stateNames[job.state]} · {job.detail}</div>
               <div className="controller-path">{job.repo}</div>
               {job.sourceRevision && <div className="settings-help">Source revision {job.sourceRevision.slice(0, 12)}</div>}
@@ -264,15 +321,29 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
                 )}</ul>
               </details>}
             </div>
-            {(job.state === "cancelled" || job.state === "needsAttention") && !job.recoveryPlan?.humanReview &&
+            {job.worktree && !job.recoveryReviewRequired &&
               <details>
-                <summary>Run in the current ChatGPT workspace</summary>
-                <p className="settings-help">Approve the saved objective and source revision for the selected workspace. The previous thread and worktree remain available for review.</p>
-                <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
-                  await connectWorkspace(workspace.id);
-                  await requeueProject(workspace.id, job.id);
-                  setQueue(await getProjectQueue());
-                })}>Approve and queue again</button>
+                <summary>Record independent verification</summary>
+                <form className="controller-form" onSubmit={(event) => {
+                  event.preventDefault();
+                  const data = new FormData(event.currentTarget);
+                  void act(async () => {
+                    await recordIndependentCheck(job.id, String(data.get("review") ?? ""), data.has("confirmed"));
+                    setQueue(await getProjectQueue());
+                  });
+                }}>
+                  <p className="controller-path">{job.worktree}</p>
+                  <p>{job.spec.criteria}</p>
+                  <code className="controller-path">{JSON.stringify(job.spec.verificationCommand)}</code>
+                  <label>Verification results
+                    <textarea name="review" maxLength={2000} rows={3} required />
+                  </label>
+                  <label className="controller-consent">
+                    <input type="checkbox" name="confirmed" required />
+                    I ran the saved verification command in this worktree and checked every acceptance criterion. All applicable approvals are satisfied and no requirements remain.
+                  </label>
+                  <button type="submit" className="ghost" disabled={busy}>Mark verified</button>
+                </form>
               </details>}
             {job.state !== "running" && job.state !== "analyzing" && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
               await updateProjectQueue({ remove: job.id });

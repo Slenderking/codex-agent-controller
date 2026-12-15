@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::shared::controller_core::{
-    model_catalog, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
+    model_catalog, queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
 };
 use crate::shared::controller_store::{read_preferences, replace, RunIntent, RunRecord, RunSpec};
 use crate::shared::integration_registry::{ObservationScope, Registry, RememberedIntegration};
@@ -48,6 +48,7 @@ fn project_view(record: Option<RunRecord>) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
     if let Some(record) = value.as_object_mut() {
         record.remove("owner");
+        record.remove("priorThreads");
         if let Some(path) = record.get("worktree").and_then(Value::as_str) {
             let path = crate::utils::normalize_windows_namespace_path(path);
             record.insert("worktree".into(), Value::String(path));
@@ -99,15 +100,35 @@ pub(crate) fn setup(app: &AppHandle) {
     });
 }
 
-fn queue_view(mut queue: ProjectQueue) -> ProjectQueue {
-    for job in &mut queue.items {
-        job.context = None;
-        job.recovery = None;
-        job.recovery_key = None;
-        job.repo =
-            crate::utils::normalize_windows_namespace_path(&job.repo.to_string_lossy()).into();
-    }
-    queue
+fn queue_view(queue: ProjectQueue) -> Value {
+    let items = queue
+        .items
+        .into_iter()
+        .map(|mut job| {
+            let recovery_review_required = job.recovery.is_some()
+                || job
+                    .recovery_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.human_review);
+            let worktree = matches!(job.state, JobState::NeedsAttention | JobState::Cancelled)
+                .then(|| controller_repo::worktree_path(&job.repo, &job.id))
+                .flatten()
+                .filter(|path| path.is_dir())
+                .map(|path| {
+                    crate::utils::normalize_windows_namespace_path(&path.to_string_lossy())
+                });
+            job.context = None;
+            job.recovery = None;
+            job.recovery_key = None;
+            job.repo =
+                crate::utils::normalize_windows_namespace_path(&job.repo.to_string_lossy()).into();
+            let mut item = json!(job);
+            item["recoveryReviewRequired"] = json!(recovery_review_required);
+            item["worktree"] = json!(worktree);
+            item
+        })
+        .collect::<Vec<_>>();
+    json!({ "enabled": queue.enabled, "items": items })
 }
 
 #[derive(serde::Serialize)]
@@ -640,7 +661,7 @@ pub(crate) async fn controller_recover_project(
 #[tauri::command]
 pub(crate) fn controller_project_queue(
     controller: State<'_, ControllerState>,
-) -> Result<ProjectQueue, String> {
+) -> Result<Value, String> {
     Ok(queue_view(
         controller.handle.as_ref().map_err(Clone::clone)?.queue(),
     ))
@@ -735,43 +756,55 @@ pub(crate) async fn controller_queue_action(
 }
 
 #[tauri::command]
-pub(crate) async fn controller_requeue_project(
+pub(crate) async fn controller_queue_scope(
     workspace_id: String,
-    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let (_, server) = workspace_session(&state, &workspace_id).await?;
+    let launch = launch(&state).await;
+    let scope = queue_identity(&server, &launch).await?;
+    Ok(json!({ "authorization": scope.owner, "label": scope.label }))
+}
+
+#[tauri::command]
+pub(crate) async fn controller_approve_project_queue(
+    workspace_id: String,
+    job_ids: Vec<String>,
+    authorization: String,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
     let _guard = controller.gate.lock().await;
     let handle = controller.handle.as_ref().map_err(Clone::clone)?;
-    let mut job = handle
-        .queue()
-        .items
-        .into_iter()
-        .find(|job| job.id == job_id)
-        .filter(|job| {
-            matches!(job.state, JobState::NeedsAttention | JobState::Cancelled)
-                && job.recovery.is_none()
-                && !job.recovery_plan.as_ref().is_some_and(|plan| plan.human_review)
-        })
-        .ok_or("Select a previously reviewed, stopped objective.")?;
     let (_, server) = workspace_session(&state, &workspace_id).await?;
-    let launch = launch(&state).await;
-    let owner = queue_owner(&server, &launch).await?;
-    let repository = job.repo.clone();
-    let (_, base) = tokio::task::spawn_blocking(move || controller_repo::preflight(&repository))
+    handle
+        .command(RunCommand::ApproveQueue(
+            job_ids,
+            authorization,
+            server,
+            launch(&state).await,
+        ))
         .await
-        .map_err(|_| "Repository check stopped.")??;
-    if job.base != base {
+}
+
+#[tauri::command]
+pub(crate) async fn controller_record_independent_check(
+    job_id: String,
+    review: String,
+    confirmed: bool,
+    controller: State<'_, ControllerState>,
+) -> Result<(), String> {
+    if !confirmed {
         return Err(
-            "The recovered source advanced. Review its current revision before queueing.".into(),
+            "Confirm that all acceptance criteria and applicable approvals are satisfied.".into(),
         );
     }
-    job.id = uuid::Uuid::new_v4().to_string();
-    job.context = Some(owner);
-    job.recovery_key = None;
-    job.state = JobState::Pending;
-    job.detail = "Waiting for the project queue in the approved workspace.".into();
-    handle.command(RunCommand::Enqueue(job, launch)).await
+    controller
+        .handle
+        .as_ref()
+        .map_err(Clone::clone)?
+        .command(RunCommand::RecordIndependentCheck(job_id, review))
+        .await
 }
 
 async fn launch(state: &AppState) -> Launch {
