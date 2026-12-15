@@ -316,9 +316,9 @@ pub(crate) async fn controller_recover_groups(
 #[tauri::command]
 pub(crate) async fn controller_providers(
     state: State<'_, AppState>,
-) -> project_catalog::ProviderStatus {
+) -> Result<project_catalog::ProviderStatus, String> {
     let bin = state.app_settings.lock().await.codex_bin.clone();
-    project_catalog::providers(bin).await
+    Ok(project_catalog::providers(bin).await)
 }
 
 #[tauri::command]
