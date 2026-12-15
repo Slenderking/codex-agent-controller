@@ -156,7 +156,7 @@ export function useThreads({
     [],
   );
 
-  const { refreshAccountRateLimits } = useThreadRateLimits({
+  const { refreshAccountRateLimits, refreshAfterUsageNotice } = useThreadRateLimits({
     activeWorkspaceId,
     activeWorkspaceConnected: activeWorkspace?.connected,
     getCurrentRateLimits,
@@ -261,10 +261,9 @@ export function useThreads({
 
   const handleAccountUpdated = useCallback(
     (workspaceId: string) => {
-      void refreshAccountRateLimits(workspaceId);
       void refreshAccountInfo(workspaceId);
     },
-    [refreshAccountRateLimits, refreshAccountInfo],
+    [refreshAccountInfo],
   );
 
   const isThreadHidden = useCallback(
@@ -411,7 +410,7 @@ export function useThreads({
     dispatch,
     getItemsForThread: (threadId) => itemsByThreadRef.current[threadId] ?? [],
     planByThreadRef,
-    getCurrentRateLimits,
+    refreshAccountRateLimits: refreshAfterUsageNotice,
     getCustomName,
     isThreadHidden,
     setThreadLoaded,

@@ -2,20 +2,20 @@ import ScrollText from "lucide-react/dist/esm/icons/scroll-text";
 import Settings from "lucide-react/dist/esm/icons/settings";
 import User from "lucide-react/dist/esm/icons/user";
 import X from "lucide-react/dist/esm/icons/x";
-import { useEffect } from "react";
+import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
+import { useEffect, useState } from "react";
+import type { RateLimitSnapshot } from "../../../types";
 import {
   MenuTrigger,
   PopoverSurface,
 } from "../../design-system/components/popover/PopoverPrimitives";
 import { useMenuController } from "../hooks/useMenuController";
+import { getUsageLabels, usageRefreshStatus, usageResetTime } from "../utils/usageLabels";
 
 type SidebarBottomRailProps = {
-  sessionPercent: number | null;
-  weeklyPercent: number | null;
-  sessionResetLabel: string | null;
-  weeklyResetLabel: string | null;
-  creditsLabel: string | null;
-  showWeekly: boolean;
+  rateLimits: RateLimitSnapshot | null;
+  usageShowRemaining: boolean;
+  onRefreshUsage?: () => void;
   onOpenSettings: () => void;
   onOpenDebug: () => void;
   showDebugButton: boolean;
@@ -32,10 +32,20 @@ type SidebarBottomRailProps = {
 type UsageRowProps = {
   label: string;
   percent: number | null;
-  resetLabel: string | null;
+  resetAt?: number | null;
+  now: number;
+  usageMode: string;
 };
 
-function UsageRow({ label, percent, resetLabel }: UsageRowProps) {
+function UsageRow({ label, percent, resetAt, now, usageMode }: UsageRowProps) {
+  const reset = usageResetTime(resetAt);
+  const minutes = reset === null ? null : Math.ceil((reset - now) / 60_000);
+  const hours = minutes === null ? 0 : Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  let countdown = "";
+  if (minutes !== null) {
+    countdown = minutes <= 0 ? "Reset due" : `Resets in ${days ? `${days}d ` : ""}${hours ? `${hours % 24}h ` : ""}${minutes % 60}m`;
+  }
   return (
     <div className="sidebar-usage-row">
       <div className="sidebar-usage-row-head">
@@ -44,21 +54,18 @@ function UsageRow({ label, percent, resetLabel }: UsageRowProps) {
           {percent === null ? "--" : `${percent}%`}
         </span>
       </div>
-      <div className="sidebar-usage-bar" aria-hidden>
+      <div className="sidebar-usage-bar" role="progressbar" aria-label={`${label} usage ${usageMode.toLowerCase()}`} aria-valuenow={percent ?? undefined} aria-valuetext={percent === null ? "Unavailable" : undefined}>
         <span className="sidebar-usage-bar-fill" style={{ width: `${percent ?? 0}%` }} />
       </div>
-      {resetLabel && <div className="sidebar-usage-reset">{resetLabel}</div>}
+      {reset !== null && <div className="sidebar-usage-reset" title={new Date(reset).toLocaleString()}>{countdown}</div>}
     </div>
   );
 }
 
 export function SidebarBottomRail({
-  sessionPercent,
-  weeklyPercent,
-  sessionResetLabel,
-  weeklyResetLabel,
-  creditsLabel,
-  showWeekly,
+  rateLimits,
+  usageShowRemaining,
+  onRefreshUsage,
   onOpenSettings,
   onOpenDebug,
   showDebugButton,
@@ -71,6 +78,17 @@ export function SidebarBottomRail({
   onSwitchAccount,
   onCancelSwitchAccount,
 }: SidebarBottomRailProps) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!rateLimits) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [rateLimits]);
+  const { sessionPercent, weeklyPercent, creditsLabel, showWeekly } =
+    getUsageLabels(rateLimits, usageShowRemaining);
+  const { status, stale, verified, lastRefresh } = usageRefreshStatus(rateLimits, now);
+  const mode = usageShowRemaining ? "Remaining" : "Used";
+  const workspace = rateLimits?.workspaceName || (verified ? "ChatGPT workspace" : "Workspace unverified");
   const accountMenu = useMenuController();
   const {
     isOpen: accountMenuOpen,
@@ -87,25 +105,36 @@ export function SidebarBottomRail({
 
   return (
     <div className="sidebar-bottom-rail">
-      <div className="sidebar-usage-panel">
+      <div className="sidebar-usage-panel" data-stale={stale || !verified}>
         <div className="sidebar-usage-header">
-          <div className="sidebar-usage-kicker">Usage</div>
+          <div className="sidebar-usage-kicker">Usage · {mode}</div>
           {creditsLabel && <div className="sidebar-usage-credits">{creditsLabel}</div>}
+          <button type="button" className="ghost sidebar-usage-refresh" onClick={onRefreshUsage} disabled={!onRefreshUsage} aria-label="Refresh Codex usage" title="Refresh Codex usage">
+            <RefreshCw size={13} aria-hidden />
+          </button>
         </div>
+        {rateLimits && <div className="sidebar-usage-workspace" title={workspace}>
+          {workspace}{rateLimits.controllerScope ? " · Autonomous run" : ""}
+        </div>}
         <div className="sidebar-usage-list">
           <UsageRow
             label="Session"
             percent={sessionPercent}
-            resetLabel={sessionResetLabel}
+            now={now}
+            resetAt={rateLimits?.primary?.resetsAt}
+            usageMode={mode}
           />
           {showWeekly && (
             <UsageRow
               label="Weekly"
               percent={weeklyPercent}
-              resetLabel={weeklyResetLabel}
+              now={now}
+              resetAt={rateLimits?.secondary?.resetsAt}
+              usageMode={mode}
             />
           )}
         </div>
+        <div className="sidebar-usage-reset" title={lastRefresh?.toLocaleString()}>{status}</div>
       </div>
       <div
         className={`sidebar-bottom-actions${showAccountSwitcher ? "" : " is-compact"}`}

@@ -1,12 +1,20 @@
 // @vitest-environment jsdom
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
+import type { RateLimitSnapshot } from "@/types";
 import { getAccountRateLimits } from "@services/tauri";
+import { SidebarBottomRail } from "@app/components/SidebarBottomRail";
 import { normalizeRateLimits } from "@threads/utils/threadNormalize";
 import { useThreadRateLimits } from "./useThreadRateLimits";
 
 vi.mock("@services/tauri", () => ({
   getAccountRateLimits: vi.fn(),
+}));
+
+vi.mock("@services/events", () => ({
+  subscribeAppServerEvents: () => () => {},
+  subscribeControllerRun: () => () => {},
 }));
 
 describe("useThreadRateLimits", () => {
@@ -46,7 +54,7 @@ describe("useThreadRateLimits", () => {
       expect(dispatch).toHaveBeenCalledWith({
         type: "setRateLimits",
         workspaceId: "ws-1",
-        rateLimits: normalizeRateLimits(rawRateLimits),
+        rateLimits: { ...normalizeRateLimits(rawRateLimits), refreshedAt: expect.any(Number) },
       });
     });
 
@@ -92,7 +100,7 @@ describe("useThreadRateLimits", () => {
     expect(dispatch).toHaveBeenCalledWith({
       type: "setRateLimits",
       workspaceId: "ws-2",
-      rateLimits: normalizeRateLimits(rawRateLimits),
+      rateLimits: { ...normalizeRateLimits(rawRateLimits), refreshedAt: expect.any(Number) },
     });
   });
 
@@ -165,7 +173,7 @@ describe("useThreadRateLimits", () => {
     );
   });
 
-  it("merges partial payloads with previous workspace rate limits", async () => {
+  it("keeps missing values out of a fresh snapshot", async () => {
     const dispatch = vi.fn();
     const previousRateLimits = {
       primary: {
@@ -211,23 +219,73 @@ describe("useThreadRateLimits", () => {
       type: "setRateLimits",
       workspaceId: "ws-1",
       rateLimits: {
-        primary: {
-          usedPercent: 42,
-          windowDurationMins: 60,
-          resetsAt: 88888,
-        },
-        secondary: {
-          usedPercent: 70,
-          windowDurationMins: 10080,
-          resetsAt: 99999,
-        },
-        credits: {
-          hasCredits: true,
-          unlimited: false,
-          balance: "5",
-        },
-        planType: "pro",
+        ...normalizeRateLimits({ primary: { resets_at: 88888 }, secondary: {} }),
+        refreshedAt: expect.any(Number),
       },
     });
+  });
+
+  it("updates rendered sidebar bars, countdowns and freshness from a manual refresh", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const usage = (short: number, week: number) => ({
+      workspaceVerified: true,
+      workspaceName: "Business",
+      controllerScope: true,
+      result: { rateLimits: {
+        primary: { usedPercent: short, resetsAt: now + 31 },
+        secondary: { usedPercent: week, resetsAt: now + 86_430 },
+      } },
+    });
+    vi.mocked(getAccountRateLimits)
+      .mockResolvedValueOnce(usage(23, 31))
+      .mockResolvedValueOnce(usage(73, 39))
+      .mockRejectedValueOnce(new Error("Offline"));
+
+    function UsageSidebar() {
+      const [snapshot, setSnapshot] = useState<RateLimitSnapshot | null>(null);
+      const { refreshAccountRateLimits } = useThreadRateLimits({
+        activeWorkspaceId: "ws-1",
+        getCurrentRateLimits: () => snapshot,
+        dispatch: (action) => {
+          if (action.type === "setRateLimits") setSnapshot(action.rateLimits);
+        },
+      });
+      return <SidebarBottomRail
+        rateLimits={snapshot}
+        usageShowRemaining={false}
+        onRefreshUsage={() => void refreshAccountRateLimits()}
+        onOpenSettings={() => {}}
+        onOpenDebug={() => {}}
+        showDebugButton={false}
+        showAccountSwitcher={false}
+        accountLabel=""
+        accountActionLabel=""
+        accountDisabled={true}
+        accountSwitching={false}
+        accountCancelDisabled={true}
+        onSwitchAccount={() => {}}
+        onCancelSwitchAccount={() => {}}
+      />;
+    }
+
+    render(<UsageSidebar />);
+    const refresh = screen.getByRole("button", { name: "Refresh Codex usage" });
+    const short = screen.getByRole("progressbar", { name: "Session usage used" });
+    fireEvent.click(refresh);
+    await screen.findByText("23%");
+    expect(short.firstElementChild?.getAttribute("style")).toContain("width: 23%");
+    expect(screen.getByText("Business · Autonomous run")).toBeTruthy();
+    expect(screen.getByText("Resets in 1m")).toBeTruthy();
+
+    fireEvent.click(refresh);
+    await screen.findByText("73%");
+    expect(short.firstElementChild?.getAttribute("style")).toContain("width: 73%");
+    const weekly = screen.getByRole("progressbar", { name: "Weekly usage used" });
+    expect(weekly.firstElementChild?.getAttribute("style")).toContain("width: 39%");
+    expect(screen.getByText(/^Last refreshed · /)).toBeTruthy();
+
+    fireEvent.click(refresh);
+    expect(await screen.findByText(/^Stale · /)).toBeTruthy();
+    expect(short.getAttribute("aria-valuenow")).toBe("73");
   });
 });

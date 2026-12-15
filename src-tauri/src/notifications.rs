@@ -15,6 +15,13 @@ pub(crate) async fn app_build_type() -> String {
     }
 }
 
+#[tauri::command]
+pub(crate) async fn app_executable_path() -> Result<String, String> {
+    std::env::current_exe()
+        .map(|path| crate::utils::normalize_windows_namespace_path(&path.to_string_lossy()))
+        .map_err(|error| error.to_string())
+}
+
 /// macOS dev-mode fallback for system notifications.
 ///
 /// In `tauri dev` (debug assertions enabled), the app is typically run as a

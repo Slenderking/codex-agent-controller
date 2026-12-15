@@ -57,6 +57,7 @@ type UseMainAppLayoutSurfacesArgs = {
   userInputRequests: SidebarProps["userInputRequests"];
   approvals: LayoutNodesOptions["primary"]["approvalToastsProps"]["approvals"];
   activeRateLimits: SidebarProps["accountRateLimits"];
+  onRefreshUsage?: SidebarProps["onRefreshUsage"];
   activeAccount: SidebarProps["accountInfo"];
   homeRateLimits: LayoutNodesOptions["primary"]["homeProps"]["accountRateLimits"];
   homeAccount: LayoutNodesOptions["primary"]["homeProps"]["accountInfo"];
@@ -260,6 +261,7 @@ function buildPrimarySurface({
   userInputRequests,
   approvals,
   sidebarRateLimits,
+  onRefreshUsage,
   sidebarAccount,
   homeRateLimits,
   homeAccount,
@@ -399,6 +401,7 @@ function buildPrimarySurface({
       activeThreadId,
       userInputRequests,
       accountRateLimits: sidebarRateLimits,
+      onRefreshUsage,
       usageShowRemaining: appSettings.usageShowRemaining,
       accountInfo: sidebarAccount,
       onSwitchAccount,
@@ -967,6 +970,7 @@ export function useMainAppLayoutSurfaces({
   userInputRequests,
   approvals,
   activeRateLimits,
+  onRefreshUsage,
   activeAccount,
   homeRateLimits,
   homeAccount,
@@ -1129,6 +1133,7 @@ export function useMainAppLayoutSurfaces({
     userInputRequests,
     approvals,
     activeRateLimits,
+    onRefreshUsage,
     activeAccount,
     homeRateLimits,
     homeAccount,

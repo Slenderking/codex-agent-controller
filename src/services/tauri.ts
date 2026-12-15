@@ -1210,6 +1210,10 @@ export async function getAppBuildType(): Promise<AppBuildType> {
   return invoke<AppBuildType>("app_build_type");
 }
 
+export function getAppExecutablePath() {
+  return invoke<string>("app_executable_path");
+}
+
 export async function sendNotification(
   title: string,
   body: string,

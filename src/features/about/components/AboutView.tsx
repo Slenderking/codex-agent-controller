@@ -51,6 +51,7 @@ export function AboutView() {
         <div className="about-version">
           {version ? `Version ${version}` : "Version —"}
         </div>
+        <div className="about-version" title={__APP_COMMIT_HASH__}>Commit {__APP_COMMIT_HASH__.slice(0, 12)}</div>
         <div className="about-tagline">
           Monitor the situation of your Codex agents
         </div>

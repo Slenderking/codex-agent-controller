@@ -15,6 +15,7 @@ import {
 } from "../homeFormatters";
 import type { HomeStatCard, UsageMetric, UsageWorkspaceOption } from "../homeTypes";
 import { buildHomeUsageViewModel } from "../homeUsageViewModel";
+import { usageRefreshStatus } from "../../app/utils/usageLabels";
 
 type HomeUsageSectionProps = {
   accountInfo: AccountSnapshot | null;
@@ -73,6 +74,7 @@ export function HomeUsageSection({
     usageMetric,
     usageShowRemaining,
   });
+  const accountRefresh = usageRefreshStatus(accountRateLimits, Date.now());
 
   const maxHistoricalWeekOffset = Math.max(0, Math.ceil(usageDays.length / 7) - 1);
   useEffect(() => {
@@ -299,11 +301,10 @@ export function HomeUsageSection({
         <div className="home-account">
           <div className="home-section-header">
             <div className="home-section-title">Account limits</div>
-            {accountMeta && (
-              <div className="home-section-meta-row">
-                <div className="home-section-meta">{accountMeta}</div>
-              </div>
-            )}
+            <div className="home-section-meta-row">
+              {accountMeta && <div className="home-section-meta">{accountMeta}</div>}
+              <div className="home-section-meta">{accountRefresh.status}</div>
+            </div>
           </div>
           <div className="home-usage-grid home-account-grid">
             {accountCards.map((card) => (

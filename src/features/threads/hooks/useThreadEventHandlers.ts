@@ -5,7 +5,6 @@ import type {
   CollabAgentRef,
   ConversationItem,
   DebugEntry,
-  RateLimitSnapshot,
   TurnPlan,
 } from "@/types";
 import { getAppServerRawMethod } from "@utils/appServerEvents";
@@ -21,7 +20,7 @@ type ThreadEventHandlersOptions = {
   dispatch: Dispatch<ThreadAction>;
   getItemsForThread: (threadId: string) => ConversationItem[];
   planByThreadRef: MutableRefObject<Record<string, TurnPlan | null>>;
-  getCurrentRateLimits?: (workspaceId: string) => RateLimitSnapshot | null;
+  refreshAccountRateLimits?: (workspaceId: string) => Promise<void>;
   getCustomName: (workspaceId: string, threadId: string) => string | undefined;
   isThreadHidden: (workspaceId: string, threadId: string) => boolean;
   setThreadLoaded: (threadId: string, isLoaded: boolean) => void;
@@ -62,7 +61,7 @@ export function useThreadEventHandlers({
   dispatch,
   getItemsForThread,
   planByThreadRef,
-  getCurrentRateLimits,
+  refreshAccountRateLimits,
   getCustomName,
   isThreadHidden,
   setThreadLoaded,
@@ -171,7 +170,7 @@ export function useThreadEventHandlers({
   } = useThreadTurnEvents({
     dispatch,
     planByThreadRef,
-    getCurrentRateLimits,
+    refreshAccountRateLimits,
     getCustomName,
     isThreadHidden,
     setThreadLoaded,

@@ -30,6 +30,12 @@ pub(crate) struct ControllerState {
     batch_epoch: AtomicU64,
 }
 
+impl ControllerState {
+    pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
+        self.handle.as_ref().ok()?.active_run_usage().await
+    }
+}
+
 #[derive(Clone)]
 struct ApprovedDraft {
     repository: PathBuf,

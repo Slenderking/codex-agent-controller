@@ -47,6 +47,14 @@ pub(crate) struct ControllerHandle {
     commands: mpsc::Sender<(RunCommand, oneshot::Sender<Result<(), String>>)>,
     view: watch::Receiver<Option<RunRecord>>,
     queue: watch::Receiver<ProjectQueue>,
+    usage_session: watch::Receiver<Option<UsageSession>>,
+}
+
+#[derive(Clone)]
+struct UsageSession {
+    server: Arc<WorkspaceSession>,
+    login: String,
+    workspace: String,
 }
 
 impl ControllerHandle {
@@ -68,6 +76,7 @@ impl ControllerHandle {
         let (publish, view) = watch::channel(run.clone());
         let (publish_queue, queue_view) = watch::channel(queue.clone());
         let (events, notices) = mpsc::channel(128);
+        let (publish_usage_session, usage_session) = watch::channel(None);
         let controller = Controller {
             run,
             queue,
@@ -78,6 +87,7 @@ impl ControllerHandle {
             events,
             connection: 0,
             server: None,
+            publish_usage_session,
             verification: None,
             recovery: None,
         };
@@ -86,11 +96,35 @@ impl ControllerHandle {
             commands,
             view,
             queue: queue_view,
+            usage_session,
         })
     }
 
     pub(crate) fn state(&self) -> Option<RunRecord> {
         self.view.borrow().clone()
+    }
+
+    pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
+        if !self.view.borrow().as_ref().is_some_and(|run| {
+            run.intent == RunIntent::Running && !run.terminal()
+        }) {
+            return None;
+        }
+        let session = self.usage_session.borrow().clone();
+        let Some(session) = session else {
+            return Some(Err("Waiting for the autonomous run's verified Codex session.".into()));
+        };
+        let result = super::codex_core::verified_rate_limits(
+            &session.server,
+            Some((&session.login, &session.workspace)),
+        ).await;
+        let same_server = self.usage_session.borrow().as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.server, &session.server));
+        Some(if same_server {
+            result
+        } else {
+            Err("The autonomous Codex session changed during usage refresh.".into())
+        })
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<RunRecord>> {
@@ -222,6 +256,7 @@ struct Controller {
     events: mpsc::Sender<(u64, Notice)>,
     connection: u64,
     server: Option<Arc<WorkspaceSession>>,
+    publish_usage_session: watch::Sender<Option<UsageSession>>,
     verification: Option<tokio::task::JoinHandle<()>>,
     recovery: Option<(String, Option<oneshot::Sender<()>>)>,
 }
@@ -835,6 +870,11 @@ impl Controller {
         {
             return Err(AttachError::ScopeChanged);
         }
+        self.publish_usage_session.send_replace(Some(UsageSession {
+            server: server.clone(),
+            login: confirmed.login,
+            workspace: confirmed.workspace,
+        }));
         self.save(|run| run.model = Some(model.clone()))
             .map_err(AttachError::Blocked)?;
         if let Some(thread) = run.thread_id.as_deref() {
@@ -1174,6 +1214,7 @@ impl Controller {
     }
 
     async fn disconnect(&mut self) {
+        self.publish_usage_session.send_replace(None);
         if let Some(verification) = self.verification.take() {
             verification.abort();
         }
@@ -1293,6 +1334,7 @@ pub(crate) async fn queue_owner(
 
 pub(super) struct WorkspaceIdentity {
     pub owner: String,
+    login: String,
     user: String,
     workspace: String,
 }
@@ -1352,14 +1394,15 @@ pub(super) async fn identity(
     let sessions = rpc(server, "accountSession/list", json!({}))
         .await
         .map_err(AttachError::Blocked)?;
-    let active = sessions["activeSessionId"].as_str();
+    let active = sessions["activeSessionId"].as_str()
+        .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex login.".into()))?;
     let session = sessions["sessions"]
         .as_array()
         .and_then(|sessions| {
             sessions.iter().find(|session| {
                 session["sessionId"]
                     .as_str()
-                    .is_some_and(|id| Some(id) == active)
+                    .is_some_and(|id| id == active)
             })
         })
         .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex login.".into()))?;
@@ -1382,12 +1425,10 @@ pub(super) async fn identity(
             .map_err(|error| AttachError::Blocked(error.to_string()))?
         )
     );
-    let user = session["userId"]
-        .as_str()
-        .or(active)
-        .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex user.".into()))?;
+    let user = session["userId"].as_str().unwrap_or(active);
     Ok(WorkspaceIdentity {
         owner,
+        login: active.into(),
         user: user.into(),
         workspace: workspace.into(),
     })
@@ -1576,6 +1617,7 @@ mod tests {
                 events,
                 connection: 1,
                 server: None,
+                publish_usage_session: watch::channel(None).0,
                 verification: None,
                 recovery: None,
             },

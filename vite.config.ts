@@ -14,15 +14,11 @@ const packageJson = JSON.parse(
 };
 
 function resolveCommitHash() {
-  const ciCommit =
-    process.env.GIT_COMMIT ?? process.env.GITHUB_SHA ?? process.env.CI_COMMIT_SHA;
-  if (typeof ciCommit === "string" && ciCommit.trim().length > 0) {
-    return ciCommit.trim().slice(0, 12);
-  }
   try {
-    return execSync("git rev-parse --short=12 HEAD", { encoding: "utf8" }).trim();
+    return execSync("git rev-parse HEAD", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   } catch {
-    return "unknown";
+    const ciCommit = process.env.GIT_COMMIT ?? process.env.GITHUB_SHA ?? process.env.CI_COMMIT_SHA ?? "";
+    return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(ciCommit) ? ciCommit : "unknown";
   }
 }
 

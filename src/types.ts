@@ -600,6 +600,11 @@ export type RateLimitSnapshot = {
   secondary: RateLimitWindow | null;
   credits: CreditsSnapshot | null;
   planType: string | null;
+  refreshedAt?: number;
+  refreshFailed?: boolean;
+  workspaceVerified?: boolean;
+  workspaceName?: string | null;
+  controllerScope?: boolean;
 };
 
 export type AccountSnapshot = {

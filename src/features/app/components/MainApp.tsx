@@ -1067,6 +1067,7 @@ export default function MainApp() {
   const {
     homeAccount,
     homeRateLimits,
+    homeAccountWorkspaceId,
   } = useHomeAccount({
     showHome,
     usageWorkspaceId,
@@ -1614,6 +1615,9 @@ export default function MainApp() {
     userInputRequests,
     approvals,
     activeRateLimits,
+    onRefreshUsage: activeWorkspaceId || homeAccountWorkspaceId
+      ? () => { void refreshAccountRateLimits(activeWorkspaceId ?? homeAccountWorkspaceId ?? undefined); }
+      : undefined,
     activeAccount,
     homeRateLimits,
     homeAccount,
@@ -1634,6 +1638,7 @@ export default function MainApp() {
     localUsageError,
     onRefreshLocalUsage: () => {
       refreshLocalUsage()?.catch(() => {});
+      if (homeAccountWorkspaceId) void refreshAccountRateLimits(homeAccountWorkspaceId);
     },
     usageMetric,
     onUsageMetricChange: setUsageMetric,

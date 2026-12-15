@@ -2,7 +2,7 @@ use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub(crate) mod args;
 pub(crate) mod config;
@@ -730,6 +730,11 @@ pub(crate) async fn account_rate_limits(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    if let Some(controller) = app.try_state::<crate::controller::ControllerState>() {
+        if let Some(usage) = controller.active_run_usage().await {
+            return usage;
+        }
+    }
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,
