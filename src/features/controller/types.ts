@@ -67,6 +67,7 @@ export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurati
 export type AccountsView = {
   status: string;
   supportsSavedSwitch: boolean | null;
+  membershipVerified: boolean;
   accounts: AccountProfile[];
   projects: Array<{ name: string; path: string; allowed: ExecutionContext[] | null }>;
   models: string[];

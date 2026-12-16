@@ -15,7 +15,7 @@ afterEach(cleanup);
 it("keeps a remembered profile distinct from the active session and saves exact project scopes", async () => {
   const project = "C:\\Projects\\fixture";
   const view: AccountsView = {
-    status: "Signed in", supportsSavedSwitch: false, models: ["eligible-model"],
+    status: "Signed in", supportsSavedSwitch: false, membershipVerified: true, models: ["eligible-model"],
     usage: { workspace: "business", checkedAt: Math.floor(Date.now() / 1000),
       ordinaryUsageAllowed: true, primary: { usedPercent: 23, windowDurationMins: 300 }, secondary: null },
     projects: [{ path: project, name: "Fixture", allowed: null }],

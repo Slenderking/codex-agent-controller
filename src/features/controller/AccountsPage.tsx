@@ -9,7 +9,7 @@ import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, Usa
 import "./controller.css";
 
 const workspaceName = (workspace: AccountWorkspace) =>
-  workspace.name || (workspace.kind === "personal" ? "Personal" : "Business workspace");
+  workspace.name || (workspace.kind === "personal" ? "Personal" : "ChatGPT workspace");
 const contextKey = ({ user, workspace }: ExecutionContext) => JSON.stringify([user, workspace]);
 
 function UsageRow({ name, window }: { name: string; window: UsageWindow | null }) {
@@ -24,7 +24,7 @@ function UsageRow({ name, window }: { name: string; window: UsageWindow | null }
 }
 
 function withoutLiveStatus(previous: AccountsView | null): AccountsView | null {
-  return previous && { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null,
+  return previous && { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
     usage: null, models: [], accounts: previous.accounts.map((account) => ({
       ...account, active: false, sessionId: null,
       workspaces: account.workspaces.map((item) => ({ ...item, active: false, access: null })),
@@ -41,6 +41,7 @@ export function AccountsPage() {
   const [handoff, setHandoff] = useState(false);
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
+  const invalidateRequest = useCallback(() => { revision.current++; }, []);
   const refresh = useCallback(async (edit?: AccountEdit) => {
     const request = ++revision.current;
     try {
@@ -75,8 +76,8 @@ export function AccountsPage() {
       }
     });
     const timer = window.setInterval(() => setClock(Date.now()), 15_000);
-    return () => { active = false; revision.current++; stop(); window.clearInterval(timer); };
-  }, [refresh]);
+    return () => { active = false; invalidateRequest(); stop(); window.clearInterval(timer); };
+  }, [invalidateRequest, refresh]);
 
   const act = async (operation: () => Promise<void>) => {
     setBusy(true);
@@ -119,6 +120,7 @@ export function AccountsPage() {
         })}>{loginWorkspace ? "Sign in with ChatGPT" : "Open official sign-in instructions"}</button>
       </div>
       <div>{view?.status ?? "Checking Codex sign-in…"}</div>
+      {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
       {view?.supportsSavedSwitch === false && <p className="settings-help">This Codex installation supports one active ChatGPT login. Sign in through Codex to change accounts. The controller remembers your workspace preferences and project permissions.</p>}
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
       {handoff && <div>

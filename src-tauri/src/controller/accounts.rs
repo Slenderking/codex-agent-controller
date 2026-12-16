@@ -104,9 +104,16 @@ pub(crate) async fn controller_accounts(
     let mut model_ids = Vec::new();
     let mut live = Value::Null;
     let mut scope = None;
+    let mut membership_verified = false;
     let mut status = "Unable to verify the current Codex session";
     if let Ok(server) = account_server(&state, &launch).await {
-        if let Ok(list) = listed_sessions(&server).await {
+        let fresh = listed_sessions(&server).await;
+        let fresh_membership = fresh.is_ok();
+        let list = match fresh {
+            Ok(list) => Ok(list),
+            Err(_) => rpc(&server, "accountSession/list", json!({})).await,
+        };
+        if let Ok(list) = list {
             let account_read = rpc(&server, "account/read", json!({"refreshToken":false})).await;
             if account_read
                 .as_ref()
@@ -146,7 +153,15 @@ pub(crate) async fn controller_accounts(
                         );
                     }
                     status = "Signed in";
+                    membership_verified = fresh_membership;
                     remember_sessions(&mut prefs, &list, &current.user);
+                    prefs
+                        .accounts
+                        .entry(current.user.clone())
+                        .or_default()
+                        .workspaces
+                        .entry(current.workspace.clone())
+                        .or_default();
                     live = list;
                     scope = Some(current);
                 }
@@ -260,9 +275,8 @@ pub(crate) async fn controller_accounts(
                         memberships(row)
                             .find(|workspace| workspace["accountId"].as_str() == Some(id))
                     });
-                    let available = membership.is_some_and(eligible);
                     json!({"id":id,"name":item.name,"kind":item.kind,"enabled":!item.disabled,
-                "access":membership.map(|_| available),"model":account.models.get(id),
+                "access":membership.filter(|_| membership_verified).map(eligible),"model":account.models.get(id),
                 "active":active.is_some_and(|scope| &scope.workspace == id)})
                 })
                 .collect();
@@ -278,8 +292,10 @@ pub(crate) async fn controller_accounts(
             "path":crate::utils::normalize_windows_namespace_path(&path.to_string_lossy())})
         })
         .collect();
-    Ok(json!({"status":status,"supportsSavedSwitch":saved_switch,
-        "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage}))
+    Ok(
+        json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
+        "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage}),
+    )
 }
 
 fn eligible(workspace: &Value) -> bool {
