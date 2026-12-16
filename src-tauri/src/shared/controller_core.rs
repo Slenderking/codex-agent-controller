@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
-use crate::backend::app_server::{spawn_workspace_session, WorkspaceSession};
+use crate::backend::app_server::{
+    spawn_isolated_workspace_session, spawn_workspace_session, WorkspaceSession,
+};
 use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
 use crate::codex::{args::parse_codex_args, home::resolve_default_codex_home};
 use crate::types::{WorkspaceEntry, WorkspaceKind};
@@ -29,6 +31,67 @@ pub(crate) struct Launch {
     pub bin: Option<String>,
     pub args: Option<String>,
     pub preferences: Option<PathBuf>,
+    pub account_homes: Option<PathBuf>,
+    pub auth_profile: Option<uuid::Uuid>,
+}
+
+impl Launch {
+    async fn identity(
+        &self,
+        server: &WorkspaceSession,
+        home: &Path,
+    ) -> Result<WorkspaceIdentity, AttachError> {
+        read_identity(
+            server,
+            home,
+            self.args.as_deref(),
+            self.auth_profile.is_some(),
+        )
+        .await
+    }
+
+    pub(crate) fn account_root(&self) -> Result<&Path, String> {
+        self.account_homes
+            .as_deref()
+            .ok_or_else(|| "Private account storage is unavailable.".into())
+    }
+
+    pub(crate) fn home(&self) -> Result<PathBuf, String> {
+        let Some(profile) = self.auth_profile else {
+            return resolve_default_codex_home()
+                .ok_or_else(|| "Cannot resolve the existing Codex home.".into());
+        };
+        let root = self.account_root()?;
+        let path = root.join(profile.to_string());
+        let real_root = root
+            .canonicalize()
+            .map_err(|_| "Private account storage is unavailable.")?;
+        if path.canonicalize().ok().as_ref() != Some(&real_root.join(profile.to_string()))
+            || path.join("auth.json").exists()
+        {
+            return Err(
+                "The isolated Codex profile is unavailable or contains a file-backed credential."
+                    .into(),
+            );
+        }
+        Ok(path)
+    }
+
+    pub(crate) async fn spawn<E: EventSink>(
+        &self,
+        entry: WorkspaceEntry,
+        sink: E,
+    ) -> Result<Arc<WorkspaceSession>, String> {
+        let bin = self.bin.clone();
+        let args = Some(scoped_arguments(self)?);
+        let home = Some(self.home()?);
+        let version = env!("CARGO_PKG_VERSION").into();
+        if self.auth_profile.is_some() {
+            spawn_isolated_workspace_session(entry, bin, args, home, version, sink).await
+        } else {
+            spawn_workspace_session(entry, bin, args, home, version, sink).await
+        }
+    }
 }
 
 pub(crate) enum RunCommand {
@@ -37,7 +100,7 @@ pub(crate) enum RunCommand {
     Stop,
     Resume(Launch),
     Enqueue(ProjectJob, Launch),
-    ApproveQueue(Vec<String>, String, Arc<WorkspaceSession>, Launch),
+    ApproveQueue(Vec<String>, String, Arc<WorkspaceSession>, Launch, bool),
     RecordIndependentCheck(String, String),
     QueueEnabled(bool, Launch),
     CancelQueued(String),
@@ -64,7 +127,12 @@ impl ControllerHandle {
         let store = RunStore::open(root)?;
         let mut run = store.load()?;
         if let Some(record) = run.as_mut() {
-            if record.usage_wait_since.is_none() && record.phase == RunPhase::WaitingForUsage {
+            if record.usage_wait_since.is_none()
+                && matches!(
+                    record.phase,
+                    RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication
+                )
+            {
                 record.usage_wait_since = Some(
                     record
                         .next_retry_at
@@ -415,6 +483,7 @@ impl Controller {
                         next_recovery_at: None,
                         recovery_attempts: 0,
                         context: None,
+                        auth_profile: launch.auth_profile,
                         state: JobState::Running,
                         detail: String::new(),
                     },
@@ -470,8 +539,8 @@ impl Controller {
                 }
                 Ok(())
             }
-            RunCommand::ApproveQueue(ids, owner, server, launch) => {
-                self.approve_queue(ids, owner, &server, launch).await
+            RunCommand::ApproveQueue(ids, owner, server, launch, start) => {
+                self.approve_queue(ids, owner, &server, launch, start).await
             }
             RunCommand::RecordIndependentCheck(id, review) => {
                 self.record_independent_check(&id, review).await
@@ -575,6 +644,7 @@ impl Controller {
         owner: String,
         server: &WorkspaceSession,
         launch: Launch,
+        start: bool,
     ) -> Result<(), String> {
         if ids.is_empty() || ids.len() > self.queue.items.len() {
             return Err("Select the saved projects to approve.".into());
@@ -627,7 +697,7 @@ impl Controller {
                 |(_, reason)| reason,
             ));
         }
-        self.save_queue_approval(approved, declined, owner)?;
+        self.save_queue_approval(approved, declined, owner, launch.auth_profile, start)?;
         self.launch = launch;
         Ok(())
     }
@@ -637,6 +707,8 @@ impl Controller {
         approved: Vec<String>,
         declined: Vec<(String, String)>,
         owner: String,
+        auth_profile: Option<uuid::Uuid>,
+        start: bool,
     ) -> Result<(), String> {
         if self.run.as_ref().is_some_and(|run| {
             run.phase == RunPhase::Paused && self.queue.items.iter().any(|job| job.id == run.id)
@@ -649,7 +721,7 @@ impl Controller {
             self.reconcile_queue()?;
         }
         self.save_queue(|queue| {
-            queue.enabled = true;
+            queue.enabled = start;
             for (id, reason) in declined {
                 if let Some(job) = queue
                     .items
@@ -665,6 +737,7 @@ impl Controller {
             for job in &mut queue.items {
                 if approved.contains(&job.id) {
                     job.context = Some(owner.clone());
+                    job.auth_profile = auth_profile;
                     job.state = JobState::Pending;
                     job.detail = "Approved for the current workspace. Waiting to continue.".into();
                 }
@@ -754,6 +827,7 @@ impl Controller {
         if let Some(mut run) = self.saved_run(&job.id)? {
             check_resume(&job, &run, job.context.as_deref())?;
             resume_saved_run(&mut run, job.context, now());
+            run.auth_profile = job.auth_profile;
             self.store.save(&run)?;
             self.run = Some(run.clone());
             self.publish.send_replace(Some(run));
@@ -795,6 +869,7 @@ impl Controller {
             evidence: None,
             pending: Some("createWorktree".into()),
             owner: job.context,
+            auth_profile: job.auth_profile,
         };
         self.store.save(&run)?;
         self.run = Some(run.clone());
@@ -1038,6 +1113,11 @@ impl Controller {
                 Err(AttachError::Blocked(error)) => self.block(error).await,
                 Err(AttachError::Retry(error)) => self.retry(error).await,
                 Err(AttachError::ScopeChanged) => self.pause_for_identity().await,
+                Err(AttachError::AuthenticationRequired) => {
+                    if let Err(error) = self.wait_for_authentication().await {
+                        self.block(error).await;
+                    }
+                }
             }
             return;
         }
@@ -1060,10 +1140,9 @@ impl Controller {
             return Err(AttachError::Blocked("The previous operation lacked an acknowledgement. Review the saved worktree before starting again.".into()));
         }
         controller_repo::validate(&run).map_err(AttachError::Blocked)?;
-        let args = scoped_arguments(&self.launch).map_err(AttachError::Blocked)?;
-        let home = resolve_default_codex_home().ok_or_else(|| {
-            AttachError::Blocked("Cannot resolve the existing Codex home.".into())
-        })?;
+        let mut launch = self.launch.clone();
+        launch.auth_profile = run.auth_profile;
+        let home = launch.home().map_err(AttachError::Blocked)?;
         let entry = WorkspaceEntry {
             id: run.id.clone(),
             name: "Controller run".into(),
@@ -1074,18 +1153,15 @@ impl Controller {
             worktree: None,
         };
         self.connection = self.connection.wrapping_add(1);
-        let server = spawn_workspace_session(
-            entry,
-            self.launch.bin.clone(),
-            Some(args),
-            Some(home.clone()),
-            env!("CARGO_PKG_VERSION").into(),
-            ControllerEvents(self.events.clone(), self.connection),
-        )
-        .await
-        .map_err(AttachError::Retry)?;
+        let server = launch
+            .spawn(
+                entry,
+                ControllerEvents(self.events.clone(), self.connection),
+            )
+            .await
+            .map_err(AttachError::Retry)?;
         self.server = Some(server.clone());
-        let scope = identity(&server, &home, self.launch.args.as_deref()).await?;
+        let scope = launch.identity(&server, &home).await?;
         let owner = scope.owner.clone();
         if run
             .owner
@@ -1099,7 +1175,15 @@ impl Controller {
                 .map_err(AttachError::Blocked)?;
         }
         check_project_context(&self.launch, &scope, &run.repo).map_err(AttachError::Blocked)?;
-        let capacity = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?
+        let capacity = scoped_usage(&server, &scope)
+            .await
+            .map_err(|error| {
+                if requires_sign_in(&error) {
+                    AttachError::AuthenticationRequired
+                } else {
+                    AttachError::Retry(error)
+                }
+            })?
             .is_some_and(|usage| usage["ordinaryUsageAllowed"].as_bool() == Some(true));
         if !capacity {
             self.wait_for_usage().await.map_err(AttachError::Blocked)?;
@@ -1136,7 +1220,7 @@ impl Controller {
             .map(|name| (name.clone(), json!({"enabled": false})))
             .collect();
         params["config"] = json!({"mcp_servers": disabled_servers});
-        let current = identity(&server, &home, self.launch.args.as_deref()).await?;
+        let current = launch.identity(&server, &home).await?;
         if current.owner != scope.owner {
             return Err(AttachError::ScopeChanged);
         }
@@ -1149,7 +1233,7 @@ impl Controller {
             &mut params,
         )
         .await?;
-        let confirmed = identity(&server, &home, self.launch.args.as_deref()).await?;
+        let confirmed = launch.identity(&server, &home).await?;
         if self.run.as_ref().and_then(|run| run.owner.as_ref()) != Some(&confirmed.owner)
             || current.owner != confirmed.owner
         {
@@ -1370,11 +1454,20 @@ impl Controller {
             }
             Notice::AccountChanged => {
                 let owner = run.owner.clone();
-                let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
+                let mut launch = self.launch.clone();
+                launch.auth_profile = run.auth_profile;
+                let home = launch.home()?;
                 let server = self.server.clone().ok_or("Codex session closed.")?;
-                match identity_and_capacity(&server, &home, self.launch.args.as_deref()).await {
+                let result = async {
+                    let scope = launch.identity(&server, &home).await?;
+                    let capacity = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?
+                        .is_some_and(|usage| usage["ordinaryUsageAllowed"].as_bool() == Some(true));
+                    Ok::<_, AttachError>((scope.owner, capacity))
+                }.await;
+                match result {
                     Ok((current, true)) if owner.as_ref() == Some(&current) => {}
                     Ok((current, false)) if owner.as_ref() == Some(&current) => self.wait_for_usage().await?,
+                    Err(AttachError::AuthenticationRequired) => self.wait_for_authentication().await?,
                     _ => self.pause_for_identity().await,
                 }
             }
@@ -1461,6 +1554,17 @@ impl Controller {
         Ok(())
     }
 
+    async fn wait_for_authentication(&mut self) -> Result<(), String> {
+        self.save(|run| {
+            run.usage_wait_since.get_or_insert_with(now);
+            run.phase = RunPhase::WaitingForAuthentication;
+            run.next_retry_at = Some(now() + USAGE_WAIT_SECONDS);
+            run.detail = "Waiting for the approved Codex profile to sign in again.".into();
+        })?;
+        self.disconnect().await;
+        Ok(())
+    }
+
     async fn block(&mut self, detail: String) {
         if self
             .save(|run| {
@@ -1534,6 +1638,21 @@ pub(crate) enum AttachError {
     Blocked(String),
     Retry(String),
     ScopeChanged,
+    AuthenticationRequired,
+}
+
+fn requires_sign_in(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "401 unauthorized",
+        "not logged in",
+        "please sign in",
+        "please log out and sign in",
+        "refresh token has expired",
+        "refresh token was revoked",
+    ]
+    .iter()
+    .any(|message| error.contains(message))
 }
 
 pub(crate) async fn rpc(
@@ -1617,7 +1736,13 @@ pub(crate) async fn identity_and_capacity(
     let identity = identity(server, home, profile).await?;
     let usage = rpc(server, "account/rateLimits/read", Value::Null)
         .await
-        .map_err(AttachError::Retry)?;
+        .map_err(|error| {
+            if requires_sign_in(&error) {
+                AttachError::AuthenticationRequired
+            } else {
+                AttachError::Retry(error)
+            }
+        })?;
     let capacity = usage["ordinaryUsageAllowed"].as_bool() == Some(true)
         && usage["accountId"].as_str() == Some(identity.workspace.as_str());
     Ok((identity.owner, capacity))
@@ -1636,13 +1761,17 @@ pub(crate) async fn queue_identity(
     server: &WorkspaceSession,
     launch: &Launch,
 ) -> Result<WorkspaceIdentity, String> {
-    let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
+    let home = launch.home()?;
     scoped_arguments(launch)?;
-    identity(server, &home, launch.args.as_deref())
+    launch
+        .identity(server, &home)
         .await
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::Retry(s) => s,
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
+            AttachError::AuthenticationRequired => {
+                "Sign in to this Codex profile with ChatGPT first.".into()
+            }
         })
 }
 
@@ -1710,13 +1839,26 @@ pub(super) async fn identity(
     home: &Path,
     profile: Option<&str>,
 ) -> Result<WorkspaceIdentity, AttachError> {
+    read_identity(server, home, profile, false).await
+}
+
+async fn read_identity(
+    server: &WorkspaceSession,
+    home: &Path,
+    profile: Option<&str>,
+    isolated: bool,
+) -> Result<WorkspaceIdentity, AttachError> {
     let account = rpc(server, "account/read", json!({"refreshToken": false}))
         .await
-        .map_err(AttachError::Retry)?;
+        .map_err(|error| {
+            if requires_sign_in(&error) {
+                AttachError::AuthenticationRequired
+            } else {
+                AttachError::Retry(error)
+            }
+        })?;
     if account.pointer("/account/type").and_then(Value::as_str) != Some("chatgpt") {
-        return Err(AttachError::Blocked(
-            "Sign in to the official Codex application with ChatGPT first.".into(),
-        ));
+        return Err(AttachError::AuthenticationRequired);
     }
     let sessions = rpc(server, "accountSession/list", json!({}))
         .await
@@ -1738,11 +1880,21 @@ pub(super) async fn identity(
         .ok_or_else(|| {
             AttachError::Blocked("Cannot verify the selected ChatGPT workspace.".into())
         })?;
+    let user = session["userId"].as_str().filter(|id| !id.is_empty());
+    // Managed OAuth can replace the login session ID. An isolated profile can
+    // resume only for the same verified user, workspace and Codex home.
+    let owner_login = if isolated {
+        user.ok_or_else(|| {
+            AttachError::Blocked("Codex did not verify the isolated profile's user.".into())
+        })?
+    } else {
+        active
+    };
     let owner = format!(
         "{:x}",
         Sha256::digest(
             serde_json::to_vec(&json!([
-                active,
+                owner_login,
                 session["userId"],
                 workspace,
                 home,
@@ -1752,7 +1904,7 @@ pub(super) async fn identity(
             .map_err(|error| AttachError::Blocked(error.to_string()))?
         )
     );
-    let user = session["userId"].as_str().unwrap_or(active);
+    let user = user.unwrap_or(active);
     let workspace_name = session["workspaces"]
         .as_array()
         .into_iter()
@@ -1811,6 +1963,9 @@ pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
         .into_iter()
         .map(str::to_owned),
     );
+    if launch.auth_profile.is_some() {
+        args.extend(["-c".into(), "cli_auth_credentials_store=\"keyring\"".into()]);
+    }
     Ok(shell_words::join(args))
 }
 
@@ -1955,6 +2110,8 @@ mod tests {
                     bin: None,
                     args: None,
                     preferences: None,
+                    account_homes: None,
+                    auth_profile: None,
                 },
                 publish,
                 events,
@@ -2018,6 +2175,7 @@ mod tests {
                         next_recovery_at: None,
                         recovery_attempts: 0,
                         context: Some("original owner".into()),
+                        auth_profile: None,
                         state: JobState::Pending,
                         detail: String::new(),
                     },
@@ -2114,7 +2272,13 @@ mod tests {
             .await
             .unwrap();
         resumed
-            .save_queue_approval(vec![ids[2].clone()], Vec::new(), "original owner".into())
+            .save_queue_approval(
+                vec![ids[2].clone()],
+                Vec::new(),
+                "original owner".into(),
+                None,
+                true,
+            )
             .unwrap();
         resumed.advance_queue().await.unwrap();
         assert_eq!(
@@ -2126,13 +2290,27 @@ mod tests {
             .review_queue_approval(&ids[2], "new owner")
             .await
             .unwrap();
+        let profile = uuid::Uuid::new_v4();
         resumed
-            .save_queue_approval(vec![ids[2].clone()], Vec::new(), "new owner".into())
+            .save_queue_approval(
+                vec![ids[2].clone()],
+                Vec::new(),
+                "new owner".into(),
+                Some(profile),
+                false,
+            )
             .unwrap();
         drop(resumed);
         let (mut resumed, _) = fixture_controller(root.join("private"));
+        assert!(!resumed.queue.enabled);
+        assert_eq!(resumed.queue.items[2].auth_profile, Some(profile));
+        resumed
+            .apply(RunCommand::QueueEnabled(true, resumed.launch.clone()))
+            .await
+            .unwrap();
         resumed.advance_queue().await.unwrap();
         let continued = resumed.run().unwrap();
+        assert_eq!(continued.auth_profile, Some(profile));
         assert_eq!(continued.id, original.id);
         assert_eq!(continued.worktree, original.worktree);
         assert_eq!(continued.spec, original.spec);
@@ -2345,6 +2523,8 @@ mod tests {
             bin: None,
             args: Some(args.to_owned()),
             preferences: None,
+            account_homes: None,
+            auth_profile: None,
         };
         assert!(scoped_arguments(&launch("--profile work")).is_ok());
         assert!(scoped_arguments(&launch("--profile work -c sandbox_mode=full-access")).is_err());

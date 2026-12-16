@@ -504,6 +504,9 @@ async fn analysis_turns(
     preference.await.map_err(|error| match error {
         AttachError::Blocked(message) | AttachError::Retry(message) => message,
         AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
+        AttachError::AuthenticationRequired => {
+            "Sign in to the authorized Codex profile before resuming recovery analysis.".into()
+        }
     })?;
     let root = snapshot.repository.clone();
     let files = tokio::task::spawn_blocking(move || repository_context(&root))

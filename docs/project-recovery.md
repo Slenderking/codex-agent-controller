@@ -58,6 +58,8 @@ The scanner caps files, response sizes, depth and archive expansion. ZIP extract
 
 Open **Settings → Accounts & Workspaces** to inspect the active Codex login, its available workspaces, and remembered account profiles. The controller keeps workspace preferences and project execution permissions as local metadata. Codex manages its own sign-in and credentials through the official browser flow. The installed Windows app-server reported one managed login with two eligible workspaces and saved-account switching disabled. The controller only offers saved-session switching when the app-server explicitly supports it. [Codex authentication](https://learn.chatgpt.com/docs/auth) · [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server)
 
+See [Codex authentication and unattended execution on Windows](codex-authentication.md) for the saved-session API limitation and the independent-home option.
+
 Pause active work before changing accounts, switching workspaces or editing execution permissions. A disabled workspace cannot run autonomous objectives. A restricted project runs only when the authenticated account and workspace are on its allowlist and the queue approval still applies. These controls also apply when resuming an existing run. Usage is fetched independently from Codex for the verified active workspace and is timestamped. An inactive account shows no live usage.
 
 Select an enabled workspace before choosing its preferred model. The controller checks the effective workspace and its model catalog before starting or resuming a goal. It uses the workspace preference when eligible, followed by the eligible configured model, the catalog default or another listed model. A rejected model is skipped on subsequent attempts for that goal.

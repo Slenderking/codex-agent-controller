@@ -34,6 +34,8 @@ pub(crate) struct ProjectJob {
     pub(crate) recovery_attempts: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_profile: Option<uuid::Uuid>,
     pub state: JobState,
     pub detail: String,
 }

@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, State};
 
 use super::{
-    account_server, check_shared_account, launch, preferences_path, save_account_preferences,
-    ControllerState,
+    account_server, check_shared_account, execution_launch, preferences_path,
+    save_account_preferences, ControllerState,
 };
 use crate::backend::app_server::WorkspaceSession;
 use crate::shared::controller_core::{model_catalog, queue_identity, rpc, scoped_usage};
@@ -35,6 +35,9 @@ pub(crate) enum AccountEdit {
     Project {
         project: PathBuf,
         allowed: Option<Vec<ProjectContext>>,
+    },
+    SelectProfile {
+        profile: Option<uuid::Uuid>,
     },
 }
 
@@ -97,8 +100,19 @@ pub(crate) async fn controller_accounts(
 ) -> Result<Value, String> {
     let _guard = controller.gate.lock().await;
     let path = preferences_path(&state);
-    let launch = launch(&state).await;
+    let mut launch = execution_launch(&state).await?;
     let mut prefs = read_preferences(&path)?;
+    if let Some(AccountEdit::SelectProfile { profile }) = &edit {
+        if controller.profile_login.lock().await.is_some() {
+            return Err(
+                "Finish or cancel the pending Codex sign-in before selecting another profile."
+                    .into(),
+            );
+        }
+        launch.auth_profile = *profile;
+        launch.home()?;
+        prefs.execution_profile = *profile;
+    }
     let project_paths = projects(&state, &controller).await;
     let mut usage = None;
     let mut model_ids = Vec::new();
@@ -162,6 +176,15 @@ pub(crate) async fn controller_accounts(
                         .workspaces
                         .entry(current.workspace.clone())
                         .or_default();
+                    if let Some(profile) = launch.auth_profile {
+                        prefs.profile_labels.insert(
+                            profile,
+                            prefs.accounts[&current.user]
+                                .email
+                                .clone()
+                                .unwrap_or_else(|| "ChatGPT profile".into()),
+                        );
+                    }
                     live = list;
                     scope = Some(current);
                 }
@@ -170,8 +193,11 @@ pub(crate) async fn controller_accounts(
         server.close_owned().await;
     }
     if let Some(edit) = edit {
-        check_shared_account(&app)?;
+        if !matches!(&edit, AccountEdit::SelectProfile { .. }) {
+            check_shared_account(&app)?;
+        }
         match edit {
+            AccountEdit::SelectProfile { .. } => {}
             AccountEdit::WorkspaceEnabled {
                 user,
                 workspace,
@@ -251,9 +277,7 @@ pub(crate) async fn controller_accounts(
             }
         }
     }
-    if scope.is_some() || !prefs.accounts.is_empty() || !prefs.project_contexts.is_empty() {
-        save_account_preferences(&path, &prefs)?;
-    }
+    save_account_preferences(&path, &prefs)?;
     let saved_switch = live["supportsChatgptAccountSwitching"].as_bool();
     let accounts: Vec<_> = prefs
         .accounts
@@ -292,9 +316,16 @@ pub(crate) async fn controller_accounts(
             "path":crate::utils::normalize_windows_namespace_path(&path.to_string_lossy())})
         })
         .collect();
+    let mut profiles = super::profiles::local_profiles(&launch);
+    profiles.sort_unstable();
+    let profiles: Vec<_> = profiles.iter().map(|id| {
+        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8]))})
+    }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
-        "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage}),
+        "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
+        "executionProfile":prefs.execution_profile,"profiles":profiles,
+        "profileLoginPending":controller.profile_login.lock().await.is_some()}),
     )
 }
 

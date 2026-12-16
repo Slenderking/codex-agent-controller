@@ -29,6 +29,10 @@ export function getControllerAccounts(edit?: AccountEdit) {
   return invoke<AccountsView>("controller_accounts", { edit });
 }
 
+export function manageControllerProfileLogin(action: "add" | "signIn" | "cancel") {
+  return invoke<void>("controller_profile_login", { action });
+}
+
 export function getIntegrations(workspaceId: string) {
   return invoke<IntegrationDiscovery>("controller_integrations", { workspaceId });
 }
@@ -37,8 +41,8 @@ export function getProjectQueueScope() {
   return invoke<{ authorization: string; label: string }>("controller_queue_scope");
 }
 
-export function approveProjectQueue(jobIds: string[], authorization: string) {
-  return invoke<void>("controller_approve_project_queue", { jobIds, authorization });
+export function approveProjectQueue(jobIds: string[], authorization: string, start = true) {
+  return invoke<void>("controller_approve_project_queue", { jobIds, authorization, start });
 }
 
 export function recordIndependentCheck(jobId: string, review: string, confirmed: boolean) {

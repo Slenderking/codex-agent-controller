@@ -9,13 +9,17 @@ vi.mock("@services/tauri", () => ({
   getControllerAccounts: vi.fn(),
   listWorkspaces: vi.fn().mockResolvedValue([]),
 }));
-vi.mock("@services/events", () => ({ subscribeAppServerEvents: vi.fn(() => () => {}) }));
+vi.mock("@services/events", () => ({
+  subscribeAppServerEvents: vi.fn(() => () => {}),
+  subscribeControllerProfileLogin: vi.fn(() => () => {}),
+}));
 afterEach(cleanup);
 
 it("keeps a remembered profile distinct from the active session and saves exact project scopes", async () => {
   const project = "C:\\Projects\\fixture";
   const view: AccountsView = {
     status: "Signed in", supportsSavedSwitch: false, membershipVerified: true, models: ["eligible-model"],
+    executionProfile: null, profiles: [], profileLoginPending: false,
     usage: { workspace: "business", checkedAt: Math.floor(Date.now() / 1000),
       ordinaryUsageAllowed: true, primary: { usedPercent: 23, windowDurationMins: 300 }, secondary: null },
     projects: [{ path: project, name: "Fixture", allowed: null }],
@@ -37,7 +41,7 @@ it("keeps a remembered profile distinct from the active session and saves exact 
 
   expect(await screen.findByText(/77% remaining/)).toBeTruthy();
   const remembered = screen.getByRole("region", { name: "remembered@example.invalid" });
-  expect(within(remembered).getByText(/sign-in required/)).toBeTruthy();
+  expect(within(remembered).getByText(/authentication unverified here/)).toBeTruthy();
   expect(within(remembered).queryByRole("button", { name: /Switch/ })).toBeNull();
   fireEvent.change(screen.getByLabelText("Project"), { target: { value: project } });
   fireEvent.click(screen.getByLabelText(/Restrict execution/));

@@ -15,6 +15,7 @@ const phaseLabels: Record<RunPhase, string> = {
   preparing: "Preparing",
   running: "Running",
   waitingForUsage: "Waiting for usage",
+  waitingForAuthentication: "Waiting for sign-in",
   reconnecting: "Reconnecting",
   verifying: "Verifying",
   paused: "Paused",

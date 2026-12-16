@@ -42,6 +42,6 @@ it("approves selected saved projects in one request for the displayed workspace"
   projects.forEach((project) => fireEvent.click(project));
   fireEvent.click(screen.getByRole("button", { name: "Approve selected and run" }));
 
-  await waitFor(() => expect(approveProjectQueue).toHaveBeenCalledWith(["one", "two"], "scope"));
+  await waitFor(() => expect(approveProjectQueue).toHaveBeenCalledWith(["one", "two"], "scope", true));
   expect(approveProjectQueue).toHaveBeenCalledTimes(1);
 });

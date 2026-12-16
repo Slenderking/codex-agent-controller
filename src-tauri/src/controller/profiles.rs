@@ -1,0 +1,196 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_opener::OpenerExt;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use super::{
+    account_server_with_events, check_shared_account, execution_launch, preferences_path,
+    save_account_preferences, ControllerState,
+};
+use crate::backend::app_server::WorkspaceSession;
+use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
+use crate::shared::controller_core::{rpc, Launch};
+use crate::shared::controller_store::read_preferences;
+use crate::shared::controller_store::RunPhase;
+use crate::state::AppState;
+
+pub(super) struct ProfileLogin {
+    id: String,
+    server: Arc<WorkspaceSession>,
+}
+
+#[derive(Clone)]
+struct LoginEvents(watch::Sender<Option<(String, bool)>>);
+
+impl EventSink for LoginEvents {
+    fn emit_app_server_event(&self, event: AppServerEvent) {
+        let value = event.message;
+        if value["method"] == "account/login/completed" {
+            if let Some(id) = value
+                .pointer("/params/loginId")
+                .and_then(serde_json::Value::as_str)
+            {
+                self.0.send_replace(Some((
+                    id.into(),
+                    value
+                        .pointer("/params/success")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                )));
+            }
+        }
+    }
+
+    fn emit_terminal_output(&self, _: TerminalOutput) {}
+    fn emit_terminal_exit(&self, _: TerminalExit) {}
+}
+
+#[tauri::command]
+pub(crate) async fn controller_profile_login(
+    app: AppHandle,
+    action: String,
+    state: State<'_, AppState>,
+    controller: State<'_, ControllerState>,
+) -> Result<(), String> {
+    let _guard = controller.gate.lock().await;
+    let mut pending = controller.profile_login.lock().await;
+    if action == "cancel" {
+        if let Some(login) = pending.take() {
+            end_login(login, true).await;
+        }
+        return Ok(());
+    }
+    if pending.is_some() {
+        return Err("Finish or cancel the pending Codex sign-in first.".into());
+    }
+    let path = preferences_path(&state);
+    let mut prefs = read_preferences(&path)?;
+    let mut launch = execution_launch(&state).await?;
+    let restoring = action == "signIn"
+        && controller.handle.as_ref().is_ok_and(|handle| {
+            handle.state().is_some_and(|run| {
+                run.phase == RunPhase::WaitingForAuthentication
+                    && run.auth_profile == launch.auth_profile
+            })
+        });
+    if !restoring {
+        check_shared_account(&app)?;
+    }
+    if action == "add" {
+        let id = Uuid::new_v4();
+        let root = launch.account_root()?;
+        std::fs::create_dir_all(root).map_err(|_| "Cannot open private account storage.")?;
+        let home = root.join(id.to_string());
+        std::fs::create_dir(&home).map_err(|_| "Cannot create the isolated Codex profile.")?;
+        std::fs::write(
+            home.join("config.toml"),
+            "cli_auth_credentials_store = \"keyring\"\n",
+        )
+        .map_err(|_| "Cannot configure secure Codex credential storage.")?;
+        launch.auth_profile = Some(id);
+    } else if action != "signIn" {
+        return Err("Choose an account sign-in action.".into());
+    }
+    let (events, mut completion) = watch::channel(None);
+    let server = account_server_with_events(&state, &launch, LoginEvents(events)).await?;
+    let start = async {
+        if launch.auth_profile.is_some() {
+            let config = rpc(&server, "config/read", json!({"includeLayers":false})).await?;
+            if config
+                .pointer("/config/cli_auth_credentials_store")
+                .and_then(serde_json::Value::as_str)
+                != Some("keyring")
+            {
+                return Err(
+                    "Codex did not confirm secure credential storage for this profile.".into(),
+                );
+            }
+        }
+        let response = rpc(&server, "account/login/start", json!({"type":"chatgpt"})).await?;
+        let id = response["loginId"]
+            .as_str()
+            .ok_or("Codex did not return a sign-in identifier.")?;
+        let url = response["authUrl"]
+            .as_str()
+            .ok_or("Codex did not return a sign-in link.")?;
+        let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Codex sign-in link.")?;
+        if parsed.scheme() != "https"
+            || !matches!(parsed.host_str(), Some("auth.openai.com" | "chatgpt.com"))
+        {
+            return Err("Codex returned a sign-in link outside the supported OpenAI hosts.".into());
+        }
+        prefs.execution_profile = launch.auth_profile;
+        save_account_preferences(&path, &prefs)?;
+        app.opener()
+            .open_url(url, None::<&str>)
+            .map_err(|_| "Cannot open the official Codex sign-in.")?;
+        Ok::<_, String>(id.to_owned())
+    }
+    .await;
+    let id = match start {
+        Ok(id) => id,
+        Err(error) => {
+            server.close_owned().await;
+            return Err(error);
+        }
+    };
+    *pending = Some(ProfileLogin {
+        id: id.clone(),
+        server,
+    });
+    let pending = Arc::clone(&controller.profile_login);
+    tauri::async_runtime::spawn(async move {
+        let result = tokio::time::timeout(Duration::from_secs(600), async {
+            loop {
+                if let Some((_, success)) = completion
+                    .borrow_and_update()
+                    .as_ref()
+                    .filter(|(candidate, _)| candidate == &id)
+                {
+                    return *success;
+                }
+                if completion.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await;
+        let mut pending = pending.lock().await;
+        if pending.as_ref().is_some_and(|login| login.id == id) {
+            if let Some(login) = pending.take() {
+                end_login(login, result.is_err()).await;
+            }
+            let _ = app.emit("controller-profile-login", result.unwrap_or(false));
+        }
+    });
+    Ok(())
+}
+
+async fn end_login(login: ProfileLogin, cancel: bool) {
+    if cancel {
+        let _ = rpc(
+            &login.server,
+            "account/login/cancel",
+            json!({"loginId":login.id}),
+        )
+        .await;
+    }
+    login.server.close_owned().await;
+}
+
+pub(super) fn local_profiles(launch: &Launch) -> Vec<Uuid> {
+    launch
+        .account_root()
+        .ok()
+        .and_then(|root| std::fs::read_dir(root).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| Uuid::parse_str(&entry.file_name().to_string_lossy()).ok())
+        .collect()
+}

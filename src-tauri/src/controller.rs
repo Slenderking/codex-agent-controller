@@ -7,11 +7,10 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::backend::app_server::{spawn_workspace_session, WorkspaceSession};
-use crate::codex::home::resolve_default_codex_home;
+use crate::backend::app_server::WorkspaceSession;
+use crate::backend::events::EventSink;
 use crate::shared::controller_core::{
-    queue_identity, queue_owner, rpc, scoped_arguments,
-    ControllerHandle, Launch, RunCommand,
+    queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
 };
 use crate::shared::controller_store::{
     read_preferences, replace, ControllerPreferences, ProjectContext, RunIntent, RunRecord, RunSpec,
@@ -26,6 +25,7 @@ use crate::state::AppState;
 use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 pub(crate) mod accounts;
+pub(crate) mod profiles;
 
 pub(crate) struct ControllerState {
     handle: Result<ControllerHandle, String>,
@@ -36,6 +36,7 @@ pub(crate) struct ControllerState {
     provider_edit: tokio::sync::Mutex<()>,
     grouped: tokio::sync::Mutex<Option<(String, Vec<ProjectGroup>)>>,
     batch_epoch: AtomicU64,
+    profile_login: std::sync::Arc<tokio::sync::Mutex<Option<profiles::ProfileLogin>>>,
 }
 
 impl ControllerState {
@@ -105,6 +106,7 @@ pub(crate) fn setup(app: &AppHandle) {
         provider_edit: tokio::sync::Mutex::new(()),
         grouped: tokio::sync::Mutex::new(None),
         batch_epoch: AtomicU64::new(0),
+        profile_login: Default::default(),
     });
 }
 
@@ -324,7 +326,7 @@ pub(crate) async fn controller_recover_groups(
             let source_revision = group.snapshots.first().and_then(|item| item.asset.revision.clone()).unwrap_or_else(|| snapshot.revision.clone());
             handle.command(RunCommand::Enqueue(ProjectJob {
                 id: uuid::Uuid::new_v4().to_string(), repo: snapshot.repository.clone(), base: snapshot.revision.clone(),
-                spec, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()),
+                spec, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()), auth_profile: None,
                 state: JobState::Pending, detail: detail.clone(), recovery: Some(RecoveryInput { group, snapshot }),
                 recovery_plan: None, next_recovery_at: None, recovery_attempts: 0,
             }, launch.clone())).await?;
@@ -725,6 +727,7 @@ pub(crate) async fn controller_enqueue_project(
                 next_recovery_at: None,
                 recovery_attempts: 0,
                 context: Some(owner),
+                auth_profile: None,
                 state: JobState::Pending,
                 detail: "Waiting for the project queue.".into(),
             },
@@ -764,10 +767,8 @@ pub(crate) async fn controller_queue_action(
 }
 
 #[tauri::command]
-pub(crate) async fn controller_queue_scope(
-    state: State<'_, AppState>,
-) -> Result<Value, String> {
-    let launch = launch(&state).await;
+pub(crate) async fn controller_queue_scope(state: State<'_, AppState>) -> Result<Value, String> {
+    let launch = execution_launch(&state).await?;
     let server = account_server(&state, &launch).await?;
     let scope = queue_identity(&server, &launch).await;
     server.close_owned().await;
@@ -779,12 +780,13 @@ pub(crate) async fn controller_queue_scope(
 pub(crate) async fn controller_approve_project_queue(
     job_ids: Vec<String>,
     authorization: String,
+    start: Option<bool>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
     let _guard = controller.gate.lock().await;
     let handle = controller.handle.as_ref().map_err(Clone::clone)?;
-    let launch = launch(&state).await;
+    let launch = execution_launch(&state).await?;
     let server = account_server(&state, &launch).await?;
     let result = handle
         .command(RunCommand::ApproveQueue(
@@ -792,6 +794,7 @@ pub(crate) async fn controller_approve_project_queue(
             authorization,
             server.clone(),
             launch,
+            start.unwrap_or(true),
         ))
         .await;
     server.close_owned().await;
@@ -824,6 +827,8 @@ async fn launch(state: &AppState) -> Launch {
         bin: settings.codex_bin.clone(),
         args: settings.codex_args.clone(),
         preferences: Some(preferences_path(state)),
+        account_homes: state.account_homes.clone(),
+        auth_profile: None,
     }
 }
 
@@ -833,27 +838,44 @@ fn preferences_path(state: &AppState) -> PathBuf {
         .with_file_name("controller-workspace-preferences.json")
 }
 
-async fn account_server(state: &AppState, launch: &Launch) -> Result<std::sync::Arc<WorkspaceSession>, String> {
-    let path = state.settings_path.parent().ok_or("Cannot find private app storage.")?;
+async fn execution_launch(state: &AppState) -> Result<Launch, String> {
+    let mut launch = launch(state).await;
+    launch.auth_profile = read_preferences(&preferences_path(state))?.execution_profile;
+    Ok(launch)
+}
+
+async fn account_server(
+    state: &AppState,
+    launch: &Launch,
+) -> Result<std::sync::Arc<WorkspaceSession>, String> {
+    account_server_with_events(state, launch, SilentEvents).await
+}
+
+async fn account_server_with_events<E: EventSink>(
+    state: &AppState,
+    launch: &Launch,
+    events: E,
+) -> Result<std::sync::Arc<WorkspaceSession>, String> {
+    let path = state
+        .settings_path
+        .parent()
+        .ok_or("Cannot find private app storage.")?;
     std::fs::create_dir_all(path).map_err(|_| "Cannot open private app storage.")?;
     let path = crate::utils::normalize_windows_namespace_path(&path.to_string_lossy());
-    let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
-    spawn_workspace_session(
-        WorkspaceEntry {
-            id: "controller-accounts".into(),
-            name: "Accounts & Workspaces".into(),
-            path,
-            parent_id: None,
-            kind: WorkspaceKind::Main,
-            settings: Default::default(),
-            worktree: None,
-        },
-        launch.bin.clone(),
-        Some(scoped_arguments(launch)?),
-        Some(home),
-        env!("CARGO_PKG_VERSION").into(),
-        SilentEvents,
-    ).await
+    launch
+        .spawn(
+            WorkspaceEntry {
+                id: "controller-accounts".into(),
+                name: "Accounts & Workspaces".into(),
+                path,
+                parent_id: None,
+                kind: WorkspaceKind::Main,
+                settings: Default::default(),
+                worktree: None,
+            },
+            events,
+        )
+        .await
 }
 
 fn save_account_preferences(path: &std::path::Path, prefs: &ControllerPreferences) -> Result<(), String> {
@@ -931,7 +953,11 @@ pub(crate) async fn controller_start(
         .handle
         .as_ref()
         .map_err(Clone::clone)?
-        .command(RunCommand::Start(workspace, spec, launch(&state).await))
+        .command(RunCommand::Start(
+            workspace,
+            spec,
+            execution_launch(&state).await?,
+        ))
         .await
 }
 
@@ -1046,13 +1072,20 @@ pub(crate) async fn controller_switch_workspace(
     let _guard = controller.gate.lock().await;
     check_shared_account(&app)?;
     let prefs = read_preferences(&preferences_path(&state))?;
-    let launch = launch(&state).await;
+    let launch = if workspace_id.is_some() {
+        launch(&state).await
+    } else {
+        execution_launch(&state).await?
+    };
     let server = account_server(&state, &launch).await?;
     let shared = workspace_id.as_ref().and_then(|id| state.sessions.try_lock().ok()?.get(id).cloned());
     let result = async {
         let current = queue_identity(&server, &launch).await?;
-        if let Some(shared) = shared {
-            if queue_identity(&shared, &launch).await.is_ok_and(|scope| scope.owner == current.owner) {
+        if let Some(shared) = shared.filter(|_| launch.auth_profile.is_none()) {
+            if queue_identity(&shared, &launch)
+                .await
+                .is_ok_and(|scope| scope.owner == current.owner)
+            {
                 return accounts::switch_scope(&shared, &prefs, &session_id, &account_id).await;
             }
         }
