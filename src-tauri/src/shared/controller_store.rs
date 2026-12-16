@@ -12,6 +12,8 @@ pub(crate) struct WorkspacePreferences {
     pub preferred_workspace: Option<String>,
     pub models: BTreeMap<String, String>,
     #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
     pub workspaces: BTreeMap<String, RememberedWorkspace>,
@@ -47,19 +49,26 @@ pub(crate) struct ControllerPreferences {
 }
 
 impl ControllerPreferences {
+    pub(crate) fn disabled_context(&self, user: &str, workspace: &str) -> Option<&'static str> {
+        let account = self.accounts.get(user)?;
+        if account.disabled {
+            return Some("This account is disabled in Accounts & Workspaces.");
+        }
+        account
+            .workspaces
+            .get(workspace)
+            .filter(|workspace| workspace.disabled)
+            .map(|_| "This workspace is disabled in Accounts & Workspaces.")
+    }
+
     pub(crate) fn check_access(
         &self,
         user: &str,
         workspace: &str,
         repo: &Path,
     ) -> Result<(), String> {
-        if self
-            .accounts
-            .get(user)
-            .and_then(|account| account.workspaces.get(workspace))
-            .is_some_and(|workspace| workspace.disabled)
-        {
-            return Err("This workspace is disabled in Accounts & Workspaces.".into());
+        if let Some(reason) = self.disabled_context(user, workspace) {
+            return Err(reason.into());
         }
         if self.project_contexts.get(repo).is_some_and(|allowed| {
             !allowed
@@ -117,6 +126,20 @@ fn legacy_preferences_and_explicit_project_permissions_are_preserved() {
     let saved = serde_json::to_string(&prefs).unwrap();
     let mut restored: ControllerPreferences = serde_json::from_str(&saved).unwrap();
     assert!(restored.check_access("user", "business", &repo).is_err());
+    restored
+        .accounts
+        .get_mut("user")
+        .unwrap()
+        .workspaces
+        .get_mut("business")
+        .unwrap()
+        .disabled = false;
+    restored.accounts.get_mut("user").unwrap().disabled = true;
+    let saved = serde_json::to_string(&restored).unwrap();
+    let mut restored: ControllerPreferences = serde_json::from_str(&saved).unwrap();
+    assert!(restored.check_access("user", "business", &repo).is_err());
+    restored.accounts.get_mut("user").unwrap().disabled = false;
+    assert!(restored.check_access("user", "business", &repo).is_ok());
     restored.project_contexts.insert(repo.clone(), Vec::new());
     assert!(restored.check_access("user", "personal", &repo).is_err());
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { getControllerAccounts, listWorkspaces } from "@services/tauri";
 import { AccountsPage } from "./AccountsPage";
@@ -24,12 +24,12 @@ it("keeps a remembered profile distinct from the active session and saves exact 
       ordinaryUsageAllowed: true, primary: { usedPercent: 23, windowDurationMins: 300 }, secondary: null },
     projects: [{ path: project, name: "Fixture", allowed: null }],
     accounts: [{
-      id: "active", email: "active@example.invalid", active: true, sessionId: "session",
+      id: "active", email: "active@example.invalid", enabled: true, active: true, sessionId: "session",
       preferredWorkspace: null,
       workspaces: [{ id: "business", name: "Business", kind: "workspace", enabled: true,
         access: true, model: null, active: true }],
     }, {
-      id: "remembered", email: "remembered@example.invalid", active: false, sessionId: null,
+      id: "remembered", email: "remembered@example.invalid", enabled: true, active: false, sessionId: null,
       preferredWorkspace: "personal",
       workspaces: [{ id: "personal", name: null, kind: "personal", enabled: true,
         access: null, model: "saved-model", active: false }],
@@ -43,6 +43,13 @@ it("keeps a remembered profile distinct from the active session and saves exact 
   const remembered = screen.getByRole("region", { name: "remembered@example.invalid" });
   expect(within(remembered).getByText(/authentication unverified here/)).toBeTruthy();
   expect(within(remembered).queryByRole("button", { name: /Switch/ })).toBeNull();
+  const enableAccount = within(remembered).getByRole<HTMLInputElement>("checkbox", { name: /Enable account/ });
+  expect(enableAccount.checked).toBe(true);
+  fireEvent.click(enableAccount);
+  expect(getControllerAccounts).toHaveBeenLastCalledWith({
+    action: "accountEnabled", user: "remembered", enabled: false,
+  });
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Refresh accounts and usage" }).disabled).toBe(false));
   fireEvent.change(screen.getByLabelText("Project"), { target: { value: project } });
   fireEvent.click(screen.getByLabelText(/Restrict execution/));
   fireEvent.click(screen.getByLabelText("active@example.invalid · Business"));
