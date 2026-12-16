@@ -1,5 +1,6 @@
 import { SettingsCodexSection } from "./SettingsCodexSection";
 import { IntegrationsPage } from "@/features/controller/IntegrationsPage";
+import { AccountsPage } from "@/features/controller/AccountsPage";
 import { SettingsComposerSection } from "./SettingsComposerSection";
 import { SettingsDictationSection } from "./SettingsDictationSection";
 import { SettingsDisplaySection } from "./SettingsDisplaySection";
@@ -32,6 +33,9 @@ export function SettingsSectionContainers({
   }
   if (activeSection === "integrations") {
     return <IntegrationsPage />;
+  }
+  if (activeSection === "accounts") {
+    return <AccountsPage />;
   }
   if (activeSection === "display") {
     return <SettingsDisplaySection {...orchestration.displaySectionProps} />;

@@ -286,8 +286,8 @@ pub fn run() {
             controller::controller_control,
             #[cfg(desktop)]
             controller::controller_environment,
-            controller::controller_workspace_preferences,
             controller::controller_queue_scope,
+            controller::accounts::controller_accounts,
             controller::controller_approve_project_queue,
             controller::controller_record_independent_check,
             #[cfg(desktop)]

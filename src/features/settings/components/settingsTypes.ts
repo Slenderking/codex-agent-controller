@@ -3,6 +3,7 @@ import type { OpenAppTarget } from "@/types";
 export const SETTINGS_SECTION_IDS = [
   "projects",
   "environments",
+  "accounts",
   "integrations",
   "display",
   "about",

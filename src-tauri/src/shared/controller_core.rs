@@ -590,7 +590,8 @@ impl Controller {
             );
         }
         self.reconcile_queue()?;
-        if queue_owner(server, &launch).await? != owner {
+        let scope = queue_identity(server, &launch).await?;
+        if scope.owner != owner {
             return Err(
                 "The authenticated account or workspace changed. Review it before approving."
                     .into(),
@@ -603,7 +604,13 @@ impl Controller {
             if !selected.insert(id.clone()) {
                 continue;
             }
-            match self.review_queue_approval(&id, &owner).await {
+            let result = async {
+                let job = self.reviewable_job(&id)?;
+                let repo = job.repo.canonicalize().map_err(|_| "The project repository is unavailable.")?;
+                check_project_context(&launch, &scope, &repo)?;
+                self.review_queue_approval(&id, &owner).await
+            }.await;
+            match result {
                 Ok(()) => approved.push(id),
                 Err(reason) => declined.push((id, reason)),
             }
@@ -1078,8 +1085,8 @@ impl Controller {
         .await
         .map_err(AttachError::Retry)?;
         self.server = Some(server.clone());
-        let (owner, capacity) =
-            identity_and_capacity(&server, &home, self.launch.args.as_deref()).await?;
+        let scope = identity(&server, &home, self.launch.args.as_deref()).await?;
+        let owner = scope.owner.clone();
         if run
             .owner
             .as_ref()
@@ -1091,6 +1098,9 @@ impl Controller {
             self.save(|run| run.owner = Some(owner))
                 .map_err(AttachError::Blocked)?;
         }
+        check_project_context(&self.launch, &scope, &run.repo).map_err(AttachError::Blocked)?;
+        let capacity = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?
+            .is_some_and(|usage| usage["ordinaryUsageAllowed"].as_bool() == Some(true));
         if !capacity {
             self.wait_for_usage().await.map_err(AttachError::Blocked)?;
             return Ok(());
@@ -1127,6 +1137,9 @@ impl Controller {
             .collect();
         params["config"] = json!({"mcp_servers": disabled_servers});
         let current = identity(&server, &home, self.launch.args.as_deref()).await?;
+        if current.owner != scope.owner {
+            return Err(AttachError::ScopeChanged);
+        }
         let preferred = preferred_model(&self.launch, &current)?;
         let model = apply_eligible_model(
             &server,
@@ -1636,9 +1649,21 @@ pub(crate) async fn queue_identity(
 pub(crate) struct WorkspaceIdentity {
     pub owner: String,
     pub label: String,
-    login: String,
-    user: String,
-    workspace: String,
+    pub login: String,
+    pub user: String,
+    pub workspace: String,
+}
+
+pub(crate) async fn scoped_usage(server: &WorkspaceSession, scope: &WorkspaceIdentity) -> Result<Option<Value>, String> {
+    let usage = rpc(server, "account/rateLimits/read", Value::Null).await?;
+    Ok((usage["accountId"].as_str() == Some(&scope.workspace)).then_some(usage))
+}
+
+pub(crate) fn check_project_context(launch: &Launch, scope: &WorkspaceIdentity, repo: &Path) -> Result<(), String> {
+    if let Some(path) = launch.preferences.as_deref() {
+        super::controller_store::read_preferences(path)?.check_access(&scope.user, &scope.workspace, repo)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn model_catalog(server: &WorkspaceSession) -> Result<Value, String> {
@@ -1667,7 +1692,7 @@ pub(super) fn preferred_model(
     };
     let preferences =
         super::controller_store::read_preferences(path).map_err(AttachError::Blocked)?;
-    let Some(account) = preferences.get(&identity.user) else {
+    let Some(account) = preferences.accounts.get(&identity.user) else {
         return Ok(None);
     };
     if account
@@ -1675,7 +1700,7 @@ pub(super) fn preferred_model(
         .as_ref()
         .is_some_and(|id| id != &identity.workspace)
     {
-        return Err(AttachError::Blocked("Select your preferred ChatGPT workspace in Integrations before running this objective.".into()));
+        return Err(AttachError::Blocked("Select your preferred ChatGPT workspace in Accounts & Workspaces before running this objective.".into()));
     }
     Ok(account.models.get(&identity.workspace).cloned())
 }

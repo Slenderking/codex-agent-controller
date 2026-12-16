@@ -11,7 +11,7 @@ use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOu
 use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 use super::controller_core::{
-    apply_eligible_model, confirm_mcp_scope, confirm_model, identity, identity_and_capacity,
+    apply_eligible_model, check_project_context, confirm_mcp_scope, confirm_model, identity, identity_and_capacity,
     preferred_model, rpc, scoped_arguments, AttachError, Launch,
 };
 use super::project_catalog::{
@@ -21,7 +21,7 @@ use super::project_catalog::{
 use super::recovery_batch::SnapshotReport;
 
 #[derive(Clone)]
-struct SilentEvents;
+pub(crate) struct SilentEvents;
 
 pub(super) const USAGE_WAIT: &str = "The authorized Codex workspace is waiting for included usage.";
 pub(super) const RETRY_ANALYSIS: &str =
@@ -489,6 +489,8 @@ async fn analysis_turns(
         if current.owner != owner {
             return Err(AttachError::ScopeChanged);
         }
+        let repo = snapshot.repository.canonicalize().map_err(|_| AttachError::Blocked("The recovered repository is unavailable.".into()))?;
+        check_project_context(launch, &current, &repo).map_err(AttachError::Blocked)?;
         let preferred = preferred_model(launch, &current)?;
         apply_eligible_model(
             server,

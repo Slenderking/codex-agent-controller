@@ -45,6 +45,44 @@ export type ControllerEnvironment = {
   installedPlugins: string[] | null;
 };
 
+export type ExecutionContext = { user: string; workspace: string };
+export type AccountWorkspace = {
+  id: string;
+  name: string | null;
+  kind: "personal" | "workspace" | null;
+  enabled: boolean;
+  access: boolean | null;
+  model: string | null;
+  active: boolean;
+};
+export type AccountProfile = {
+  id: string;
+  email: string | null;
+  active: boolean;
+  sessionId: string | null;
+  preferredWorkspace: string | null;
+  workspaces: AccountWorkspace[];
+};
+export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurationMins?: number };
+export type AccountsView = {
+  status: string;
+  supportsSavedSwitch: boolean;
+  accounts: AccountProfile[];
+  projects: Array<{ name: string; path: string; allowed: ExecutionContext[] | null }>;
+  models: string[];
+  usage: {
+    workspace: string;
+    checkedAt: number;
+    ordinaryUsageAllowed: boolean | null;
+    primary: UsageWindow | null;
+    secondary: UsageWindow | null;
+  } | null;
+};
+export type AccountEdit =
+  | { action: "workspaceEnabled"; user: string; workspace: string; enabled: boolean }
+  | { action: "preference"; user: string; workspace: string; preferred: boolean; model: string | null }
+  | { action: "project"; project: string; allowed: ExecutionContext[] | null };
+
 export type IntegrationKind = "app" | "plugin" | "skill" | "mcp";
 export type RememberedIntegration = {
   key: string;
@@ -72,15 +110,6 @@ export type IntegrationInventory = {
 export type IntegrationDiscovery = {
   inventory: IntegrationInventory;
   accounts: ControllerEnvironment["accounts"];
-};
-export type WorkspacePreferences = {
-  accountId: string;
-  preferredWorkspace: string | null;
-  model: string | null;
-  models: string[];
-};
-export type WorkspacePreferenceEdit = Pick<WorkspacePreferences, "accountId" | "model"> & {
-  preferWorkspace: boolean;
 };
 export type IntegrationEdit =
   | { action: "toggle"; kind: IntegrationKind; id: string; enabled: boolean }

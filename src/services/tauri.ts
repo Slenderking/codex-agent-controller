@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ControllerEnvironment, ControllerRun, IntegrationDiscovery, IntegrationEdit,
   GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RememberedIntegration, RunSpec,
-  WorkspacePreferenceEdit, WorkspacePreferences,
+  AccountEdit, AccountsView,
 } from "@/features/controller/types";
 
 export function getControllerRun() {
@@ -21,24 +21,24 @@ export function getControllerEnvironment(workspaceId: string) {
   return invoke<ControllerEnvironment>("controller_environment", { workspaceId });
 }
 
-export function switchControllerWorkspace(workspaceId: string, sessionId: string, accountId: string) {
+export function switchControllerWorkspace(workspaceId: string | null, sessionId: string, accountId: string) {
   return invoke<void>("controller_switch_workspace", { workspaceId, sessionId, accountId });
+}
+
+export function getControllerAccounts(edit?: AccountEdit) {
+  return invoke<AccountsView>("controller_accounts", { edit });
 }
 
 export function getIntegrations(workspaceId: string) {
   return invoke<IntegrationDiscovery>("controller_integrations", { workspaceId });
 }
 
-export function getWorkspacePreferences(workspaceId: string, edit?: WorkspacePreferenceEdit) {
-  return invoke<WorkspacePreferences>("controller_workspace_preferences", { workspaceId, edit });
+export function getProjectQueueScope() {
+  return invoke<{ authorization: string; label: string }>("controller_queue_scope");
 }
 
-export function getProjectQueueScope(workspaceId: string) {
-  return invoke<{ authorization: string; label: string }>("controller_queue_scope", { workspaceId });
-}
-
-export function approveProjectQueue(workspaceId: string, jobIds: string[], authorization: string) {
-  return invoke<void>("controller_approve_project_queue", { workspaceId, jobIds, authorization });
+export function approveProjectQueue(jobIds: string[], authorization: string) {
+  return invoke<void>("controller_approve_project_queue", { jobIds, authorization });
 }
 
 export function recordIndependentCheck(jobId: string, review: string, confirmed: boolean) {

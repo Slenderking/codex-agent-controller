@@ -11,17 +11,110 @@ use super::project_queue::ProjectQueue;
 pub(crate) struct WorkspacePreferences {
     pub preferred_workspace: Option<String>,
     pub models: BTreeMap<String, String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, RememberedWorkspace>,
 }
 
-pub(crate) type ControllerPreferences = BTreeMap<String, WorkspacePreferences>;
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RememberedWorkspace {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectContext {
+    pub user: String,
+    pub workspace: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ControllerPreferences {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_contexts: BTreeMap<PathBuf, Vec<ProjectContext>>,
+    #[serde(flatten)]
+    pub accounts: BTreeMap<String, WorkspacePreferences>,
+}
+
+impl ControllerPreferences {
+    pub(crate) fn check_access(
+        &self,
+        user: &str,
+        workspace: &str,
+        repo: &Path,
+    ) -> Result<(), String> {
+        if self
+            .accounts
+            .get(user)
+            .and_then(|account| account.workspaces.get(workspace))
+            .is_some_and(|workspace| workspace.disabled)
+        {
+            return Err("This workspace is disabled in Accounts & Workspaces.".into());
+        }
+        if self.project_contexts.get(repo).is_some_and(|allowed| {
+            !allowed
+                .iter()
+                .any(|context| context.user == user && context.workspace == workspace)
+        }) {
+            return Err(
+                "This account and workspace are outside the project's execution permissions."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn read_preferences(path: &Path) -> Result<ControllerPreferences, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| "Cannot read saved workspace preferences.".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ControllerPreferences::default())
+        }
         Err(_) => Err("Cannot read saved workspace preferences.".into()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_preferences_and_explicit_project_permissions_are_preserved() {
+    let mut prefs: ControllerPreferences = serde_json::from_str(
+        r#"{"user":{"preferredWorkspace":"business","models":{"business":"model"}}}"#,
+    )
+    .unwrap();
+    let repo = PathBuf::from("project");
+    assert_eq!(prefs.accounts["user"].models["business"], "model");
+    assert!(prefs.check_access("user", "personal", &repo).is_ok());
+    prefs.project_contexts.insert(
+        repo.clone(),
+        vec![ProjectContext {
+            user: "user".into(),
+            workspace: "business".into(),
+        }],
+    );
+    assert!(prefs.check_access("other", "business", &repo).is_err());
+    assert!(prefs.check_access("user", "personal", &repo).is_err());
+    assert!(prefs.check_access("user", "business", &repo).is_ok());
+    prefs
+        .accounts
+        .get_mut("user")
+        .unwrap()
+        .workspaces
+        .entry("business".into())
+        .or_default()
+        .disabled = true;
+    let saved = serde_json::to_string(&prefs).unwrap();
+    let mut restored: ControllerPreferences = serde_json::from_str(&saved).unwrap();
+    assert!(restored.check_access("user", "business", &repo).is_err());
+    restored.project_contexts.insert(repo.clone(), Vec::new());
+    assert!(restored.check_access("user", "personal", &repo).is_err());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
