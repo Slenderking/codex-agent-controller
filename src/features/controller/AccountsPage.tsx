@@ -1,0 +1,218 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
+import { subscribeAppServerEvents } from "@services/events";
+import {
+  connectWorkspace, getControllerAccounts, listWorkspaces, runCodexLogin, switchControllerWorkspace,
+} from "@services/tauri";
+import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, UsageWindow } from "./types";
+import "./controller.css";
+
+const workspaceName = (workspace: AccountWorkspace) =>
+  workspace.name || (workspace.kind === "personal" ? "Personal" : "ChatGPT workspace");
+const contextKey = ({ user, workspace }: ExecutionContext) => JSON.stringify([user, workspace]);
+
+function UsageRow({ name, window }: { name: string; window: UsageWindow | null }) {
+  if (!window || !Number.isFinite(window.usedPercent)) return null;
+  const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
+  const label = window.windowDurationMins === 300 ? "Five-hour limit"
+    : window.windowDurationMins === 10_080 ? "Weekly limit" : name;
+  return <div>
+    <strong>{label} · {remaining}% remaining</strong>
+    {window.resetsAt && <span> · Resets {new Date(window.resetsAt * 1000).toLocaleString()}</span>}
+  </div>;
+}
+
+function withoutLiveStatus(previous: AccountsView | null): AccountsView | null {
+  return previous && { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
+    usage: null, models: [], accounts: previous.accounts.map((account) => ({
+      ...account, active: false, sessionId: null,
+      workspaces: account.workspaces.map((item) => ({ ...item, active: false, access: null })),
+    })) };
+}
+
+export function AccountsPage() {
+  const [view, setView] = useState<AccountsView | null>(null);
+  const [loginWorkspace, setLoginWorkspace] = useState<string | null>(null);
+  const [project, setProject] = useState("");
+  const [restricted, setRestricted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [handoff, setHandoff] = useState(false);
+  const [clock, setClock] = useState(Date.now);
+  const revision = useRef(0);
+  const invalidateRequest = useCallback(() => { revision.current++; }, []);
+  const refresh = useCallback(async (edit?: AccountEdit) => {
+    const request = ++revision.current;
+    try {
+      const current = await getControllerAccounts(edit);
+      if (request === revision.current) {
+        setView(current);
+        setClock(Date.now());
+        setError("");
+      }
+    } catch (failure) {
+      if (request === revision.current) {
+        if (!edit) setView((previous) => {
+          const invalidated = withoutLiveStatus(previous);
+          return invalidated && { ...invalidated, status: "Refresh required" };
+        });
+        setError(String(failure));
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void listWorkspaces().then((items) => {
+      if (active) setLoginWorkspace((items.find((item) => item.connected) ?? items[0])?.id ?? null);
+    }).catch(() => {});
+    void refresh();
+    const stop = subscribeAppServerEvents(({ message }) => {
+      if (message.method === "account/updated" || message.method === "account/login/completed") {
+        if (message.method === "account/login/completed") setHandoff(false);
+        setView(withoutLiveStatus);
+        void refresh();
+      }
+    });
+    const timer = window.setInterval(() => setClock(Date.now()), 15_000);
+    return () => { active = false; invalidateRequest(); stop(); window.clearInterval(timer); };
+  }, [invalidateRequest, refresh]);
+
+  const act = async (operation: () => Promise<void>) => {
+    setBusy(true);
+    setError("");
+    try { await operation(); } catch (failure) { setError(String(failure)); }
+    finally { setBusy(false); }
+  };
+  const edit = (value: AccountEdit) => void act(() => refresh(value));
+  const selectedProject = view?.projects.find((item) => item.path === project);
+  const contextOptions = (view?.accounts ?? []).flatMap((account) => account.workspaces.map((workspace) => ({
+    user: account.id, workspace: workspace.id,
+    title: `${account.email ?? "ChatGPT profile"} · ${workspaceName(workspace)}`,
+    enabled: workspace.enabled,
+  })));
+  const saveProject = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selectedProject) return;
+    const data = new FormData(event.currentTarget);
+    const checked = data.getAll("context");
+    const allowed = contextOptions.filter((context) => checked.includes(contextKey(context)))
+      .map(({ user, workspace }) => ({ user, workspace }));
+    edit({ action: "project", project: selectedProject.path, allowed: restricted ? allowed : null });
+  };
+  const usage = view?.usage;
+  const currentUsage = usage && clock - usage.checkedAt * 1000 < 90_000;
+
+  return <SettingsSection title="Accounts & Workspaces" subtitle="Manage Codex sign-in and choose where the controller may run each project.">
+    <div className="controller-environment controller-accounts">
+      <div className="controller-actions">
+        <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => refresh())}>Refresh accounts and usage</button>
+        <button type="button" className="primary" disabled={busy || handoff} onClick={() => void act(async () => {
+          if (!loginWorkspace) {
+            await openUrl("https://learn.chatgpt.com/docs/auth");
+          } else {
+            await connectWorkspace(loginWorkspace);
+            const login = await runCodexLogin(loginWorkspace);
+            await openUrl(login.authUrl);
+          }
+          setHandoff(true);
+        })}>{loginWorkspace ? "Sign in with ChatGPT" : "Open official sign-in instructions"}</button>
+      </div>
+      <div>{view?.status ?? "Checking Codex sign-in…"}</div>
+      {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
+      {view?.supportsSavedSwitch === false && <p className="settings-help">This Codex installation supports one active ChatGPT login. Sign in through Codex to change accounts. The controller remembers your workspace preferences and project permissions.</p>}
+      <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
+      {handoff && <div>
+        <p>Complete sign-in through Codex, then refresh to confirm the active account.</p>
+        <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
+          await refresh();
+          setHandoff(false);
+        })}>Check sign-in</button>
+      </div>}
+      {error && <div role="alert" className="controller-error">{error}</div>}
+      <section className="controller-list" aria-label="Live usage">
+        <h3>Live Codex usage</h3>
+        {currentUsage ? <>
+          <UsageRow name="Primary limit" window={usage.primary} />
+          <UsageRow name="Secondary limit" window={usage.secondary} />
+          <div>{usage.ordinaryUsageAllowed === true ? "Included usage available"
+            : usage.ordinaryUsageAllowed === false ? "Included usage currently unavailable"
+              : "Included usage status unavailable"}</div>
+          <div className="settings-help">Active workspace only · Refreshed {new Date(usage.checkedAt * 1000).toLocaleString()}</div>
+        </> : <p className="settings-help">{usage ? "Usage is stale. Refresh for the latest reading." : "Usage is unavailable until Codex confirms the active workspace."}</p>}
+      </section>
+      {view?.accounts.map((account) => <section key={account.id} className="controller-list" aria-label={account.email ?? "ChatGPT profile"}>
+        <h3>{account.email || "ChatGPT profile"}</h3>
+        <span>{account.active ? "Authenticated now" : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered profile · sign-in required"}</span>
+        {account.workspaces.map((workspace) => <div key={workspace.id} className="controller-list-row">
+          <div>
+            <strong>{workspaceName(workspace)}</strong>
+            <div className="settings-help">{workspace.kind === "personal" ? "Personal" : "Organization workspace"}
+              {workspace.active ? " · Active" : workspace.access === true ? " · Available" : workspace.access === false ? " · Access unavailable" : " · Access unverified"}
+            </div>
+            {workspace.model && <div>Preferred model · {workspace.model}</div>}
+            <label className="controller-consent">
+              <span><input type="checkbox" checked={workspace.enabled} disabled={busy} onChange={(event) => edit({
+                action: "workspaceEnabled", user: account.id, workspace: workspace.id, enabled: event.target.checked,
+              })} /> Enable for controller execution</span>
+            </label>
+          </div>
+          {!workspace.active && workspace.enabled && workspace.access && account.sessionId && <button
+            type="button" className="ghost" disabled={busy || handoff} onClick={() => void act(async () => {
+              if (!account.sessionId) return;
+              await switchControllerWorkspace(loginWorkspace, account.sessionId, workspace.id);
+              setView(withoutLiveStatus);
+              await refresh();
+            })}>Switch to {workspaceName(workspace)}</button>}
+          {workspace.active && workspace.enabled && <form className="controller-form"
+            key={`${workspace.model}:${account.preferredWorkspace}`}
+            onSubmit={(event) => {
+              event.preventDefault();
+              const data = new FormData(event.currentTarget);
+              edit({ action: "preference", user: account.id, workspace: workspace.id,
+                preferred: data.has("preferred"), model: String(data.get("model") ?? "") || null });
+            }}>
+            <label>Preferred model
+              <select name="model" defaultValue={workspace.model ?? ""} disabled={busy}>
+                <option value="">Use Codex configuration and eligible default</option>
+                {workspace.model && !view.models.includes(workspace.model) &&
+                  <option value={workspace.model}>{workspace.model} (unavailable)</option>}
+                {view.models.map((model) => <option key={model} value={model}>{model}</option>)}
+              </select>
+            </label>
+            <label><span><input type="checkbox" name="preferred" disabled={busy}
+              defaultChecked={account.preferredWorkspace === workspace.id} /> Prefer this workspace for autonomous objectives</span></label>
+            <button type="submit" className="ghost" disabled={busy}>Save workspace preferences</button>
+          </form>}
+        </div>)}
+      </section>)}
+      <section className="controller-list" aria-label="Project execution permissions">
+        <h3>Project execution permissions</h3>
+        <label>Project
+          <select value={project} disabled={busy} onChange={(event) => {
+            const path = event.target.value;
+            setProject(path);
+            setRestricted(view?.projects.find((item) => item.path === path)?.allowed != null);
+          }}>
+            <option value="">Select a project</option>
+            {view?.projects.map((item) => <option key={item.path} value={item.path}>{item.name} · {item.path}</option>)}
+          </select>
+        </label>
+        {selectedProject && <form key={`${project}:${JSON.stringify(selectedProject.allowed)}`} className="controller-form" onSubmit={saveProject}>
+          <div className="controller-path">{selectedProject.path}</div>
+          <p className="settings-help">These permissions govern autonomous execution. Queue approval, Git access and sandbox approvals still apply.</p>
+          <label><span><input type="checkbox" checked={restricted} disabled={busy}
+            onChange={(event) => setRestricted(event.target.checked)} /> Restrict execution to selected accounts and workspaces</span></label>
+          {restricted && contextOptions.map((context) => <label key={contextKey(context)}>
+            <span><input type="checkbox" name="context" value={contextKey(context)} disabled={busy}
+              defaultChecked={selectedProject.allowed?.some((item) => contextKey(item) === contextKey(context))} />
+              {" "}{context.title}{!context.enabled && " · Workspace disabled"}</span>
+          </label>)}
+          {restricted && !contextOptions.length && <p>Sign in to discover workspaces. Saving an empty selection blocks execution for this project.</p>}
+          <button type="submit" className="ghost" disabled={busy}>Save project permissions</button>
+        </form>}
+      </section>
+    </div>
+  </SettingsSection>;
+}

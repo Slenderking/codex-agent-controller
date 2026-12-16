@@ -9,10 +9,12 @@ import FlaskConical from "lucide-react/dist/esm/icons/flask-conical";
 import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import Layers from "lucide-react/dist/esm/icons/layers";
 import Plug from "lucide-react/dist/esm/icons/plug";
+import Users from "lucide-react/dist/esm/icons/users";
 import ServerCog from "lucide-react/dist/esm/icons/server-cog";
 import Bot from "lucide-react/dist/esm/icons/bot";
 import Info from "lucide-react/dist/esm/icons/info";
 import { PanelNavItem, PanelNavList } from "@/features/design-system/components/panel/PanelPrimitives";
+import { isMobilePlatform } from "@utils/platformPaths";
 import type { CodexSection } from "./settingsTypes";
 
 type SettingsNavProps = {
@@ -47,6 +49,15 @@ export function SettingsNav({
         >
           Environments
         </PanelNavItem>
+        {!isMobilePlatform() && <PanelNavItem
+          className="settings-nav"
+          icon={<Users aria-hidden />}
+          active={activeSection === "accounts"}
+          showDisclosure={showDisclosure}
+          onClick={() => onSelectSection("accounts")}
+        >
+          Accounts &amp; Workspaces
+        </PanelNavItem>}
         <PanelNavItem
           className="settings-nav"
           icon={<Plug aria-hidden />}

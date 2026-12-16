@@ -7,17 +7,25 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::backend::app_server::{spawn_workspace_session, WorkspaceSession};
+use crate::codex::home::resolve_default_codex_home;
 use crate::shared::controller_core::{
-    model_catalog, queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
+    queue_identity, queue_owner, rpc, scoped_arguments,
+    ControllerHandle, Launch, RunCommand,
 };
-use crate::shared::controller_store::{read_preferences, replace, RunIntent, RunRecord, RunSpec};
+use crate::shared::controller_store::{
+    read_preferences, replace, ControllerPreferences, ProjectContext, RunIntent, RunRecord, RunSpec,
+};
 use crate::shared::integration_registry::{ObservationScope, Registry, RememberedIntegration};
 use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
 use crate::shared::project_queue::{JobState, ProjectJob, ProjectQueue, RecoveryInput};
 use crate::shared::recovery_batch::{self, LocatedAsset, ProjectGroup};
-use crate::shared::recovery_codex::ConnectedDiscovery;
+use crate::shared::recovery_codex::{ConnectedDiscovery, SilentEvents};
 use crate::shared::{controller_repo, integrations, project_catalog};
 use crate::state::AppState;
+use crate::types::{WorkspaceEntry, WorkspaceKind};
+
+pub(crate) mod accounts;
 
 pub(crate) struct ControllerState {
     handle: Result<ControllerHandle, String>,
@@ -757,18 +765,18 @@ pub(crate) async fn controller_queue_action(
 
 #[tauri::command]
 pub(crate) async fn controller_queue_scope(
-    workspace_id: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let (_, server) = workspace_session(&state, &workspace_id).await?;
     let launch = launch(&state).await;
-    let scope = queue_identity(&server, &launch).await?;
+    let server = account_server(&state, &launch).await?;
+    let scope = queue_identity(&server, &launch).await;
+    server.close_owned().await;
+    let scope = scope?;
     Ok(json!({ "authorization": scope.owner, "label": scope.label }))
 }
 
 #[tauri::command]
 pub(crate) async fn controller_approve_project_queue(
-    workspace_id: String,
     job_ids: Vec<String>,
     authorization: String,
     state: State<'_, AppState>,
@@ -776,15 +784,18 @@ pub(crate) async fn controller_approve_project_queue(
 ) -> Result<(), String> {
     let _guard = controller.gate.lock().await;
     let handle = controller.handle.as_ref().map_err(Clone::clone)?;
-    let (_, server) = workspace_session(&state, &workspace_id).await?;
-    handle
+    let launch = launch(&state).await;
+    let server = account_server(&state, &launch).await?;
+    let result = handle
         .command(RunCommand::ApproveQueue(
             job_ids,
             authorization,
-            server,
-            launch(&state).await,
+            server.clone(),
+            launch,
         ))
-        .await
+        .await;
+    server.close_owned().await;
+    result
 }
 
 #[tauri::command]
@@ -822,84 +833,36 @@ fn preferences_path(state: &AppState) -> PathBuf {
         .with_file_name("controller-workspace-preferences.json")
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkspacePreferenceEdit {
-    account_id: String,
-    prefer_workspace: bool,
-    model: Option<String>,
+async fn account_server(state: &AppState, launch: &Launch) -> Result<std::sync::Arc<WorkspaceSession>, String> {
+    let path = state.settings_path.parent().ok_or("Cannot find private app storage.")?;
+    std::fs::create_dir_all(path).map_err(|_| "Cannot open private app storage.")?;
+    let path = crate::utils::normalize_windows_namespace_path(&path.to_string_lossy());
+    let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
+    spawn_workspace_session(
+        WorkspaceEntry {
+            id: "controller-accounts".into(),
+            name: "Accounts & Workspaces".into(),
+            path,
+            parent_id: None,
+            kind: WorkspaceKind::Main,
+            settings: Default::default(),
+            worktree: None,
+        },
+        launch.bin.clone(),
+        Some(scoped_arguments(launch)?),
+        Some(home),
+        env!("CARGO_PKG_VERSION").into(),
+        SilentEvents,
+    ).await
 }
 
-#[tauri::command]
-pub(crate) async fn controller_workspace_preferences(
-    workspace_id: String,
-    edit: Option<WorkspacePreferenceEdit>,
-    state: State<'_, AppState>,
-    controller: State<'_, ControllerState>,
-) -> Result<Value, String> {
-    let _guard = controller.gate.lock().await;
-    let (_, server) = workspace_session(&state, &workspace_id).await?;
-    let read_scope = || async {
-        let sessions = rpc(&server, "accountSession/list", json!({})).await?;
-        let active = sessions["activeSessionId"]
-            .as_str()
-            .ok_or("Sign in to Codex first.")?;
-        let session = sessions["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|row| row["sessionId"].as_str() == Some(active))
-            .ok_or("Cannot verify the active account.")?;
-        let user = session["userId"].as_str().unwrap_or(active);
-        let workspace = session["selectedWorkspaceAccountId"]
-            .as_str()
-            .ok_or("Select a ChatGPT workspace first.")?;
-        Ok::<_, String>((user.to_owned(), workspace.to_owned(), active.to_owned()))
-    };
-    let (user, workspace, session) = read_scope().await?;
-    let catalog = model_catalog(&server).await?;
-    if read_scope().await? != (user.clone(), workspace.clone(), session) {
-        return Err("The Codex workspace changed. Refresh its model preferences.".into());
+fn save_account_preferences(path: &std::path::Path, prefs: &ControllerPreferences) -> Result<(), String> {
+    let root = path.parent().ok_or("Cannot find private app storage.")?;
+    let bytes = serde_json::to_vec(prefs).map_err(|_| "Cannot save account preferences.")?;
+    if std::fs::read(path).ok().as_deref() != Some(&bytes) {
+        replace(root, path, &bytes)?;
     }
-    let models: Vec<_> = catalog["data"]
-        .as_array()
-        .ok_or("Codex did not return a model catalog.")?
-        .iter()
-        .filter_map(|row| row["model"].as_str())
-        .collect();
-    let path = preferences_path(&state);
-    let mut preferences = read_preferences(&path)?;
-    let account = preferences.entry(user).or_default();
-    let writing = edit.is_some();
-    if let Some(edit) = edit {
-        controller.handle.as_ref().map_err(Clone::clone)?;
-        if edit.account_id != workspace
-            || edit.model.as_deref().is_some_and(|model| {
-                !models.contains(&model)
-                    && account.models.get(&workspace).map(String::as_str) != Some(model)
-            })
-        {
-            return Err("Select a model available in the active ChatGPT workspace.".into());
-        }
-        if edit.prefer_workspace {
-            account.preferred_workspace = Some(workspace.clone());
-        } else if account.preferred_workspace.as_ref() == Some(&workspace) {
-            account.preferred_workspace = None;
-        }
-        if let Some(model) = edit.model {
-            account.models.insert(workspace.clone(), model);
-        } else {
-            account.models.remove(&workspace);
-        }
-    }
-    let view = json!({"accountId":workspace, "preferredWorkspace":account.preferred_workspace, "model":account.models.get(&workspace), "models":models});
-    if writing {
-        let root = path.parent().ok_or("Cannot find private app storage.")?;
-        let bytes =
-            serde_json::to_vec(&preferences).map_err(|_| "Cannot save workspace preferences.")?;
-        replace(root, &path, &bytes)?;
-    }
-    Ok(view)
+    Ok(())
 }
 
 pub(crate) async fn quit(app: &AppHandle) {
@@ -1073,7 +1036,7 @@ fn plugin_names(value: &Value) -> Vec<String> {
 
 #[tauri::command]
 pub(crate) async fn controller_switch_workspace(
-    workspace_id: String,
+    workspace_id: Option<String>,
     session_id: String,
     account_id: String,
     app: AppHandle,
@@ -1082,20 +1045,19 @@ pub(crate) async fn controller_switch_workspace(
 ) -> Result<(), String> {
     let _guard = controller.gate.lock().await;
     check_shared_account(&app)?;
-    let server = state
-        .sessions
-        .lock()
-        .await
-        .get(&workspace_id)
-        .cloned()
-        .ok_or("Connect the repository to Codex first.")?;
-    rpc(
-        &server,
-        "accountSession/switch",
-        json!({
-            "sessionId": session_id, "accountId": account_id, "allowBrowserLogin": false
-        }),
-    )
-    .await?;
-    Ok(())
+    let prefs = read_preferences(&preferences_path(&state))?;
+    let launch = launch(&state).await;
+    let server = account_server(&state, &launch).await?;
+    let shared = workspace_id.as_ref().and_then(|id| state.sessions.try_lock().ok()?.get(id).cloned());
+    let result = async {
+        let current = queue_identity(&server, &launch).await?;
+        if let Some(shared) = shared {
+            if queue_identity(&shared, &launch).await.is_ok_and(|scope| scope.owner == current.owner) {
+                return accounts::switch_scope(&shared, &prefs, &session_id, &account_id).await;
+            }
+        }
+        accounts::switch_scope(&server, &prefs, &session_id, &account_id).await
+    }.await;
+    server.close_owned().await;
+    result
 }

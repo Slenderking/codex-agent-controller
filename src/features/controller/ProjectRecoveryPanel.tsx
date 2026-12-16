@@ -64,7 +64,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
     if (!opened || !approving) return;
     let active = true;
     setScope(null);
-    void connectWorkspace(workspace.id).then(() => getProjectQueueScope(workspace.id)).then((current) => {
+    void getProjectQueueScope().then((current) => {
       if (active) setScope(current);
     }).catch((failure) => { if (active) setError(String(failure)); });
     return () => { active = false; };
@@ -290,7 +290,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             <button type="button" className="primary" disabled={busy || !scope || !queueSelection.length} onClick={() => void act(async () => {
               if (!scope) return;
               try {
-                await approveProjectQueue(workspace.id, queueSelection, scope.authorization);
+                await approveProjectQueue(queueSelection, scope.authorization);
                 setQueueSelection([]);
                 setQueue(await getProjectQueue());
               } finally {

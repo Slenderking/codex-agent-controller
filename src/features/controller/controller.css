@@ -46,6 +46,23 @@
   background: var(--surface-panel);
 }
 
+.controller-accounts,
+.controller-accounts .controller-list,
+.controller-accounts .controller-form,
+.controller-accounts label {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.controller-accounts select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.controller-accounts .controller-actions {
+  flex-wrap: wrap;
+}
+
 .controller-form textarea {
   resize: vertical;
 }
