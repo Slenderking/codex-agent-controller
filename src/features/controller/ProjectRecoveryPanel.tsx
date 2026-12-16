@@ -294,7 +294,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               if (!open) setQueueSelection([]);
             }}>
             <summary>Approve projects for the current ChatGPT workspace</summary>
-            <p className="settings-help">Select the saved objectives and local worktrees you are authorized to share with this workspace. Git and provider permissions still apply. If a project is active, pause it before approving.</p>
+            <p className="settings-help">Select projects you are authorized to run in this workspace. Started projects require the profile and workspace that can reopen their saved Codex conversation. If a project is active, pause it before approving.</p>
             {scope && <p>Signed in to {scope.label}</p>}
             {!scope && <button type="button" className="ghost" disabled={busy} onClick={() => setScopeRevision((revision) => revision + 1)}>Refresh authenticated workspace</button>}
             <div className="controller-actions">

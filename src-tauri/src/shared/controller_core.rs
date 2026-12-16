@@ -373,8 +373,16 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
     if run.usage_wait_since.is_none() && now() >= run.deadline {
         return Err("The saved run reached its time limit. Its worktree is preserved.".into());
     }
-    if run.owner.as_deref() != owner && run.tokens_used >= u64::from(run.spec.token_budget) {
-        return Err("The saved run has used its token budget.".into());
+    if run.owner.as_deref() != owner {
+        if run.thread_id.is_some() || !run.prior_threads.is_empty() {
+            return Err(
+                "The saved Codex conversation needs its original authorized profile and workspace. The checkpoint is preserved."
+                    .into(),
+            );
+        }
+        if run.tokens_used >= u64::from(run.spec.token_budget) {
+            return Err("The saved run has used its token budget.".into());
+        }
     }
     if run.pending.as_deref() == Some("createWorktree") && !run.worktree.exists() {
         check_queued_repository(job).map(|_| ())
@@ -385,7 +393,6 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
 
 fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, at: i64) {
     if run.owner != owner {
-        run.prior_threads.extend(run.thread_id.take());
         run.tokens_before_thread = run.tokens_used;
         run.model = None;
         run.rejected_models.clear();
@@ -1357,6 +1364,12 @@ impl Controller {
                     .map_err(AttachError::Retry)?;
             }
         } else {
+            if !run.prior_threads.is_empty() {
+                return Err(AttachError::Blocked(
+                    "The checkpoint has prior Codex conversations but no active thread. Reopen the original conversation before continuing."
+                        .into(),
+                ));
+            }
             let remaining = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
             if remaining == 0 {
                 return Err(AttachError::Blocked(
@@ -1383,10 +1396,7 @@ impl Controller {
                 run.pending = Some("createGoal".into());
             })
             .map_err(AttachError::Blocked)?;
-            let mut objective = run.spec.goal();
-            if !run.prior_threads.is_empty() {
-                objective.push_str("\n\nContinue from the existing files in this worktree. Inspect the saved changes and verify what remains before editing.");
-            }
+            let objective = run.spec.goal();
             rpc(
                 &server,
                 "thread/goal/set",
@@ -2381,42 +2391,42 @@ mod tests {
             Some("old-thread")
         );
         resumed.apply(RunCommand::Pause).await.unwrap();
-        resumed
+        let error = resumed
             .review_queue_approval(&ids[2], "new owner")
             .await
-            .unwrap();
-        let profile = uuid::Uuid::new_v4();
+            .unwrap_err();
+        assert!(error.contains("original authorized profile and workspace"));
         resumed
             .save_queue_approval(
                 vec![ids[2].clone()],
                 Vec::new(),
-                "new owner".into(),
-                Some(profile),
+                "original owner".into(),
+                None,
                 false,
             )
             .unwrap();
         drop(resumed);
         let (mut resumed, _) = fixture_controller(root.join("private"));
         assert!(!resumed.queue.enabled);
-        assert_eq!(resumed.queue.items[2].auth_profile, Some(profile));
+        assert_eq!(resumed.queue.items[2].auth_profile, original.auth_profile);
         resumed
             .apply(RunCommand::QueueEnabled(true, resumed.launch.clone()))
             .await
             .unwrap();
         resumed.advance_queue().await.unwrap();
         let continued = resumed.run().unwrap();
-        assert_eq!(continued.auth_profile, Some(profile));
+        assert_eq!(continued.auth_profile, original.auth_profile);
         assert_eq!(continued.id, original.id);
         assert_eq!(continued.worktree, original.worktree);
         assert_eq!(continued.spec, original.spec);
         assert_eq!(continued.deadline, original.deadline);
         assert_eq!(continued.tokens_used, 1375);
-        assert_eq!(continued.tokens_before_thread, 1375);
+        assert_eq!(continued.tokens_before_thread, original.tokens_before_thread);
         assert_eq!(continued.repairs, 1);
         assert_eq!(continued.evidence.as_ref().unwrap().exit_code, 1);
-        assert_eq!(continued.owner.as_deref(), Some("new owner"));
-        assert!(continued.thread_id.is_none());
-        assert_eq!(continued.prior_threads, vec!["old-thread".to_string()]);
+        assert_eq!(continued.owner, original.owner);
+        assert_eq!(continued.thread_id.as_deref(), Some("old-thread"));
+        assert_eq!(continued.prior_threads, original.prior_threads);
         assert_eq!(std::fs::read(edit).unwrap(), b"preserve unfinished work");
         assert_eq!(resumed.queue.items.len(), 3);
         drop(resumed);
