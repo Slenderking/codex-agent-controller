@@ -1071,7 +1071,8 @@ impl Controller {
         self.recovery = Some((id.clone(), Some(cancel)));
         let events = self.events.clone();
         let connection = self.connection;
-        let launch = self.launch.clone();
+        let mut launch = self.launch.clone();
+        launch.auth_profile = job.auth_profile;
         tokio::spawn(async move {
             let result = async {
                 let path = input.snapshot.repository.clone();
