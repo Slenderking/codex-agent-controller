@@ -28,8 +28,8 @@ pub(crate) struct ProjectJob {
     pub(crate) recovery: Option<RecoveryInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recovery_plan: Option<RecoveryPlan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_recovery_at: Option<i64>,
+    #[serde(default, alias = "nextRecoveryAt", skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_at: Option<i64>,
     #[serde(default, skip_serializing_if = "no_retries")]
     pub(crate) recovery_attempts: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,11 +67,20 @@ impl ProjectQueue {
     }
 
     pub(crate) fn ready(&self, now: i64) -> Option<&ProjectJob> {
+        self.ready_where(now, |_| true)
+    }
+
+    pub(crate) fn ready_where(
+        &self,
+        now: i64,
+        eligible: impl Fn(&ProjectJob) -> bool,
+    ) -> Option<&ProjectJob> {
         self.enabled
             .then(|| {
                 self.items.iter().find(|job| {
                     matches!(job.state, JobState::Pending | JobState::Analyzing)
-                        && job.next_recovery_at.is_none_or(|retry| retry <= now)
+                        && job.retry_at.is_none_or(|retry| retry <= now)
+                        && eligible(job)
                 })
             })
             .flatten()
@@ -81,6 +90,7 @@ impl ProjectQueue {
         if let Some(job) = self.items.iter_mut().find(|job| job.id == id) {
             job.state = state;
             job.detail = detail;
+            job.retry_at = None;
         }
     }
 }

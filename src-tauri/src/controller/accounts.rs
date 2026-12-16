@@ -21,6 +21,10 @@ use crate::state::AppState;
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum AccountEdit {
+    AccountEnabled {
+        user: String,
+        enabled: bool,
+    },
     WorkspaceEnabled {
         user: String,
         workspace: String,
@@ -198,6 +202,10 @@ pub(crate) async fn controller_accounts(
         }
         match edit {
             AccountEdit::SelectProfile { .. } => {}
+            AccountEdit::AccountEnabled { user, enabled } => {
+                let account = prefs.accounts.get_mut(&user).ok_or("Unknown account profile.")?;
+                account.disabled = !enabled;
+            }
             AccountEdit::WorkspaceEnabled {
                 user,
                 workspace,
@@ -304,7 +312,7 @@ pub(crate) async fn controller_accounts(
                 "active":active.is_some_and(|scope| &scope.workspace == id)})
                 })
                 .collect();
-            json!({"id":user,"email":account.email,"active":active.is_some(),
+            json!({"id":user,"email":account.email,"active":active.is_some(),"enabled":!account.disabled,
             "sessionId":session.and_then(|s| s["sessionId"].as_str()),
             "preferredWorkspace":account.preferred_workspace,"workspaces":workspaces})
         })
@@ -390,13 +398,8 @@ pub(super) async fn switch_scope(
         );
     }
     let user = account["userId"].as_str().unwrap_or(session_id);
-    if prefs
-        .accounts
-        .get(user)
-        .and_then(|account| account.workspaces.get(account_id))
-        .is_some_and(|item| item.disabled)
-    {
-        return Err("Enable this workspace in Accounts & Workspaces first.".into());
+    if let Some(reason) = prefs.disabled_context(user, account_id) {
+        return Err(reason.into());
     }
     let response = rpc(
         server,

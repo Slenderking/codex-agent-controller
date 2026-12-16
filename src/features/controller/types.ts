@@ -58,6 +58,7 @@ export type AccountWorkspace = {
 export type AccountProfile = {
   id: string;
   email: string | null;
+  enabled: boolean;
   active: boolean;
   sessionId: string | null;
   preferredWorkspace: string | null;
@@ -84,6 +85,7 @@ export type AccountsView = {
 };
 export type AccountEdit =
   | { action: "selectProfile"; profile: string | null }
+  | { action: "accountEnabled"; user: string; enabled: boolean }
   | { action: "workspaceEnabled"; user: string; workspace: string; enabled: boolean }
   | { action: "preference"; user: string; workspace: string; preferred: boolean; model: string | null }
   | { action: "project"; project: string; allowed: ExecutionContext[] | null };

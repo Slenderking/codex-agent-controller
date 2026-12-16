@@ -373,8 +373,16 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
     if run.usage_wait_since.is_none() && now() >= run.deadline {
         return Err("The saved run reached its time limit. Its worktree is preserved.".into());
     }
-    if run.owner.as_deref() != owner && run.tokens_used >= u64::from(run.spec.token_budget) {
-        return Err("The saved run has used its token budget.".into());
+    if run.owner.as_deref() != owner {
+        if run.thread_id.is_some() || !run.prior_threads.is_empty() {
+            return Err(
+                "The saved Codex conversation needs its original authorized profile and workspace. The checkpoint is preserved."
+                    .into(),
+            );
+        }
+        if run.tokens_used >= u64::from(run.spec.token_budget) {
+            return Err("The saved run has used its token budget.".into());
+        }
     }
     if run.pending.as_deref() == Some("createWorktree") && !run.worktree.exists() {
         check_queued_repository(job).map(|_| ())
@@ -385,7 +393,6 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
 
 fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, at: i64) {
     if run.owner != owner {
-        run.prior_threads.extend(run.thread_id.take());
         run.tokens_before_thread = run.tokens_used;
         run.model = None;
         run.rejected_models.clear();
@@ -480,7 +487,7 @@ impl Controller {
                         recovery_key: None,
                         recovery: None,
                         recovery_plan: None,
-                        next_recovery_at: None,
+                        retry_at: None,
                         recovery_attempts: 0,
                         context: None,
                         auth_profile: launch.auth_profile,
@@ -530,6 +537,25 @@ impl Controller {
                 if !enabled {
                     self.cancel_recovery();
                 }
+                if let Some(run) = self.run.as_ref().filter(|run| enabled && run.phase == RunPhase::Paused) {
+                    if let Some(job) = self.queue.items.iter().find(|job| job.id == run.id) {
+                        if job.state == JobState::NeedsAttention {
+                            let detail = job.detail.clone();
+                            self.save(|run| {
+                                run.phase = RunPhase::Blocked;
+                                run.detail = detail;
+                            })?;
+                        } else if (job.state == JobState::Running
+                            || (job.state == JobState::Pending && job.retry_at.is_some()))
+                            && job.context.is_some()
+                            && job.context == run.owner
+                            && job.auth_profile == run.auth_profile
+                        {
+                            let owner = run.owner.clone();
+                            self.save(|run| resume_saved_run(run, owner, now()))?;
+                        }
+                    }
+                }
                 if self
                     .run
                     .as_ref()
@@ -547,11 +573,21 @@ impl Controller {
             }
             RunCommand::CancelQueued(id) => {
                 self.reconcile_queue()?;
+                let active = self.run.as_ref().is_some_and(|run| {
+                    run.id == id && !run.terminal() && run.phase != RunPhase::Blocked
+                });
                 self.save_queue(|queue| {
                     queue.items.retain(|job| {
-                        job.id != id || matches!(job.state, JobState::Analyzing | JobState::Running)
+                        job.id != id
+                            || active
+                            || matches!(job.state, JobState::Analyzing | JobState::Running)
                     });
                 })
+            }
+            RunCommand::Quit if self.queue.enabled => {
+                self.cancel_recovery();
+                self.quiesce().await;
+                Ok(())
             }
             RunCommand::Pause | RunCommand::Stop | RunCommand::Quit => {
                 self.cancel_recovery();
@@ -561,7 +597,9 @@ impl Controller {
                     Ok(())
                 };
                 let stop = matches!(command, RunCommand::Stop);
-                if self.run.as_ref().is_none_or(RunRecord::terminal) {
+                if self.run.as_ref().is_none_or(|run| {
+                    run.terminal() || (matches!(command, RunCommand::Quit) && run.phase == RunPhase::Blocked)
+                }) {
                     return queue_saved;
                 }
                 let saved = self.save(|run| {
@@ -677,7 +715,11 @@ impl Controller {
             let result = async {
                 let job = self.reviewable_job(&id)?;
                 let repo = job.repo.canonicalize().map_err(|_| "The project repository is unavailable.")?;
-                check_project_context(&launch, &scope, &repo)?;
+                check_project_context(&launch, &scope, &repo).map_err(|error| match error {
+                    AttachError::ContextDisabled(reason) => reason.to_owned(),
+                    AttachError::Blocked(error) => error,
+                    _ => "Cannot verify the project's execution permissions.".into(),
+                })?;
                 self.review_queue_approval(&id, &owner).await
             }.await;
             match result {
@@ -740,6 +782,7 @@ impl Controller {
                     job.auth_profile = auth_profile;
                     job.state = JobState::Pending;
                     job.detail = "Approved for the current workspace. Waiting to continue.".into();
+                    job.retry_at = None;
                 }
             }
         })
@@ -817,7 +860,13 @@ impl Controller {
         if self
             .run
             .as_ref()
-            .is_some_and(|run| !run.terminal() && run.phase != RunPhase::Blocked)
+            .is_some_and(|run| {
+                !run.terminal()
+                    && run.phase != RunPhase::Blocked
+                    && !(self.waiting_job().is_some()
+                        && job.context.is_some()
+                        && job.context != run.owner)
+            })
         {
             return Err("Stop the existing run before starting a new objective.".into());
         }
@@ -897,8 +946,14 @@ impl Controller {
             if self.queue.items.iter().any(|job| {
                 job.id == run.id
                     && job.state != state
+                    && !(job.state == JobState::Pending
+                        && job.retry_at.is_some()
+                        && self.waiting_job().is_some())
                     && (job.state == JobState::Running
                         || run.phase == RunPhase::Completed
+                        || (job.state == JobState::Pending
+                            && job.retry_at.is_some()
+                            && run.owner == job.context)
                         || (run.intent == RunIntent::Running && run.owner == job.context))
             }) {
                 let id = run.id.clone();
@@ -909,17 +964,59 @@ impl Controller {
         Ok(())
     }
 
+    fn waiting_job(&self) -> Option<&RunRecord> {
+        self.run.as_ref().filter(|run| {
+            run.intent == RunIntent::Running
+                && matches!(
+                    run.phase,
+                    RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication
+                )
+                && run.next_retry_at.is_some()
+                && run.pending.is_none()
+                && self.server.is_none()
+                && self.queue.items.iter().any(|job| {
+                    job.id == run.id && job.context.is_some() && job.context == run.owner
+                })
+        })
+    }
+
     async fn advance_queue(&mut self) -> Result<(), String> {
         self.reconcile_queue()?;
-        if self.recovery.is_some()
-            || self
-                .run
-                .as_ref()
-                .is_some_and(|run| !run.terminal() && run.phase != RunPhase::Blocked)
-        {
+        if self.recovery.is_some() {
             return Ok(());
         }
-        if let Some(job) = self.queue.ready(now()).cloned() {
+        let at = now();
+        let job = if let Some(waiting) = self.waiting_job() {
+            if waiting.next_retry_at.is_some_and(|retry| retry <= at) {
+                return Ok(());
+            }
+            let next = self
+                .queue
+                .ready_where(at, |job| job.context.is_some() && job.context != waiting.owner)
+                .cloned();
+            if next.is_some() {
+                let id = waiting.id.clone();
+                let detail = waiting.detail.clone();
+                let retry_at = waiting.next_retry_at;
+                self.save_queue(|queue| {
+                    if let Some(job) = queue.items.iter_mut().find(|job| job.id == id) {
+                        job.state = JobState::Pending;
+                        job.detail = detail;
+                        job.retry_at = retry_at;
+                    }
+                })?;
+            }
+            next
+        } else if self
+            .run
+            .as_ref()
+            .is_none_or(|run| run.terminal() || run.phase == RunPhase::Blocked)
+        {
+            self.queue.ready(at).cloned()
+        } else {
+            None
+        };
+        if let Some(job) = job {
             let id = job.id.clone();
             if job.context.is_none() {
                 return self.save_queue(|queue| {
@@ -974,7 +1071,8 @@ impl Controller {
         self.recovery = Some((id.clone(), Some(cancel)));
         let events = self.events.clone();
         let connection = self.connection;
-        let launch = self.launch.clone();
+        let mut launch = self.launch.clone();
+        launch.auth_profile = job.auth_profile;
         tokio::spawn(async move {
             let result = async {
                 let path = input.snapshot.repository.clone();
@@ -1055,7 +1153,7 @@ impl Controller {
                     }
                     job.recovery_plan = Some(plan);
                     job.recovery = None;
-                    job.next_recovery_at = None;
+                    job.retry_at = None;
                     job.recovery_attempts = 0;
                     job.state = if needs_review {
                         JobState::NeedsAttention
@@ -1068,14 +1166,17 @@ impl Controller {
                         "Codex reconstructed the approved project objective.".into()
                     };
                 }
-                Err(error) if error == recovery_codex::USAGE_WAIT => {
+                Err(error)
+                    if error == recovery_codex::USAGE_WAIT
+                        || error == recovery_codex::IDENTITY_WAIT =>
+                {
                     job.state = JobState::Pending;
-                    job.next_recovery_at = Some(now() + USAGE_WAIT_SECONDS);
+                    job.retry_at = Some(now() + USAGE_WAIT_SECONDS);
                     job.detail = error;
                 }
                 Err(error) if error == recovery_codex::RETRY_ANALYSIS && job.recovery_attempts < MAX_RETRIES => {
                     job.recovery_attempts += 1;
-                    job.next_recovery_at = Some(now() + (10 << (job.recovery_attempts - 1)));
+                    job.retry_at = Some(now() + (10 << (job.recovery_attempts - 1)));
                     job.state = JobState::Pending;
                     job.detail = error;
                 }
@@ -1096,6 +1197,9 @@ impl Controller {
             self.block(error).await;
             return;
         }
+        if self.recovery.is_some() {
+            return;
+        }
         let Ok(run) = self.run() else { return };
         if run.intent != RunIntent::Running
             || run.terminal()
@@ -1112,11 +1216,14 @@ impl Controller {
                 Ok(()) => {}
                 Err(AttachError::Blocked(error)) => self.block(error).await,
                 Err(AttachError::Retry(error)) => self.retry(error).await,
-                Err(AttachError::ScopeChanged) => self.pause_for_identity().await,
+                Err(AttachError::ScopeChanged) => {
+                    self.wait_for_context("Waiting for the original authorized Codex profile and workspace.").await;
+                }
                 Err(AttachError::AuthenticationRequired) => {
-                    if let Err(error) = self.wait_for_authentication().await {
-                        self.block(error).await;
-                    }
+                    self.wait_for_context("Waiting for the approved Codex profile to sign in again.").await;
+                }
+                Err(AttachError::ContextDisabled(reason)) => {
+                    self.wait_for_context(reason).await;
                 }
             }
             return;
@@ -1170,11 +1277,12 @@ impl Controller {
         {
             return Err(AttachError::ScopeChanged);
         }
+        check_project_context(&self.launch, &scope, &run.repo)?;
+        let preferred = preferred_model(&self.launch, &scope, run.owner.is_none())?;
         if run.owner.is_none() {
             self.save(|run| run.owner = Some(owner))
                 .map_err(AttachError::Blocked)?;
         }
-        check_project_context(&self.launch, &scope, &run.repo).map_err(AttachError::Blocked)?;
         let capacity = scoped_usage(&server, &scope)
             .await
             .map_err(|error| {
@@ -1224,7 +1332,6 @@ impl Controller {
         if current.owner != scope.owner {
             return Err(AttachError::ScopeChanged);
         }
-        let preferred = preferred_model(&self.launch, &current)?;
         let model = apply_eligible_model(
             &server,
             &config,
@@ -1250,7 +1357,7 @@ impl Controller {
             let previous = rpc(
                 &server,
                 "thread/read",
-                json!({"threadId": thread, "includeTurns": true}),
+                json!({"threadId": thread, "includeTurns": false}),
             )
             .await
             .map_err(AttachError::Retry)?;
@@ -1287,6 +1394,12 @@ impl Controller {
                     .map_err(AttachError::Retry)?;
             }
         } else {
+            if !run.prior_threads.is_empty() {
+                return Err(AttachError::Blocked(
+                    "The checkpoint has prior Codex conversations but no active thread. Reopen the original conversation before continuing."
+                        .into(),
+                ));
+            }
             let remaining = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
             if remaining == 0 {
                 return Err(AttachError::Blocked(
@@ -1313,10 +1426,7 @@ impl Controller {
                 run.pending = Some("createGoal".into());
             })
             .map_err(AttachError::Blocked)?;
-            let mut objective = run.spec.goal();
-            if !run.prior_threads.is_empty() {
-                objective.push_str("\n\nContinue from the existing files in this worktree. Inspect the saved changes and verify what remains before editing.");
-            }
+            let objective = run.spec.goal();
             rpc(
                 &server,
                 "thread/goal/set",
@@ -1467,8 +1577,12 @@ impl Controller {
                 match result {
                     Ok((current, true)) if owner.as_ref() == Some(&current) => {}
                     Ok((current, false)) if owner.as_ref() == Some(&current) => self.wait_for_usage().await?,
-                    Err(AttachError::AuthenticationRequired) => self.wait_for_authentication().await?,
-                    _ => self.pause_for_identity().await,
+                    Err(AttachError::AuthenticationRequired) => self.wait_for_context("Waiting for the approved Codex profile to sign in again.").await,
+                    Err(AttachError::Retry(error)) => {
+                        self.disconnect().await;
+                        self.retry(error).await;
+                    }
+                    _ => self.wait_for_context("Waiting for the original authorized Codex profile and workspace.").await,
                 }
             }
             Notice::Interaction => self.block("Execution blocked. Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
@@ -1554,15 +1668,17 @@ impl Controller {
         Ok(())
     }
 
-    async fn wait_for_authentication(&mut self) -> Result<(), String> {
-        self.save(|run| {
+    async fn wait_for_context(&mut self, detail: &str) {
+        // The app-server may already be using a different account.
+        self.disconnect().await;
+        if let Err(error) = self.save(|run| {
             run.usage_wait_since.get_or_insert_with(now);
             run.phase = RunPhase::WaitingForAuthentication;
             run.next_retry_at = Some(now() + USAGE_WAIT_SECONDS);
-            run.detail = "Waiting for the approved Codex profile to sign in again.".into();
-        })?;
-        self.disconnect().await;
-        Ok(())
+            run.detail = detail.into();
+        }) {
+            self.block(error).await;
+        }
     }
 
     async fn block(&mut self, detail: String) {
@@ -1583,20 +1699,6 @@ impl Controller {
             }
         }
         self.quiesce().await;
-    }
-
-    async fn pause_for_identity(&mut self) {
-        let queued = self
-            .run
-            .as_ref()
-            .is_some_and(|run| self.queue.items.iter().any(|job| job.id == run.id));
-        // The current app-server may already be using the new account.
-        self.disconnect().await;
-        self.block(if queued {
-            "Workspace approval required. Select this project in the queue to continue under the authenticated account.".into()
-        } else {
-            "Workspace approval required. Return to the authorized account and workspace to resume this objective.".into()
-        }).await;
     }
 
     async fn quiesce(&mut self) {
@@ -1639,6 +1741,7 @@ pub(crate) enum AttachError {
     Retry(String),
     ScopeChanged,
     AuthenticationRequired,
+    ContextDisabled(&'static str),
 }
 
 fn requires_sign_in(error: &str) -> bool {
@@ -1768,6 +1871,7 @@ pub(crate) async fn queue_identity(
         .await
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::Retry(s) => s,
+            AttachError::ContextDisabled(reason) => reason.into(),
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
             AttachError::AuthenticationRequired => {
                 "Sign in to this Codex profile with ChatGPT first.".into()
@@ -1788,9 +1892,13 @@ pub(crate) async fn scoped_usage(server: &WorkspaceSession, scope: &WorkspaceIde
     Ok((usage["accountId"].as_str() == Some(&scope.workspace)).then_some(usage))
 }
 
-pub(crate) fn check_project_context(launch: &Launch, scope: &WorkspaceIdentity, repo: &Path) -> Result<(), String> {
+pub(crate) fn check_project_context(launch: &Launch, scope: &WorkspaceIdentity, repo: &Path) -> Result<(), AttachError> {
     if let Some(path) = launch.preferences.as_deref() {
-        super::controller_store::read_preferences(path)?.check_access(&scope.user, &scope.workspace, repo)?;
+        let preferences = super::controller_store::read_preferences(path).map_err(AttachError::Blocked)?;
+        if let Some(reason) = preferences.disabled_context(&scope.user, &scope.workspace) {
+            return Err(AttachError::ContextDisabled(reason));
+        }
+        preferences.check_access(&scope.user, &scope.workspace, repo).map_err(AttachError::Blocked)?;
     }
     Ok(())
 }
@@ -1815,6 +1923,7 @@ pub(super) fn confirm_model(response: &Value, expected: &str) -> Result<(), Stri
 pub(super) fn preferred_model(
     launch: &Launch,
     identity: &WorkspaceIdentity,
+    require_preferred_workspace: bool,
 ) -> Result<Option<String>, AttachError> {
     let Some(path) = launch.preferences.as_deref() else {
         return Ok(None);
@@ -1824,7 +1933,7 @@ pub(super) fn preferred_model(
     let Some(account) = preferences.accounts.get(&identity.user) else {
         return Ok(None);
     };
-    if account
+    if require_preferred_workspace && account
         .preferred_workspace
         .as_ref()
         .is_some_and(|id| id != &identity.workspace)
@@ -2172,7 +2281,7 @@ mod tests {
                         recovery_key: None,
                         recovery: None,
                         recovery_plan: None,
-                        next_recovery_at: None,
+                        retry_at: None,
                         recovery_attempts: 0,
                         context: Some("original owner".into()),
                         auth_profile: None,
@@ -2215,17 +2324,46 @@ mod tests {
         assert_eq!(resumed.run().unwrap().phase, RunPhase::WaitingForUsage);
         assert_eq!(resumed.run().unwrap().usage_wait_since, Some(usage_started));
         let capacity_restored = usage_started + 3 * RUN_LIFETIME_SECONDS;
-        resumed
-            .save(|run| run.restore_usage_time(capacity_restored))
-            .unwrap();
+        let mut checkpoint = resumed.run().unwrap().clone();
+        checkpoint.restore_usage_time(capacity_restored);
         assert_eq!(
-            resumed.run().unwrap().deadline,
+            checkpoint.deadline,
             capacity_restored + RUN_LIFETIME_SECONDS
         );
+        resumed.save(|run| {
+            run.thread_id = Some("waiting-thread".into());
+            run.tokens_used = 1375;
+        }).unwrap();
+        let isolated = uuid::Uuid::new_v4();
+        resumed.save_queue(|queue| {
+            queue.items[1].context = Some("another owner".into());
+            queue.items[1].auth_profile = Some(isolated);
+        }).unwrap();
+        resumed.advance_queue().await.unwrap();
+        assert_eq!(resumed.queue.items[0].state, JobState::Pending);
+        assert!(resumed.queue.items[0].retry_at.is_some());
+        assert_eq!(resumed.run().unwrap().id, ids[1]);
+        assert_eq!(resumed.run().unwrap().auth_profile, Some(isolated));
+        resumed.apply(RunCommand::Quit).await.unwrap();
+        let private = root.join("private");
+        drop(resumed);
+        let (mut resumed, _) = fixture_controller(private);
+        assert!(resumed.queue.enabled);
+        assert_eq!(resumed.run().unwrap().id, ids[1]);
+        resumed.save(|run| run.phase = RunPhase::Completed).unwrap();
+        resumed.save_queue(|queue| queue.items[0].retry_at = Some(now() - 1)).unwrap();
+        resumed.advance_queue().await.unwrap();
+        assert_eq!(resumed.queue.items[1].state, JobState::Completed);
+        assert_eq!(resumed.run().unwrap().id, ids[0]);
+        assert_eq!(resumed.run().unwrap().thread_id.as_deref(), Some("waiting-thread"));
+        assert_eq!(resumed.run().unwrap().tokens_used, 1375);
+        assert_eq!(resumed.run().unwrap().usage_wait_since, Some(usage_started));
+        assert_eq!(resumed.run().unwrap().owner.as_deref(), Some("original owner"));
+        assert!(run.worktree.join("interrupted-edit.txt").exists());
         resumed.block("Permission required.".into()).await;
         resumed.advance_queue().await.unwrap();
         assert_eq!(resumed.queue.items[0].state, JobState::NeedsAttention);
-        assert_eq!(resumed.run().unwrap().id, ids[1]);
+        assert_eq!(resumed.run().unwrap().id, ids[2]);
         let blocked = resumed.saved_run(&ids[0]).unwrap().unwrap();
         assert!(blocked.evidence.is_none());
         resumed
@@ -2238,10 +2376,6 @@ mod tests {
             checked.evidence.unwrap().independent_review.as_deref(),
             Some("Saved checks passed.")
         );
-        assert_eq!(resumed.run().unwrap().id, ids[1]);
-        resumed.save(|run| run.phase = RunPhase::Completed).unwrap();
-        resumed.advance_queue().await.unwrap();
-        assert_eq!(resumed.queue.items[1].state, JobState::Completed);
         assert_eq!(resumed.run().unwrap().id, ids[2]);
         resumed.apply(RunCommand::Pause).await.unwrap();
         assert!(!resumed.queue.enabled);
@@ -2268,17 +2402,8 @@ mod tests {
             .await
             .is_err());
         resumed
-            .review_queue_approval(&ids[2], "original owner")
+            .apply(RunCommand::QueueEnabled(true, resumed.launch.clone()))
             .await
-            .unwrap();
-        resumed
-            .save_queue_approval(
-                vec![ids[2].clone()],
-                Vec::new(),
-                "original owner".into(),
-                None,
-                true,
-            )
             .unwrap();
         resumed.advance_queue().await.unwrap();
         assert_eq!(
@@ -2286,42 +2411,42 @@ mod tests {
             Some("old-thread")
         );
         resumed.apply(RunCommand::Pause).await.unwrap();
-        resumed
+        let error = resumed
             .review_queue_approval(&ids[2], "new owner")
             .await
-            .unwrap();
-        let profile = uuid::Uuid::new_v4();
+            .unwrap_err();
+        assert!(error.contains("original authorized profile and workspace"));
         resumed
             .save_queue_approval(
                 vec![ids[2].clone()],
                 Vec::new(),
-                "new owner".into(),
-                Some(profile),
+                "original owner".into(),
+                None,
                 false,
             )
             .unwrap();
         drop(resumed);
         let (mut resumed, _) = fixture_controller(root.join("private"));
         assert!(!resumed.queue.enabled);
-        assert_eq!(resumed.queue.items[2].auth_profile, Some(profile));
+        assert_eq!(resumed.queue.items[2].auth_profile, original.auth_profile);
         resumed
             .apply(RunCommand::QueueEnabled(true, resumed.launch.clone()))
             .await
             .unwrap();
         resumed.advance_queue().await.unwrap();
         let continued = resumed.run().unwrap();
-        assert_eq!(continued.auth_profile, Some(profile));
+        assert_eq!(continued.auth_profile, original.auth_profile);
         assert_eq!(continued.id, original.id);
         assert_eq!(continued.worktree, original.worktree);
         assert_eq!(continued.spec, original.spec);
         assert_eq!(continued.deadline, original.deadline);
         assert_eq!(continued.tokens_used, 1375);
-        assert_eq!(continued.tokens_before_thread, 1375);
+        assert_eq!(continued.tokens_before_thread, original.tokens_before_thread);
         assert_eq!(continued.repairs, 1);
         assert_eq!(continued.evidence.as_ref().unwrap().exit_code, 1);
-        assert_eq!(continued.owner.as_deref(), Some("new owner"));
-        assert!(continued.thread_id.is_none());
-        assert_eq!(continued.prior_threads, vec!["old-thread".to_string()]);
+        assert_eq!(continued.owner, original.owner);
+        assert_eq!(continued.thread_id.as_deref(), Some("old-thread"));
+        assert_eq!(continued.prior_threads, original.prior_threads);
         assert_eq!(std::fs::read(edit).unwrap(), b"preserve unfinished work");
         assert_eq!(resumed.queue.items.len(), 3);
         drop(resumed);

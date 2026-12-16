@@ -100,7 +100,7 @@ export function AccountsPage() {
   const contextOptions = (view?.accounts ?? []).flatMap((account) => account.workspaces.map((workspace) => ({
     user: account.id, workspace: workspace.id,
     title: `${account.email ?? "ChatGPT profile"} · ${workspaceName(workspace)}`,
-    enabled: workspace.enabled,
+    enabled: account.enabled && workspace.enabled,
   })));
   const saveProject = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -152,6 +152,11 @@ export function AccountsPage() {
       {view?.accounts.map((account) => <section key={account.id} className="controller-list" aria-label={account.email ?? "ChatGPT profile"}>
         <h3>{account.email || "ChatGPT profile"}</h3>
         <span>{account.active ? "Authenticated now" : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered account · authentication unverified here"}</span>
+        <label className="controller-consent">
+          <span><input type="checkbox" checked={account.enabled} disabled={busy} onChange={(event) => edit({
+            action: "accountEnabled", user: account.id, enabled: event.target.checked,
+          })} /> Enable account for controller execution</span>
+        </label>
         {account.workspaces.map((workspace) => <div key={workspace.id} className="controller-list-row">
           <div>
             <strong>{workspaceName(workspace)}</strong>
@@ -165,7 +170,7 @@ export function AccountsPage() {
               })} /> Enable for controller execution</span>
             </label>
           </div>
-          {!workspace.active && workspace.enabled && workspace.access && account.sessionId && <button
+          {!workspace.active && account.enabled && workspace.enabled && workspace.access && account.sessionId && <button
             type="button" className="ghost" disabled={busy || handoff} onClick={() => void act(async () => {
               if (!account.sessionId) return;
               await switchControllerWorkspace(view.executionProfile ? null : loginWorkspace, account.sessionId, workspace.id);
@@ -214,7 +219,7 @@ export function AccountsPage() {
           {restricted && contextOptions.map((context) => <label key={contextKey(context)}>
             <span><input type="checkbox" name="context" value={contextKey(context)} disabled={busy}
               defaultChecked={selectedProject.allowed?.some((item) => contextKey(item) === contextKey(context))} />
-              {" "}{context.title}{!context.enabled && " · Workspace disabled"}</span>
+              {" "}{context.title}{!context.enabled && " · Execution disabled"}</span>
           </label>)}
           {restricted && !contextOptions.length && <p>Sign in to discover workspaces. Saving an empty selection blocks execution for this project.</p>}
           <button type="submit" className="ghost" disabled={busy}>Save project permissions</button>

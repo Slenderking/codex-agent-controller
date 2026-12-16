@@ -26,8 +26,8 @@ pub(crate) struct SilentEvents;
 pub(super) const USAGE_WAIT: &str = "The authorized Codex workspace is waiting for included usage.";
 pub(super) const RETRY_ANALYSIS: &str =
     "The Codex recovery connection was interrupted. Retrying in the same workspace.";
-pub(super) const IDENTITY_CHANGED: &str =
-    "The Codex account or workspace changed during recovery analysis.";
+pub(super) const IDENTITY_WAIT: &str =
+    "Recovery analysis is waiting for its approved Codex account and workspace to be available.";
 
 impl EventSink for SilentEvents {
     fn emit_app_server_event(&self, _: AppServerEvent) {}
@@ -453,10 +453,11 @@ async fn analysis_turns(
             .await
             .map_err(|e| match e {
                 AttachError::Retry(_) => RETRY_ANALYSIS,
+                AttachError::AuthenticationRequired => IDENTITY_WAIT,
                 _ => "Codex could not confirm the authorized workspace or its usage.",
             })?;
         if actual != owner {
-            return Err(IDENTITY_CHANGED.into());
+            return Err(IDENTITY_WAIT.into());
         }
         if !capacity {
             return Err(USAGE_WAIT.into());
@@ -490,8 +491,8 @@ async fn analysis_turns(
             return Err(AttachError::ScopeChanged);
         }
         let repo = snapshot.repository.canonicalize().map_err(|_| AttachError::Blocked("The recovered repository is unavailable.".into()))?;
-        check_project_context(launch, &current, &repo).map_err(AttachError::Blocked)?;
-        let preferred = preferred_model(launch, &current)?;
+        check_project_context(launch, &current, &repo)?;
+        let preferred = preferred_model(launch, &current, false)?;
         apply_eligible_model(
             server,
             &config,
@@ -503,10 +504,7 @@ async fn analysis_turns(
     };
     preference.await.map_err(|error| match error {
         AttachError::Blocked(message) | AttachError::Retry(message) => message,
-        AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
-        AttachError::AuthenticationRequired => {
-            "Sign in to the authorized Codex profile before resuming recovery analysis.".into()
-        }
+        AttachError::ScopeChanged | AttachError::AuthenticationRequired | AttachError::ContextDisabled(_) => IDENTITY_WAIT.into(),
     })?;
     let root = snapshot.repository.clone();
     let files = tokio::task::spawn_blocking(move || repository_context(&root))
