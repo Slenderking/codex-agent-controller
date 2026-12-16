@@ -328,7 +328,7 @@ pub(crate) async fn controller_recover_groups(
                 id: uuid::Uuid::new_v4().to_string(), repo: snapshot.repository.clone(), base: snapshot.revision.clone(),
                 spec, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()), auth_profile: None,
                 state: JobState::Pending, detail: detail.clone(), recovery: Some(RecoveryInput { group, snapshot }),
-                recovery_plan: None, next_recovery_at: None, recovery_attempts: 0,
+                recovery_plan: None, retry_at: None, recovery_attempts: 0,
             }, launch.clone())).await?;
             Ok::<_, String>(detail)
         }.await;
@@ -724,7 +724,7 @@ pub(crate) async fn controller_enqueue_project(
                 recovery_key: None,
                 recovery: None,
                 recovery_plan: None,
-                next_recovery_at: None,
+                retry_at: None,
                 recovery_attempts: 0,
                 context: Some(owner),
                 auth_profile: None,
