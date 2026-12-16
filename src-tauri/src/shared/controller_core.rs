@@ -37,6 +37,8 @@ pub(crate) enum RunCommand {
     Stop,
     Resume(Launch),
     Enqueue(ProjectJob, Launch),
+    ApproveQueue(Vec<String>, String, Arc<WorkspaceSession>, Launch),
+    RecordIndependentCheck(String, String),
     QueueEnabled(bool, Launch),
     CancelQueued(String),
     Quit,
@@ -265,6 +267,79 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+fn check_queued_repository(job: &ProjectJob) -> Result<(PathBuf, String), String> {
+    let (repo, base) = controller_repo::preflight(&job.repo)?;
+    if !job.base.is_empty() && base != job.base {
+        return Err(
+            "The repository or its source revision changed. Review it before continuing.".into(),
+        );
+    }
+    Ok((repo, base))
+}
+
+fn validate_job_checkpoint(job: &ProjectJob, run: &RunRecord) -> Result<(), String> {
+    if job.id != run.id
+        || (job.repo != run.repo && job.repo.canonicalize().ok().as_ref() != Some(&run.repo))
+        || job.base != run.base
+        || job.spec != run.spec
+    {
+        return Err("The saved checkpoint does not match the queued objective.".into());
+    }
+    Ok(())
+}
+
+fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Result<(), String> {
+    validate_job_checkpoint(job, run)?;
+    if run.phase == RunPhase::Completed {
+        return Err("The saved project is already verified.".into());
+    }
+    if run
+        .pending
+        .as_deref()
+        .is_some_and(|pending| pending != "createWorktree")
+    {
+        return Err(
+            "Execution blocked by an unacknowledged operation. Review the saved run.".into(),
+        );
+    }
+    if run.usage_wait_since.is_none() && now() >= run.deadline {
+        return Err("The saved run reached its time limit. Its worktree is preserved.".into());
+    }
+    if run.owner.as_deref() != owner && run.tokens_used >= u64::from(run.spec.token_budget) {
+        return Err("The saved run has used its token budget.".into());
+    }
+    if run.pending.as_deref() == Some("createWorktree") && !run.worktree.exists() {
+        check_queued_repository(job).map(|_| ())
+    } else {
+        controller_repo::validate(run)
+    }
+}
+
+fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, at: i64) {
+    if run.owner != owner {
+        run.prior_threads.extend(run.thread_id.take());
+        run.tokens_before_thread = run.tokens_used;
+        run.model = None;
+        run.rejected_models.clear();
+        run.restore_usage_time(at);
+        run.owner = owner;
+    }
+    run.turn_id = None;
+    run.intent = RunIntent::Running;
+    run.phase = RunPhase::Reconnecting;
+    run.generation += 1;
+    run.retries = 0;
+    run.next_retry_at = None;
+    run.detail = "Checking workspace, permissions and usage for the saved objective.".into();
+}
+
+fn complete_run(run: &mut RunRecord, evidence: CheckEvidence, detail: &str) {
+    run.phase = RunPhase::Completed;
+    run.intent = RunIntent::Stopped;
+    run.evidence = Some(evidence);
+    run.detail = detail.into();
+}
+
 impl Controller {
     async fn serve(
         mut self,
@@ -395,6 +470,12 @@ impl Controller {
                 }
                 Ok(())
             }
+            RunCommand::ApproveQueue(ids, owner, server, launch) => {
+                self.approve_queue(ids, owner, &server, launch).await
+            }
+            RunCommand::RecordIndependentCheck(id, review) => {
+                self.record_independent_check(&id, review).await
+            }
             RunCommand::CancelQueued(id) => {
                 self.reconcile_queue()?;
                 self.save_queue(|queue| {
@@ -466,6 +547,187 @@ impl Controller {
         }
     }
 
+    fn saved_run(&self, id: &str) -> Result<Option<RunRecord>, String> {
+        match self.run.as_ref().filter(|run| run.id == id) {
+            Some(run) => Ok(Some(run.clone())),
+            None => self.store.load_archived(id),
+        }
+    }
+
+    fn reviewable_job(&self, id: &str) -> Result<&ProjectJob, String> {
+        self.queue
+            .items
+            .iter()
+            .find(|job| job.id == id)
+            .filter(|job| {
+                job.recovery.is_none()
+                    && !job
+                        .recovery_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.human_review)
+            })
+            .ok_or_else(|| "The project is missing or still requires a recovery review.".into())
+    }
+
+    async fn approve_queue(
+        &mut self,
+        ids: Vec<String>,
+        owner: String,
+        server: &WorkspaceSession,
+        launch: Launch,
+    ) -> Result<(), String> {
+        if ids.is_empty() || ids.len() > self.queue.items.len() {
+            return Err("Select the saved projects to approve.".into());
+        }
+        if self.recovery.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.intent == RunIntent::Running && !run.terminal())
+        {
+            return Err(
+                "Pause the active objective or let it finish before approving the queue.".into(),
+            );
+        }
+        self.reconcile_queue()?;
+        if queue_owner(server, &launch).await? != owner {
+            return Err(
+                "The authenticated account or workspace changed. Review it before approving."
+                    .into(),
+            );
+        }
+        let mut selected = std::collections::HashSet::new();
+        let mut approved = Vec::new();
+        let mut declined = Vec::new();
+        for id in ids {
+            if !selected.insert(id.clone()) {
+                continue;
+            }
+            match self.review_queue_approval(&id, &owner).await {
+                Ok(()) => approved.push(id),
+                Err(reason) => declined.push((id, reason)),
+            }
+        }
+        if queue_owner(server, &launch).await? != owner {
+            return Err(
+                "The authenticated account or workspace changed. Review it before approving."
+                    .into(),
+            );
+        }
+        if approved.is_empty() {
+            return Err(declined.into_iter().next().map_or_else(
+                || "No selected project can resume.".into(),
+                |(_, reason)| reason,
+            ));
+        }
+        self.save_queue_approval(approved, declined, owner)?;
+        self.launch = launch;
+        Ok(())
+    }
+
+    fn save_queue_approval(
+        &mut self,
+        approved: Vec<String>,
+        declined: Vec<(String, String)>,
+        owner: String,
+    ) -> Result<(), String> {
+        if self.run.as_ref().is_some_and(|run| {
+            run.phase == RunPhase::Paused && self.queue.items.iter().any(|job| job.id == run.id)
+        }) {
+            self.save(|run| {
+                run.phase = RunPhase::Blocked;
+                run.detail =
+                    "Execution paused. The checkpoint is available for queue approval.".into();
+            })?;
+            self.reconcile_queue()?;
+        }
+        self.save_queue(|queue| {
+            queue.enabled = true;
+            for (id, reason) in declined {
+                if let Some(job) = queue
+                    .items
+                    .iter_mut()
+                    .find(|job| job.id == id && job.state != JobState::Completed)
+                {
+                    if job.state == JobState::Pending {
+                        job.state = JobState::NeedsAttention;
+                    }
+                    job.detail = reason;
+                }
+            }
+            for job in &mut queue.items {
+                if approved.contains(&job.id) {
+                    job.context = Some(owner.clone());
+                    job.state = JobState::Pending;
+                    job.detail = "Approved for the current workspace. Waiting to continue.".into();
+                }
+            }
+        })
+    }
+
+    async fn review_queue_approval(&self, id: &str, owner: &str) -> Result<(), String> {
+        let job = self.reviewable_job(id)?.clone();
+        let run = self.saved_run(id)?;
+        if !matches!(
+            job.state,
+            JobState::Pending | JobState::NeedsAttention | JobState::Cancelled
+        ) && !(job.state == JobState::Running
+            && run
+                .as_ref()
+                .is_some_and(|run| run.phase == RunPhase::Paused))
+        {
+            return Err("Only paused or unfinished queued objectives can be approved.".into());
+        }
+        let owner = owner.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(run) = run {
+                check_resume(&job, &run, Some(&owner))
+            } else {
+                check_queued_repository(&job).map(|_| ())
+            }
+        })
+        .await
+        .map_err(|_| "Repository check stopped.")?
+    }
+
+    async fn record_independent_check(&mut self, id: &str, review: String) -> Result<(), String> {
+        let review = review.trim();
+        if review.is_empty() || review.len() > 2000 {
+            return Err("Summarize the verification results in 2,000 bytes or fewer.".into());
+        }
+        let job = self.reviewable_job(id)?;
+        if !matches!(job.state, JobState::NeedsAttention | JobState::Cancelled) {
+            return Err("Select a blocked or stopped objective with a saved worktree.".into());
+        }
+        let mut run = self
+            .saved_run(id)?
+            .ok_or("This project has no saved run to verify.")?;
+        validate_job_checkpoint(job, &run)?;
+        if run.phase == RunPhase::Completed {
+            return self.save_queue(|queue| queue.set_state(id, JobState::Completed, run.detail));
+        }
+        if !matches!(run.phase, RunPhase::Blocked | RunPhase::Stopped) || run.pending.is_some() {
+            return Err(
+                "Resolve the interrupted operation before marking this run verified.".into(),
+            );
+        }
+        let evidence = CheckEvidence {
+            exit_code: 0,
+            head: run.base.clone(),
+            fingerprint: controller_repo::fingerprint(&run).await?,
+            checked_at: now(),
+            independent_review: Some(review.into()),
+        };
+        let detail = format!("Independent verification confirmed: {review}");
+        complete_run(&mut run, evidence, &detail);
+        if self.run.as_ref().is_some_and(|current| current.id == id) {
+            self.save(|active| *active = run)?;
+        } else {
+            self.store.archive(&run)?;
+        }
+        self.save_queue(|queue| queue.set_state(id, JobState::Completed, detail))
+    }
+
     async fn start_run(
         &mut self,
         workspace_id: String,
@@ -482,17 +744,21 @@ impl Controller {
         if let Some(previous) = &self.run {
             self.store.archive(previous)?;
         }
-        job.spec.validate()?;
-        let path = job.repo;
-        let (repo, base) = tokio::task::spawn_blocking(move || controller_repo::preflight(&path))
-            .await
-            .map_err(|_| "Repository inspection stopped.")??;
-        if !job.base.is_empty() && base != job.base {
-            return Err(
-                "The repository advanced after this project was queued. Review the new revision."
-                    .into(),
-            );
+        if let Some(mut run) = self.saved_run(&job.id)? {
+            check_resume(&job, &run, job.context.as_deref())?;
+            resume_saved_run(&mut run, job.context, now());
+            self.store.save(&run)?;
+            self.run = Some(run.clone());
+            self.publish.send_replace(Some(run));
+            self.launch = launch;
+            return Ok(());
         }
+        job.spec.validate()?;
+        let pending_job = job.clone();
+        let (repo, base) =
+            tokio::task::spawn_blocking(move || check_queued_repository(&pending_job))
+                .await
+                .map_err(|_| "Repository inspection stopped.")??;
         let worktree = controller_repo::worktree_path(&repo, &job.id)
             .ok_or("Select a repository with a parent directory for the isolated worktree.")?;
         let run = RunRecord {
@@ -507,10 +773,12 @@ impl Controller {
             phase: RunPhase::Preparing,
             generation: 1,
             thread_id: None,
+            prior_threads: Vec::new(),
             turn_id: None,
             model: None,
             rejected_models: Vec::new(),
             tokens_used: 0,
+            tokens_before_thread: 0,
             next_retry_at: None,
             retries: 0,
             repairs: 0,
@@ -544,12 +812,13 @@ impl Controller {
                 RunPhase::Stopped => JobState::Cancelled,
                 _ => JobState::Running,
             };
-            if self
-                .queue
-                .items
-                .iter()
-                .any(|job| job.id == run.id && job.state != state)
-            {
+            if self.queue.items.iter().any(|job| {
+                job.id == run.id
+                    && job.state != state
+                    && (job.state == JobState::Running
+                        || run.phase == RunPhase::Completed
+                        || (run.intent == RunIntent::Running && run.owner == job.context))
+            }) {
                 let id = run.id.clone();
                 let detail = run.detail.clone();
                 self.save_queue(|queue| queue.set_state(&id, state, detail))?;
@@ -568,10 +837,16 @@ impl Controller {
         {
             return Ok(());
         }
-        if let Some(job) = self.queue.queued().cloned() {
+        if let Some(job) = self.queue.ready(now()).cloned() {
             let id = job.id.clone();
-            if job.next_recovery_at.is_some_and(|time| now() < time) {
-                return Ok(());
+            if job.context.is_none() {
+                return self.save_queue(|queue| {
+                    queue.set_state(
+                        &id,
+                        JobState::NeedsAttention,
+                        "Workspace approval required for this project.".into(),
+                    )
+                });
             }
             if job.recovery.is_some() {
                 return self.start_recovery(job);
@@ -723,9 +998,6 @@ impl Controller {
                     job.detail = error;
                 }
                 Err(error) => {
-                    if error == recovery_codex::IDENTITY_CHANGED {
-                        queue.enabled = false;
-                    }
                     job.state = JobState::NeedsAttention;
                     job.detail = if error == recovery_codex::RETRY_ANALYSIS {
                         "The Codex recovery connection repeatedly failed. Check connectivity before rerunning this project.".into()
@@ -918,6 +1190,12 @@ impl Controller {
                     .map_err(AttachError::Retry)?;
             }
         } else {
+            let remaining = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
+            if remaining == 0 {
+                return Err(AttachError::Blocked(
+                    "The saved run has used its token budget.".into(),
+                ));
+            }
             self.save(|run| run.pending = Some("createThread".into()))
                 .map_err(AttachError::Blocked)?;
             let result = rpc(&server, "thread/start", params)
@@ -938,12 +1216,16 @@ impl Controller {
                 run.pending = Some("createGoal".into());
             })
             .map_err(AttachError::Blocked)?;
+            let mut objective = run.spec.goal();
+            if !run.prior_threads.is_empty() {
+                objective.push_str("\n\nContinue from the existing files in this worktree. Inspect the saved changes and verify what remains before editing.");
+            }
             rpc(
                 &server,
                 "thread/goal/set",
                 json!({
-                    "threadId": thread, "origin": "user", "objective": run.spec.goal(),
-                    "status": "paused", "tokenBudget": run.spec.token_budget,
+                    "threadId": thread, "origin": "user", "objective": objective,
+                    "status": "paused", "tokenBudget": remaining,
                 }),
             )
             .await
@@ -979,7 +1261,12 @@ impl Controller {
         }
         let result = rpc(&server, "thread/goal/get", json!({"threadId": thread})).await?;
         let goal = &result["goal"];
-        let tokens = goal["tokensUsed"].as_u64().unwrap_or(run.tokens_used);
+        let tokens = goal["tokensUsed"]
+            .as_u64()
+            .map_or(run.tokens_used, |tokens| {
+                run.tokens_used
+                    .max(run.tokens_before_thread.saturating_add(tokens))
+            });
         if tokens != run.tokens_used {
             self.save(|run| run.tokens_used = tokens)?;
         }
@@ -1078,10 +1365,13 @@ impl Controller {
                     _ => self.pause_for_identity().await,
                 }
             }
-            Notice::Interaction => self.block("Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
+            Notice::Interaction => self.block("Execution blocked. Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
             Notice::Verification(generation, evidence) if run.generation == generation => {
                 self.verification.take();
-                self.finish_check(evidence?).await?;
+                match evidence {
+                    Ok(evidence) => self.finish_check(evidence).await?,
+                    Err(error) => self.block(format!("Verification could not finish. {error}")).await,
+                }
             }
             _ => {}
         }
@@ -1092,10 +1382,11 @@ impl Controller {
         let run = self.run()?.clone();
         if evidence.exit_code == 0 {
             self.save(|run| {
-                run.phase = RunPhase::Completed;
-                run.intent = RunIntent::Stopped;
-                run.evidence = Some(evidence);
-                run.detail = "The worktree passed the verification command.".into();
+                complete_run(
+                    run,
+                    evidence,
+                    "The worktree passed the verification command.",
+                )
             })?;
             self.disconnect().await;
             return Ok(());
@@ -1178,15 +1469,17 @@ impl Controller {
     }
 
     async fn pause_for_identity(&mut self) {
-        if self.queue.enabled {
-            if let Err(error) = self.save_queue(|queue| queue.enabled = false) {
-                self.queue.enabled = false;
-                self.publish_queue.send_replace(self.queue.clone());
-                self.block(error).await;
-                return;
-            }
-        }
-        self.block("The authenticated Codex workspace must be verified before continuing. Select the authorized context before resuming.".into()).await;
+        let queued = self
+            .run
+            .as_ref()
+            .is_some_and(|run| self.queue.items.iter().any(|job| job.id == run.id));
+        // The current app-server may already be using the new account.
+        self.disconnect().await;
+        self.block(if queued {
+            "Workspace approval required. Select this project in the queue to continue under the authenticated account.".into()
+        } else {
+            "Workspace approval required. Return to the authorized account and workspace to resume this objective.".into()
+        }).await;
     }
 
     async fn quiesce(&mut self) {
@@ -1321,19 +1614,28 @@ pub(crate) async fn queue_owner(
     server: &WorkspaceSession,
     launch: &Launch,
 ) -> Result<String, String> {
+    queue_identity(server, launch)
+        .await
+        .map(|scope| scope.owner)
+}
+
+pub(crate) async fn queue_identity(
+    server: &WorkspaceSession,
+    launch: &Launch,
+) -> Result<WorkspaceIdentity, String> {
     let home = resolve_default_codex_home().ok_or("Cannot resolve the existing Codex home.")?;
     scoped_arguments(launch)?;
     identity(server, &home, launch.args.as_deref())
         .await
-        .map(|identity| identity.owner)
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::Retry(s) => s,
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
         })
 }
 
-pub(super) struct WorkspaceIdentity {
+pub(crate) struct WorkspaceIdentity {
     pub owner: String,
+    pub label: String,
     login: String,
     user: String,
     workspace: String,
@@ -1426,8 +1728,23 @@ pub(super) async fn identity(
         )
     );
     let user = session["userId"].as_str().unwrap_or(active);
+    let workspace_name = session["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["accountId"].as_str() == Some(workspace))
+        .and_then(|row| row["name"].as_str())
+        .unwrap_or(workspace);
+    let email = session["email"]
+        .as_str()
+        .or_else(|| account.pointer("/account/email").and_then(Value::as_str));
+    let label = email.map_or_else(
+        || workspace_name.into(),
+        |email| format!("{workspace_name} · {email}"),
+    );
     Ok(WorkspaceIdentity {
         owner,
+        label,
         login: active.into(),
         user: user.into(),
         workspace: workspace.into(),
@@ -1587,6 +1904,7 @@ async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvide
         head: run.base.clone(),
         fingerprint: after,
         checked_at: now(),
+        independent_review: None,
     })
 }
 
@@ -1725,6 +2043,19 @@ mod tests {
         resumed.advance_queue().await.unwrap();
         assert_eq!(resumed.queue.items[0].state, JobState::NeedsAttention);
         assert_eq!(resumed.run().unwrap().id, ids[1]);
+        let blocked = resumed.saved_run(&ids[0]).unwrap().unwrap();
+        assert!(blocked.evidence.is_none());
+        resumed
+            .record_independent_check(&ids[0], "Saved checks passed.".into())
+            .await
+            .unwrap();
+        assert_eq!(resumed.queue.items[0].state, JobState::Completed);
+        let checked = resumed.saved_run(&ids[0]).unwrap().unwrap();
+        assert_eq!(
+            checked.evidence.unwrap().independent_review.as_deref(),
+            Some("Saved checks passed.")
+        );
+        assert_eq!(resumed.run().unwrap().id, ids[1]);
         resumed.save(|run| run.phase = RunPhase::Completed).unwrap();
         resumed.advance_queue().await.unwrap();
         assert_eq!(resumed.queue.items[1].state, JobState::Completed);
@@ -1732,6 +2063,64 @@ mod tests {
         resumed.apply(RunCommand::Pause).await.unwrap();
         assert!(!resumed.queue.enabled);
         assert_eq!(resumed.run().unwrap().phase, RunPhase::Paused);
+        resumed
+            .save(|run| {
+                run.thread_id = Some("old-thread".into());
+                run.tokens_used = 1375;
+                run.repairs = 1;
+                run.evidence = Some(CheckEvidence {
+                    exit_code: 1,
+                    head: run.base.clone(),
+                    fingerprint: "failed-check-tree".into(),
+                    checked_at: now(),
+                    independent_review: None,
+                });
+            })
+            .unwrap();
+        let original = resumed.run().unwrap().clone();
+        let edit = original.worktree.join("interrupted-edit.txt");
+        std::fs::write(&edit, b"preserve unfinished work").unwrap();
+        assert!(resumed
+            .review_queue_approval(&ids[0], "new owner")
+            .await
+            .is_err());
+        resumed
+            .review_queue_approval(&ids[2], "original owner")
+            .await
+            .unwrap();
+        resumed
+            .save_queue_approval(vec![ids[2].clone()], Vec::new(), "original owner".into())
+            .unwrap();
+        resumed.advance_queue().await.unwrap();
+        assert_eq!(
+            resumed.run().unwrap().thread_id.as_deref(),
+            Some("old-thread")
+        );
+        resumed.apply(RunCommand::Pause).await.unwrap();
+        resumed
+            .review_queue_approval(&ids[2], "new owner")
+            .await
+            .unwrap();
+        resumed
+            .save_queue_approval(vec![ids[2].clone()], Vec::new(), "new owner".into())
+            .unwrap();
+        drop(resumed);
+        let (mut resumed, _) = fixture_controller(root.join("private"));
+        resumed.advance_queue().await.unwrap();
+        let continued = resumed.run().unwrap();
+        assert_eq!(continued.id, original.id);
+        assert_eq!(continued.worktree, original.worktree);
+        assert_eq!(continued.spec, original.spec);
+        assert_eq!(continued.deadline, original.deadline);
+        assert_eq!(continued.tokens_used, 1375);
+        assert_eq!(continued.tokens_before_thread, 1375);
+        assert_eq!(continued.repairs, 1);
+        assert_eq!(continued.evidence.as_ref().unwrap().exit_code, 1);
+        assert_eq!(continued.owner.as_deref(), Some("new owner"));
+        assert!(continued.thread_id.is_none());
+        assert_eq!(continued.prior_threads, vec!["old-thread".to_string()]);
+        assert_eq!(std::fs::read(edit).unwrap(), b"preserve unfinished work");
+        assert_eq!(resumed.queue.items.len(), 3);
         drop(resumed);
         std::fs::remove_dir_all(root).unwrap();
     }

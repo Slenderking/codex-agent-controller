@@ -22,7 +22,7 @@ export type ControllerRun = {
   nextRetryAt: number | null;
   tokensUsed: number;
   pending?: string;
-  evidence: { exitCode: number; head: string; fingerprint: string; checkedAt: number } | null;
+  evidence: { exitCode: number; head: string; fingerprint: string; checkedAt: number; independentReview?: string } | null;
 };
 
 export type ControllerEnvironment = {
@@ -149,6 +149,8 @@ export type ProjectQueue = {
     spec: RunSpec;
     sourceRevision?: string;
     recoveryPlan?: RecoveryPlan;
+    recoveryReviewRequired?: boolean;
+    worktree?: string | null;
     state: "pending" | "analyzing" | "running" | "needsAttention" | "completed" | "cancelled";
     detail: string;
   }>;

@@ -101,7 +101,9 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             {run.model && <div>Model · {run.model}</div>}
             <div>{run.tokensUsed.toLocaleString()} of {run.spec.tokenBudget.toLocaleString()} tokens used</div>
             {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleTimeString()}</div>}
-            {run.evidence && <div>Verification exit code {run.evidence.exitCode} on {run.evidence.head.slice(0, 8)}</div>}
+            {run.evidence && <div>{run.evidence.independentReview
+              ? `Independent verification recorded on ${run.evidence.head.slice(0, 8)}`
+              : `Verification exit code ${run.evidence.exitCode} on ${run.evidence.head.slice(0, 8)}`}</div>}
             {!terminal && (
               <div className="controller-actions">
                 {live

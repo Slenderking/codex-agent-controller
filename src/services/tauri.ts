@@ -33,8 +33,16 @@ export function getWorkspacePreferences(workspaceId: string, edit?: WorkspacePre
   return invoke<WorkspacePreferences>("controller_workspace_preferences", { workspaceId, edit });
 }
 
-export function requeueProject(workspaceId: string, jobId: string) {
-  return invoke<void>("controller_requeue_project", { workspaceId, jobId });
+export function getProjectQueueScope(workspaceId: string) {
+  return invoke<{ authorization: string; label: string }>("controller_queue_scope", { workspaceId });
+}
+
+export function approveProjectQueue(workspaceId: string, jobIds: string[], authorization: string) {
+  return invoke<void>("controller_approve_project_queue", { workspaceId, jobIds, authorization });
+}
+
+export function recordIndependentCheck(jobId: string, review: string, confirmed: boolean) {
+  return invoke<void>("controller_record_independent_check", { jobId, review, confirmed });
 }
 
 export function getIntegrationRegistry() {
