@@ -41,7 +41,7 @@ it("keeps a remembered profile distinct from the active session and saves exact 
 
   expect(await screen.findByText(/77% remaining/)).toBeTruthy();
   const remembered = screen.getByRole("region", { name: "remembered@example.invalid" });
-  expect(within(remembered).getByText(/sign-in required/)).toBeTruthy();
+  expect(within(remembered).getByText(/authentication unverified here/)).toBeTruthy();
   expect(within(remembered).queryByRole("button", { name: /Switch/ })).toBeNull();
   fireEvent.change(screen.getByLabelText("Project"), { target: { value: project } });
   fireEvent.click(screen.getByLabelText(/Restrict execution/));

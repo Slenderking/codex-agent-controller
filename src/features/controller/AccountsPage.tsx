@@ -151,7 +151,7 @@ export function AccountsPage() {
       </section>
       {view?.accounts.map((account) => <section key={account.id} className="controller-list" aria-label={account.email ?? "ChatGPT profile"}>
         <h3>{account.email || "ChatGPT profile"}</h3>
-        <span>{account.active ? "Authenticated now" : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered profile · sign-in required"}</span>
+        <span>{account.active ? "Authenticated now" : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered account · authentication unverified here"}</span>
         {account.workspaces.map((workspace) => <div key={workspace.id} className="controller-list-row">
           <div>
             <strong>{workspaceName(workspace)}</strong>
