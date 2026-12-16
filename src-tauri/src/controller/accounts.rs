@@ -118,6 +118,11 @@ pub(crate) async fn controller_accounts(
                 let (limits, models) =
                     tokio::join!(scoped_usage(&server, &current), model_catalog(&server));
                 if list["activeSessionId"].as_str() == Some(&current.login)
+                    && sessions(&list).any(|row| {
+                        row["sessionId"].as_str() == Some(&current.login)
+                            && row["selectedWorkspaceAccountId"].as_str()
+                                == Some(&current.workspace)
+                    })
                     && queue_identity(&server, &launch)
                         .await
                         .is_ok_and(|after| after.owner == current.owner)
@@ -234,16 +239,19 @@ pub(crate) async fn controller_accounts(
     if scope.is_some() || !prefs.accounts.is_empty() || !prefs.project_contexts.is_empty() {
         save_account_preferences(&path, &prefs)?;
     }
-    let saved_switch = live["supportsChatgptAccountSwitching"].as_bool() == Some(true);
+    let saved_switch = live["supportsChatgptAccountSwitching"].as_bool();
     let accounts: Vec<_> = prefs
         .accounts
         .iter()
         .map(|(user, account)| {
             let active = scope.as_ref().filter(|scope| &scope.user == user);
-            let session = sessions(&live).find(|row| {
-                active.is_some_and(|scope| row["sessionId"].as_str() == Some(&scope.login))
-                    || (saved_switch && row["userId"].as_str() == Some(user))
-            });
+            let session = if let Some(active) = active {
+                sessions(&live).find(|row| row["sessionId"].as_str() == Some(&active.login))
+            } else if saved_switch == Some(true) {
+                sessions(&live).find(|row| row["userId"].as_str() == Some(user))
+            } else {
+                None
+            };
             let workspaces: Vec<_> = account
                 .workspaces
                 .iter()

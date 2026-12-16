@@ -24,7 +24,7 @@ function UsageRow({ name, window }: { name: string; window: UsageWindow | null }
 }
 
 function withoutLiveStatus(previous: AccountsView | null): AccountsView | null {
-  return previous && { ...previous, status: "Checking Codex sign-in…",
+  return previous && { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null,
     usage: null, models: [], accounts: previous.accounts.map((account) => ({
       ...account, active: false, sessionId: null,
       workspaces: account.workspaces.map((item) => ({ ...item, active: false, access: null })),
@@ -119,7 +119,7 @@ export function AccountsPage() {
         })}>{loginWorkspace ? "Sign in with ChatGPT" : "Open official sign-in instructions"}</button>
       </div>
       <div>{view?.status ?? "Checking Codex sign-in…"}</div>
-      {view && !view.supportsSavedSwitch && <p className="settings-help">This Codex installation supports one active ChatGPT login. Sign in through Codex to change accounts. The controller remembers your workspace preferences and project permissions.</p>}
+      {view?.supportsSavedSwitch === false && <p className="settings-help">This Codex installation supports one active ChatGPT login. Sign in through Codex to change accounts. The controller remembers your workspace preferences and project permissions.</p>}
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
       {handoff && <div>
         <p>Complete sign-in through Codex, then refresh to confirm the active account.</p>
