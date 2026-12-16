@@ -14,6 +14,7 @@ import ServerCog from "lucide-react/dist/esm/icons/server-cog";
 import Bot from "lucide-react/dist/esm/icons/bot";
 import Info from "lucide-react/dist/esm/icons/info";
 import { PanelNavItem, PanelNavList } from "@/features/design-system/components/panel/PanelPrimitives";
+import { isMobilePlatform } from "@utils/platformPaths";
 import type { CodexSection } from "./settingsTypes";
 
 type SettingsNavProps = {
@@ -48,7 +49,7 @@ export function SettingsNav({
         >
           Environments
         </PanelNavItem>
-        <PanelNavItem
+        {!isMobilePlatform() && <PanelNavItem
           className="settings-nav"
           icon={<Users aria-hidden />}
           active={activeSection === "accounts"}
@@ -56,7 +57,7 @@ export function SettingsNav({
           onClick={() => onSelectSection("accounts")}
         >
           Accounts &amp; Workspaces
-        </PanelNavItem>
+        </PanelNavItem>}
         <PanelNavItem
           className="settings-nav"
           icon={<Plug aria-hidden />}

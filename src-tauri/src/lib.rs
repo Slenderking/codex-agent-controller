@@ -286,9 +286,13 @@ pub fn run() {
             controller::controller_control,
             #[cfg(desktop)]
             controller::controller_environment,
+            #[cfg(desktop)]
             controller::controller_queue_scope,
+            #[cfg(desktop)]
             controller::accounts::controller_accounts,
+            #[cfg(desktop)]
             controller::controller_approve_project_queue,
+            #[cfg(desktop)]
             controller::controller_record_independent_check,
             #[cfg(desktop)]
             controller::controller_switch_workspace,

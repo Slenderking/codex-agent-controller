@@ -48,7 +48,8 @@
 
 .controller-accounts,
 .controller-accounts .controller-list,
-.controller-accounts .controller-form {
+.controller-accounts .controller-form,
+.controller-accounts label {
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }
