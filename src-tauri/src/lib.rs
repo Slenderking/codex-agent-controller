@@ -291,6 +291,8 @@ pub fn run() {
             #[cfg(desktop)]
             controller::accounts::controller_accounts,
             #[cfg(desktop)]
+            controller::profiles::controller_profile_login,
+            #[cfg(desktop)]
             controller::controller_approve_project_queue,
             #[cfg(desktop)]
             controller::controller_record_independent_check,

@@ -38,6 +38,10 @@ pub(crate) struct ProjectContext {
 pub(crate) struct ControllerPreferences {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_contexts: BTreeMap<PathBuf, Vec<ProjectContext>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_labels: BTreeMap<uuid::Uuid, String>,
     #[serde(flatten)]
     pub accounts: BTreeMap<String, WorkspacePreferences>,
 }
@@ -131,6 +135,7 @@ pub(crate) enum RunPhase {
     Preparing,
     Running,
     WaitingForUsage,
+    WaitingForAuthentication,
     Reconnecting,
     Verifying,
     Paused,
@@ -231,6 +236,8 @@ pub(crate) struct RunRecord {
     pub pending: Option<String>,
     // Opaque digest of app-server account, workspace and launch context.
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<uuid::Uuid>,
 }
 
 impl RunRecord {

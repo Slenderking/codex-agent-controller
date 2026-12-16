@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
-import { subscribeAppServerEvents } from "@services/events";
+import { subscribeAppServerEvents, subscribeControllerProfileLogin } from "@services/events";
 import {
-  connectWorkspace, getControllerAccounts, listWorkspaces, runCodexLogin, switchControllerWorkspace,
+  getControllerAccounts, listWorkspaces, manageControllerProfileLogin, switchControllerWorkspace,
 } from "@services/tauri";
 import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, UsageWindow } from "./types";
 import "./controller.css";
@@ -39,6 +38,7 @@ export function AccountsPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [handoff, setHandoff] = useState(false);
+  const [loginResult, setLoginResult] = useState("");
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
   const invalidateRequest = useCallback(() => { revision.current++; }, []);
@@ -48,6 +48,7 @@ export function AccountsPage() {
       const current = await getControllerAccounts(edit);
       if (request === revision.current) {
         setView(current);
+        setHandoff(current.profileLoginPending);
         setClock(Date.now());
         setError("");
       }
@@ -70,13 +71,17 @@ export function AccountsPage() {
     void refresh();
     const stop = subscribeAppServerEvents(({ message }) => {
       if (message.method === "account/updated" || message.method === "account/login/completed") {
-        if (message.method === "account/login/completed") setHandoff(false);
         setView(withoutLiveStatus);
         void refresh();
       }
     });
+    const stopProfileLogin = subscribeControllerProfileLogin((success) => {
+      setHandoff(false);
+      setLoginResult(success ? "" : "Codex sign-in did not finish. You can try again.");
+      void refresh();
+    });
     const timer = window.setInterval(() => setClock(Date.now()), 15_000);
-    return () => { active = false; invalidateRequest(); stop(); window.clearInterval(timer); };
+    return () => { active = false; invalidateRequest(); stop(); stopProfileLogin(); window.clearInterval(timer); };
   }, [invalidateRequest, refresh]);
 
   const act = async (operation: () => Promise<void>) => {
@@ -86,6 +91,11 @@ export function AccountsPage() {
     finally { setBusy(false); }
   };
   const edit = (value: AccountEdit) => void act(() => refresh(value));
+  const signIn = (action: "add" | "signIn" | "cancel") => void act(async () => {
+    setLoginResult("");
+    await manageControllerProfileLogin(action);
+    await refresh();
+  });
   const selectedProject = view?.projects.find((item) => item.path === project);
   const contextOptions = (view?.accounts ?? []).flatMap((account) => account.workspaces.map((workspace) => ({
     user: account.id, workspace: workspace.id,
@@ -106,30 +116,27 @@ export function AccountsPage() {
 
   return <SettingsSection title="Accounts & Workspaces" subtitle="Manage Codex sign-in and choose where the controller may run each project.">
     <div className="controller-environment controller-accounts">
+      <label>Codex profile for new queue approvals
+        <select value={view?.executionProfile ?? ""} disabled={!view || busy || handoff}
+          onChange={(event) => edit({ action: "selectProfile", profile: event.target.value || null })}>
+          <option value="">Existing Codex environment</option>
+          {view?.profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.label}</option>)}
+        </select>
+      </label>
       <div className="controller-actions">
         <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => refresh())}>Refresh accounts and usage</button>
-        <button type="button" className="primary" disabled={busy || handoff} onClick={() => void act(async () => {
-          if (!loginWorkspace) {
-            await openUrl("https://learn.chatgpt.com/docs/auth");
-          } else {
-            await connectWorkspace(loginWorkspace);
-            const login = await runCodexLogin(loginWorkspace);
-            await openUrl(login.authUrl);
-          }
-          setHandoff(true);
-        })}>{loginWorkspace ? "Sign in with ChatGPT" : "Open official sign-in instructions"}</button>
+        <button type="button" className="primary" disabled={busy || handoff} onClick={() => signIn("signIn")}>Sign in to selected profile</button>
+        <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("add")}>Add isolated profile</button>
       </div>
       <div>{view?.status ?? "Checking Codex sign-in…"}</div>
       {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
-      {view?.supportsSavedSwitch === false && <p className="settings-help">This Codex installation supports one active ChatGPT login. Sign in through Codex to change accounts. The controller remembers your workspace preferences and project permissions.</p>}
+      {view?.supportsSavedSwitch === false && <p className="settings-help">Each Codex profile has one active ChatGPT login. Isolated profiles use separate Codex history and sign-in. Existing jobs keep their approved profile.</p>}
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
       {handoff && <div>
         <p>Complete sign-in through Codex, then refresh to confirm the active account.</p>
-        <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
-          await refresh();
-          setHandoff(false);
-        })}>Check sign-in</button>
+        <button type="button" className="ghost" disabled={busy} onClick={() => signIn("cancel")}>Cancel sign-in</button>
       </div>}
+      {loginResult && <div role="status">{loginResult}</div>}
       {error && <div role="alert" className="controller-error">{error}</div>}
       <section className="controller-list" aria-label="Live usage">
         <h3>Live Codex usage</h3>
@@ -161,7 +168,7 @@ export function AccountsPage() {
           {!workspace.active && workspace.enabled && workspace.access && account.sessionId && <button
             type="button" className="ghost" disabled={busy || handoff} onClick={() => void act(async () => {
               if (!account.sessionId) return;
-              await switchControllerWorkspace(loginWorkspace, account.sessionId, workspace.id);
+              await switchControllerWorkspace(view.executionProfile ? null : loginWorkspace, account.sessionId, workspace.id);
               setView(withoutLiveStatus);
               await refresh();
             })}>Switch to {workspaceName(workspace)}</button>}

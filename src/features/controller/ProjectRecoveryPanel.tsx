@@ -87,6 +87,16 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
     try { await operation(); } catch (failure) { setError(String(failure)); }
     finally { setBusy(false); }
   };
+  const approveSelection = (start: boolean) => void act(async () => {
+    if (!scope) return;
+    try {
+      await approveProjectQueue(queueSelection, scope.authorization, start);
+      setQueueSelection([]);
+      setQueue(await getProjectQueue());
+    } finally {
+      setScopeRevision((revision) => revision + 1);
+    }
+  });
   const scan = async (source: ProjectSource) => {
     if (isConnectedHistory(source.kind)) await connectWorkspace(workspace.id);
     const items = await discoverProjects(workspace.id, source);
@@ -287,16 +297,10 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             <p className="settings-help">Select the saved objectives and local worktrees you are authorized to share with this workspace. Git and provider permissions still apply. If a project is active, pause it before approving.</p>
             {scope && <p>Signed in to {scope.label}</p>}
             {!scope && <button type="button" className="ghost" disabled={busy} onClick={() => setScopeRevision((revision) => revision + 1)}>Refresh authenticated workspace</button>}
-            <button type="button" className="primary" disabled={busy || !scope || !queueSelection.length} onClick={() => void act(async () => {
-              if (!scope) return;
-              try {
-                await approveProjectQueue(queueSelection, scope.authorization);
-                setQueueSelection([]);
-                setQueue(await getProjectQueue());
-              } finally {
-                setScopeRevision((revision) => revision + 1);
-              }
-            })}>Approve selected and run</button>
+            <div className="controller-actions">
+              <button type="button" className="ghost" disabled={busy || !scope || !queueSelection.length} onClick={() => approveSelection(false)}>Approve and keep paused</button>
+              <button type="button" className="primary" disabled={busy || !scope || !queueSelection.length} onClick={() => approveSelection(true)}>Approve selected and run</button>
+            </div>
           </details>}
           {queue?.items.map((job) => <div key={job.id} className="controller-list-row">
             <div><strong>{job.spec.objective}</strong>

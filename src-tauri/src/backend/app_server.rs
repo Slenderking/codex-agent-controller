@@ -851,6 +851,47 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
     client_version: String,
     event_sink: E,
 ) -> Result<Arc<WorkspaceSession>, String> {
+    spawn_session(
+        entry,
+        default_codex_bin,
+        codex_args,
+        codex_home,
+        client_version,
+        event_sink,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn spawn_isolated_workspace_session<E: EventSink>(
+    entry: WorkspaceEntry,
+    default_codex_bin: Option<String>,
+    codex_args: Option<String>,
+    codex_home: Option<PathBuf>,
+    client_version: String,
+    event_sink: E,
+) -> Result<Arc<WorkspaceSession>, String> {
+    spawn_session(
+        entry,
+        default_codex_bin,
+        codex_args,
+        codex_home,
+        client_version,
+        event_sink,
+        true,
+    )
+    .await
+}
+
+async fn spawn_session<E: EventSink>(
+    entry: WorkspaceEntry,
+    default_codex_bin: Option<String>,
+    codex_args: Option<String>,
+    codex_home: Option<PathBuf>,
+    client_version: String,
+    event_sink: E,
+    isolated_auth: bool,
+) -> Result<Arc<WorkspaceSession>, String> {
     let codex_bin = default_codex_bin;
     let _ = check_codex_installation(codex_bin.clone()).await?;
 
@@ -860,7 +901,13 @@ pub(crate) async fn spawn_workspace_session<E: EventSink>(
         vec!["app-server".to_string()],
     )?;
     for (key, _) in env::vars_os() {
-        if parent_codex_variable(&key.to_string_lossy()) {
+        let name = key.to_string_lossy();
+        if parent_codex_variable(&name)
+            || (isolated_auth
+                && ["CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"]
+                    .iter()
+                    .any(|credential| name.eq_ignore_ascii_case(credential)))
+        {
             command.env_remove(key);
         }
     }

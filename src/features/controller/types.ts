@@ -1,5 +1,5 @@
 export type RunPhase =
-  | "preparing" | "running" | "waitingForUsage" | "reconnecting" | "verifying"
+  | "preparing" | "running" | "waitingForUsage" | "waitingForAuthentication" | "reconnecting" | "verifying"
   | "paused" | "stopped" | "completed" | "blocked";
 
 export type RunSpec = {
@@ -68,6 +68,9 @@ export type AccountsView = {
   status: string;
   supportsSavedSwitch: boolean | null;
   membershipVerified: boolean;
+  executionProfile: string | null;
+  profiles: Array<{ id: string; label: string }>;
+  profileLoginPending: boolean;
   accounts: AccountProfile[];
   projects: Array<{ name: string; path: string; allowed: ExecutionContext[] | null }>;
   models: string[];
@@ -80,6 +83,7 @@ export type AccountsView = {
   } | null;
 };
 export type AccountEdit =
+  | { action: "selectProfile"; profile: string | null }
   | { action: "workspaceEnabled"; user: string; workspace: string; enabled: boolean }
   | { action: "preference"; user: string; workspace: string; preferred: boolean; model: string | null }
   | { action: "project"; project: string; allowed: ExecutionContext[] | null };

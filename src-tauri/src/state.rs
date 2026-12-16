@@ -45,6 +45,8 @@ pub(crate) struct AppState {
     pub(crate) remote_backend: Mutex<Option<crate::remote_backend::RemoteBackend>>,
     pub(crate) storage_path: PathBuf,
     pub(crate) settings_path: PathBuf,
+    #[cfg(desktop)]
+    pub(crate) account_homes: Option<PathBuf>,
     pub(crate) app_settings: Mutex<AppSettings>,
     pub(crate) dictation: Mutex<DictationState>,
     pub(crate) codex_login_cancels: Mutex<HashMap<String, CodexLoginCancelState>>,
@@ -69,6 +71,12 @@ impl AppState {
             remote_backend: Mutex::new(None),
             storage_path,
             settings_path,
+            #[cfg(desktop)]
+            account_homes: app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|path| path.join("account-homes")),
             app_settings: Mutex::new(app_settings),
             dictation: Mutex::new(DictationState::default()),
             codex_login_cancels: Mutex::new(HashMap::new()),
