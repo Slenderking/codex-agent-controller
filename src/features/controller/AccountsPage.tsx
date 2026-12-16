@@ -105,7 +105,7 @@ export function AccountsPage() {
   const currentUsage = usage && clock - usage.checkedAt * 1000 < 90_000;
 
   return <SettingsSection title="Accounts & Workspaces" subtitle="Manage Codex sign-in and choose where the controller may run each project.">
-    <div className="controller-environment">
+    <div className="controller-environment controller-accounts">
       <div className="controller-actions">
         <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => refresh())}>Refresh accounts and usage</button>
         <button type="button" className="primary" disabled={busy || handoff} onClick={() => void act(async () => {
@@ -200,6 +200,7 @@ export function AccountsPage() {
           </select>
         </label>
         {selectedProject && <form key={`${project}:${JSON.stringify(selectedProject.allowed)}`} className="controller-form" onSubmit={saveProject}>
+          <div className="controller-path">{selectedProject.path}</div>
           <p className="settings-help">These permissions govern autonomous execution. Queue approval, Git access and sandbox approvals still apply.</p>
           <label><span><input type="checkbox" checked={restricted} disabled={busy}
             onChange={(event) => setRestricted(event.target.checked)} /> Restrict execution to selected accounts and workspaces</span></label>
