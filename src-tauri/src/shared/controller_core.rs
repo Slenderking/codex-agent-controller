@@ -1776,7 +1776,7 @@ pub(super) async fn identity(
     })
 }
 
-pub(super) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
+pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
     let mut args = parse_codex_args(launch.args.as_deref())?;
     let safe_profile = |value: &str| {
         !value.is_empty()
