@@ -10,7 +10,7 @@ use super::{
     save_account_preferences, ControllerState,
 };
 use crate::backend::app_server::WorkspaceSession;
-use crate::shared::controller_core::{model_catalog, queue_identity, rpc, scoped_usage};
+use crate::shared::controller_core::{model_catalog, queue_identity, rpc, scoped_usage, Launch};
 use crate::shared::controller_store::{read_preferences, ControllerPreferences, ProjectContext};
 use crate::state::AppState;
 
@@ -43,6 +43,19 @@ pub(crate) enum AccountEdit {
     SelectProfile {
         profile: Option<uuid::Uuid>,
     },
+    ActivateProfileWorkspace {
+        profile: Option<uuid::Uuid>,
+        session_id: String,
+        workspace: String,
+    },
+}
+
+struct ObservedSession {
+    profile: Option<uuid::Uuid>,
+    session: Value,
+    membership_verified: bool,
+    authenticated: bool,
+    usage: Option<Value>,
 }
 
 async fn listed_sessions(server: &WorkspaceSession) -> Result<Value, String> {
@@ -60,6 +73,66 @@ fn sessions(value: &Value) -> impl Iterator<Item = &Value> {
 
 fn memberships(value: &Value) -> impl Iterator<Item = &Value> {
     value["workspaces"].as_array().into_iter().flatten()
+}
+
+async fn usage_view(
+    server: &WorkspaceSession,
+    scope: &crate::shared::controller_core::WorkspaceIdentity,
+) -> Option<Value> {
+    let report = scoped_usage(server, scope).await.ok()??;
+    Some(json!({
+        "workspace":scope.workspace,"checkedAt":chrono::Utc::now().timestamp(),
+        "ordinaryUsageAllowed":report["ordinaryUsageAllowed"],
+        "primary":report["rateLimits"]["primary"],"secondary":report["rateLimits"]["secondary"]
+    }))
+}
+
+fn collect_observations(
+    observations: &mut BTreeMap<String, ObservedSession>,
+    prefs: &mut ControllerPreferences,
+    launch: &Launch,
+    list: &Value,
+    scope: &crate::shared::controller_core::WorkspaceIdentity,
+    membership_verified: bool,
+    usage: Option<Value>,
+) {
+    remember_sessions(prefs, list, &scope.user);
+    let account = prefs.accounts.entry(scope.user.clone()).or_default();
+    account
+        .workspaces
+        .entry(scope.workspace.clone())
+        .or_default();
+    if let Some(profile) = launch.auth_profile {
+        prefs.profile_labels.insert(
+            profile,
+            account
+                .email
+                .clone()
+                .unwrap_or_else(|| "ChatGPT profile".into()),
+        );
+    }
+    let supports_saved = list["supportsChatgptAccountSwitching"].as_bool() == Some(true);
+    for session in sessions(list) {
+        let authenticated = session["sessionId"].as_str() == Some(&scope.login);
+        if !authenticated && !supports_saved {
+            continue;
+        }
+        let Some(user) = session["userId"]
+            .as_str()
+            .or(authenticated.then_some(&scope.user))
+        else {
+            continue;
+        };
+        observations
+            .entry(user.to_owned())
+            .or_insert_with(|| ObservedSession {
+                profile: launch.auth_profile,
+                session: session.clone(),
+                membership_verified,
+                authenticated,
+                usage: if authenticated { usage.clone() } else { None },
+            });
+    }
 }
 
 async fn projects(state: &AppState, controller: &ControllerState) -> BTreeMap<PathBuf, String> {
@@ -106,8 +179,28 @@ pub(crate) async fn controller_accounts(
     let path = preferences_path(&state);
     let mut launch = execution_launch(&state).await?;
     let mut prefs = read_preferences(&path)?;
+    let login_pending = controller.profile_login.lock().await.is_some();
+    let mut profiles = super::profiles::local_profiles(&launch);
+    profiles.sort_unstable();
+    if let Some(AccountEdit::ActivateProfileWorkspace {
+        profile,
+        session_id,
+        workspace,
+    }) = &edit
+    {
+        if login_pending {
+            return Err("Finish or cancel the pending Codex sign-in before switching.".into());
+        }
+        check_shared_account(&app)?;
+        launch.auth_profile = *profile;
+        let server = account_server(&state, &launch).await?;
+        let switched = switch_scope(&server, &prefs, session_id, workspace).await;
+        server.close_owned().await;
+        switched?;
+        prefs.execution_profile = *profile;
+    }
     if let Some(AccountEdit::SelectProfile { profile }) = &edit {
-        if controller.profile_login.lock().await.is_some() {
+        if login_pending {
             return Err(
                 "Finish or cancel the pending Codex sign-in before selecting another profile."
                     .into(),
@@ -124,6 +217,7 @@ pub(crate) async fn controller_accounts(
     let mut scope = None;
     let mut membership_verified = false;
     let mut status = "Unable to verify the current Codex session";
+    let mut observations = BTreeMap::new();
     if let Ok(server) = account_server(&state, &launch).await {
         let fresh = listed_sessions(&server).await;
         let fresh_membership = fresh.is_ok();
@@ -141,7 +235,7 @@ pub(crate) async fn controller_accounts(
             }
             if let Ok(current) = queue_identity(&server, &launch).await {
                 let (limits, models) =
-                    tokio::join!(scoped_usage(&server, &current), model_catalog(&server));
+                    tokio::join!(usage_view(&server, &current), model_catalog(&server));
                 if list["activeSessionId"].as_str() == Some(&current.login)
                     && sessions(&list).any(|row| {
                         row["sessionId"].as_str() == Some(&current.login)
@@ -152,15 +246,7 @@ pub(crate) async fn controller_accounts(
                         .await
                         .is_ok_and(|after| after.owner == current.owner)
                 {
-                    if let Ok(Some(report)) = limits {
-                        usage = Some(json!({
-                            "workspace":current.workspace,
-                            "checkedAt":chrono::Utc::now().timestamp(),
-                            "ordinaryUsageAllowed":report["ordinaryUsageAllowed"],
-                            "primary":report["rateLimits"]["primary"],
-                            "secondary":report["rateLimits"]["secondary"]
-                        }));
-                    }
+                    usage = limits;
                     if let Ok(models) = models {
                         model_ids.extend(
                             models["data"]
@@ -172,23 +258,15 @@ pub(crate) async fn controller_accounts(
                     }
                     status = "Signed in";
                     membership_verified = fresh_membership;
-                    remember_sessions(&mut prefs, &list, &current.user);
-                    prefs
-                        .accounts
-                        .entry(current.user.clone())
-                        .or_default()
-                        .workspaces
-                        .entry(current.workspace.clone())
-                        .or_default();
-                    if let Some(profile) = launch.auth_profile {
-                        prefs.profile_labels.insert(
-                            profile,
-                            prefs.accounts[&current.user]
-                                .email
-                                .clone()
-                                .unwrap_or_else(|| "ChatGPT profile".into()),
-                        );
-                    }
+                    collect_observations(
+                        &mut observations,
+                        &mut prefs,
+                        &launch,
+                        &list,
+                        &current,
+                        fresh_membership,
+                        usage.clone(),
+                    );
                     live = list;
                     scope = Some(current);
                 }
@@ -196,12 +274,51 @@ pub(crate) async fn controller_accounts(
         }
         server.close_owned().await;
     }
+    if !login_pending {
+        // Refresh each independently authenticated home without switching its login.
+        // A single failing or signed-out home does not invalidate the other profiles.
+        for profile in std::iter::once(None).chain(profiles.iter().copied().map(Some)) {
+            if profile == launch.auth_profile {
+                continue;
+            }
+            let other = Launch {
+                auth_profile: profile,
+                ..launch.clone()
+            };
+            let Ok(server) = account_server(&state, &other).await else {
+                continue;
+            };
+            if let (Ok(list), Ok(current)) = (
+                listed_sessions(&server).await,
+                queue_identity(&server, &other).await,
+            ) {
+                if list["activeSessionId"].as_str() == Some(&current.login) {
+                    let limits = usage_view(&server, &current).await;
+                    if queue_identity(&server, &other)
+                        .await
+                        .is_ok_and(|after| after.owner == current.owner)
+                    {
+                        collect_observations(
+                            &mut observations,
+                            &mut prefs,
+                            &other,
+                            &list,
+                            &current,
+                            true,
+                            limits,
+                        );
+                    }
+                }
+            }
+            server.close_owned().await;
+        }
+    }
     if let Some(edit) = edit {
         if !matches!(&edit, AccountEdit::SelectProfile { .. }) {
             check_shared_account(&app)?;
         }
         match edit {
-            AccountEdit::SelectProfile { .. } => {}
+            AccountEdit::SelectProfile { .. } | AccountEdit::ActivateProfileWorkspace { .. } => {}
             AccountEdit::AccountEnabled { user, enabled } => {
                 let account = prefs.accounts.get_mut(&user).ok_or("Unknown account profile.")?;
                 account.disabled = !enabled;
@@ -292,13 +409,8 @@ pub(crate) async fn controller_accounts(
         .iter()
         .map(|(user, account)| {
             let active = scope.as_ref().filter(|scope| &scope.user == user);
-            let session = if let Some(active) = active {
-                sessions(&live).find(|row| row["sessionId"].as_str() == Some(&active.login))
-            } else if saved_switch == Some(true) {
-                sessions(&live).find(|row| row["userId"].as_str() == Some(user))
-            } else {
-                None
-            };
+            let observed = observations.get(user);
+            let session = observed.map(|entry| &entry.session);
             let workspaces: Vec<_> = account
                 .workspaces
                 .iter()
@@ -308,12 +420,15 @@ pub(crate) async fn controller_accounts(
                             .find(|workspace| workspace["accountId"].as_str() == Some(id))
                     });
                     json!({"id":id,"name":item.name,"kind":item.kind,"enabled":!item.disabled,
-                "access":membership.filter(|_| membership_verified).map(eligible),"model":account.models.get(id),
+                "access":membership.filter(|_| observed.is_some_and(|entry| entry.membership_verified)).map(eligible),"model":account.models.get(id),
                 "active":active.is_some_and(|scope| &scope.workspace == id)})
                 })
                 .collect();
             json!({"id":user,"email":account.email,"active":active.is_some(),"enabled":!account.disabled,
             "sessionId":session.and_then(|s| s["sessionId"].as_str()),
+            "profile":observed.and_then(|entry| entry.profile),
+            "authenticated":observed.is_some_and(|entry| entry.authenticated),
+            "usage":observed.and_then(|entry| entry.usage.as_ref()),
             "preferredWorkspace":account.preferred_workspace,"workspaces":workspaces})
         })
         .collect();
@@ -324,13 +439,12 @@ pub(crate) async fn controller_accounts(
             "path":crate::utils::normalize_windows_namespace_path(&path.to_string_lossy())})
         })
         .collect();
-    let mut profiles = super::profiles::local_profiles(&launch);
-    profiles.sort_unstable();
     let profiles: Vec<_> = profiles.iter().map(|id| {
         json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8]))})
     }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
+        "selectedSavedSessions":sessions(&live).count(),
         "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
         "executionProfile":prefs.execution_profile,"profiles":profiles,
         "profileLoginPending":controller.profile_login.lock().await.is_some()}),
@@ -401,6 +515,31 @@ pub(super) async fn switch_scope(
     if let Some(reason) = prefs.disabled_context(user, account_id) {
         return Err(reason.into());
     }
+    if active != Some(session_id) {
+        let selected = account["selectedWorkspaceAccountId"]
+            .as_str()
+            .ok_or("Codex did not report the saved account's selected workspace.")?;
+        if selected != account_id {
+            switch_verified(server, session_id, selected).await?;
+            let refreshed = listed_sessions(server).await?;
+            if !sessions(&refreshed).any(|session| {
+                session["sessionId"].as_str() == Some(session_id)
+                    && memberships(session).any(|item| {
+                        item["accountId"].as_str() == Some(account_id) && eligible(item)
+                    })
+            }) {
+                return Err("The saved account is active, but Codex could not confirm access to the requested workspace.".into());
+            }
+        }
+    }
+    switch_verified(server, session_id, account_id).await
+}
+
+async fn switch_verified(
+    server: &WorkspaceSession,
+    session_id: &str,
+    account_id: &str,
+) -> Result<(), String> {
     let response = rpc(
         server,
         "accountSession/switch",
@@ -422,4 +561,84 @@ pub(super) async fn switch_scope(
         return Err("Codex did not confirm the requested session and workspace.".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combines_three_accounts_and_keeps_saved_workspace_preferences() {
+        let shared = Launch {
+            bin: None,
+            args: None,
+            preferences: None,
+            account_homes: None,
+            auth_profile: None,
+        };
+        let private = Launch {
+            auth_profile: Some(uuid::Uuid::new_v4()),
+            ..shared.clone()
+        };
+        let mut prefs = ControllerPreferences::default();
+        prefs
+            .accounts
+            .entry("first".into())
+            .or_default()
+            .workspaces
+            .entry("business".into())
+            .or_default()
+            .disabled = true;
+        let mut observations = BTreeMap::new();
+        let session = |user: &str, workspace, workspaces| {
+            json!({
+                "userId":user,"sessionId":user,"selectedWorkspaceAccountId":workspace,"workspaces":workspaces
+            })
+        };
+        let personal =
+            json!({"accountId":"personal","kind":"personal","canAccessWithSession":true});
+        let business =
+            json!({"accountId":"business","kind":"workspace","canAccessWithSession":true});
+        let record = |id: &str, rows| json!({"activeSessionId":id,"supportsChatgptAccountSwitching":true,"sessions":rows});
+        let scope = |id: &str, workspace: &str| crate::shared::controller_core::WorkspaceIdentity {
+            owner: id.into(),
+            label: id.into(),
+            login: id.into(),
+            user: id.into(),
+            workspace: workspace.into(),
+        };
+        collect_observations(
+            &mut observations,
+            &mut prefs,
+            &shared,
+            &record(
+                "first",
+                vec![
+                    session("first", "business", vec![personal.clone(), business]),
+                    session("second", "personal", vec![personal.clone()]),
+                ],
+            ),
+            &scope("first", "business"),
+            true,
+            Some(json!({"workspace":"business"})),
+        );
+        collect_observations(
+            &mut observations,
+            &mut prefs,
+            &private,
+            &record("third", vec![session("third", "personal", vec![personal])]),
+            &scope("third", "personal"),
+            true,
+            Some(json!({"workspace":"personal"})),
+        );
+        assert_eq!(observations.len(), 3);
+        assert!(prefs.accounts["first"].workspaces["business"].disabled);
+        assert!(!prefs.accounts["first"].workspaces["personal"].disabled);
+        assert!(!prefs.accounts["third"].disabled);
+        assert_eq!(observations["third"].profile, private.auth_profile);
+        assert!(observations["third"].authenticated);
+        assert!(observations["third"].usage.is_some());
+        assert!(!observations["second"].authenticated);
+        assert!(observations["second"].usage.is_none());
+    }
 }

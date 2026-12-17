@@ -29,7 +29,7 @@ export function getControllerAccounts(edit?: AccountEdit) {
   return invoke<AccountsView>("controller_accounts", { edit });
 }
 
-export function manageControllerProfileLogin(action: "add" | "signIn" | "cancel") {
+export function manageControllerProfileLogin(action: "add" | "addSaved" | "signIn" | "cancel") {
   return invoke<void>("controller_profile_login", { action });
 }
 

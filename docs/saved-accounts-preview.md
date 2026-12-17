@@ -13,6 +13,10 @@ $env:PATH = (Join-Path $runtimeTools 'llvm-mingw-20261215-msvcrt-x86_64/bin') + 
 
 The local GNU LLVM build imports `libunwind.dll` from its existing toolchain. The preview installer packages the Controller. It uses the experimental Codex runtime from the configured path.
 
-In the preview, select the shared Codex environment in **Settings → Accounts & Workspaces**. The app-server reports available saved sessions and workspace access. Configured jobs, worktrees, and existing integrations in the permanent installation stay in their original locations.
+Open **Settings → Accounts & Workspaces** to discover ChatGPT accounts and Personal and organization workspaces across the shared environment and independently authorized profiles. Each home keeps its own Codex-managed credential store. Use **Add account to selected profile** when that runtime offers a native saved-account slot, or **Add isolated profile** for additional accounts. The controller places no total limit on isolated profiles. The current native saved-account protocol allows two accounts per home.
+
+Accounts and workspaces are enabled when discovered. The account manager verifies the active login and workspace in each home and refreshes its five-hour and weekly allowances where reported. For an inactive native saved login, its workspace list comes from the last successful authorization or activation. Select it to verify its current access and fetch usage. Some workspaces require their organization's browser sign-in.
+
+Switching selects a verified context for new work. Existing queued jobs retain their previously approved profile, worktree and thread. The preview's state, the permanent installation and each Codex home have their own storage.
 
 The app-server applies its creator account and workspace check to saved-account conversation resumption. A project can be available in the local filesystem while an existing conversation still requires its creator context. The preview can display that restriction. It preserves the original thread checkpoint when Codex denies resumption. Home-wide background memory generation remains disabled in the shared-home app-server.

@@ -61,6 +61,9 @@ export type AccountProfile = {
   enabled: boolean;
   active: boolean;
   sessionId: string | null;
+  profile?: string | null;
+  authenticated?: boolean;
+  usage?: AccountsView["usage"];
   preferredWorkspace: string | null;
   workspaces: AccountWorkspace[];
 };
@@ -68,6 +71,7 @@ export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurati
 export type AccountsView = {
   status: string;
   supportsSavedSwitch: boolean | null;
+  selectedSavedSessions?: number;
   membershipVerified: boolean;
   executionProfile: string | null;
   profiles: Array<{ id: string; label: string }>;
@@ -85,6 +89,7 @@ export type AccountsView = {
 };
 export type AccountEdit =
   | { action: "selectProfile"; profile: string | null }
+  | { action: "activateProfileWorkspace"; profile: string | null; sessionId: string; workspace: string }
   | { action: "accountEnabled"; user: string; enabled: boolean }
   | { action: "workspaceEnabled"; user: string; workspace: string; enabled: boolean }
   | { action: "preference"; user: string; workspace: string; preferred: boolean; model: string | null }

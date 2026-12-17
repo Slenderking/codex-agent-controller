@@ -25,7 +25,7 @@ function UsageRow({ name, window }: { name: string; window: UsageWindow | null }
 function withoutLiveStatus(previous: AccountsView | null): AccountsView | null {
   return previous && { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
     usage: null, models: [], accounts: previous.accounts.map((account) => ({
-      ...account, active: false, sessionId: null,
+      ...account, active: false, sessionId: null, authenticated: false, usage: null,
       workspaces: account.workspaces.map((item) => ({ ...item, active: false, access: null })),
     })) };
 }
@@ -84,6 +84,12 @@ export function AccountsPage() {
     return () => { active = false; invalidateRequest(); stop(); stopProfileLogin(); window.clearInterval(timer); };
   }, [invalidateRequest, refresh]);
 
+  useEffect(() => {
+    if (busy || handoff) return;
+    const timer = window.setInterval(() => { void refresh(); }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [busy, handoff, refresh]);
+
   const act = async (operation: () => Promise<void>) => {
     setBusy(true);
     setError("");
@@ -91,7 +97,7 @@ export function AccountsPage() {
     finally { setBusy(false); }
   };
   const edit = (value: AccountEdit) => void act(() => refresh(value));
-  const signIn = (action: "add" | "signIn" | "cancel") => void act(async () => {
+  const signIn = (action: "add" | "addSaved" | "signIn" | "cancel") => void act(async () => {
     setLoginResult("");
     await manageControllerProfileLogin(action);
     await refresh();
@@ -126,11 +132,13 @@ export function AccountsPage() {
       <div className="controller-actions">
         <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => refresh())}>Refresh accounts and usage</button>
         <button type="button" className="primary" disabled={busy || handoff} onClick={() => signIn("signIn")}>Sign in to selected profile</button>
+        {view?.supportsSavedSwitch && view.selectedSavedSessions === 1 &&
+          <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("addSaved")}>Add account to selected profile</button>}
         <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("add")}>Add isolated profile</button>
       </div>
       <div>{view?.status ?? "Checking Codex sign-in…"}</div>
       {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
-      {view?.supportsSavedSwitch === false && <p className="settings-help">Each Codex profile has one active ChatGPT login. Isolated profiles use separate Codex history and sign-in. Existing jobs keep their approved profile.</p>}
+      <p className="settings-help">Isolated profiles have their own Codex history and sign-in. Existing jobs keep their approved profile.</p>
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
       {handoff && <div>
         <p>Complete sign-in through Codex, then refresh to confirm the active account.</p>
@@ -151,7 +159,16 @@ export function AccountsPage() {
       </section>
       {view?.accounts.map((account) => <section key={account.id} className="controller-list" aria-label={account.email ?? "ChatGPT profile"}>
         <h3>{account.email || "ChatGPT profile"}</h3>
-        <span>{account.active ? "Authenticated now" : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered account · authentication unverified here"}</span>
+        <span>{account.active ? "Authenticated now" : account.authenticated ? "Authenticated in another profile"
+          : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered account · authentication unverified here"}</span>
+        {!account.active && account.usage && <div>
+          {clock - account.usage.checkedAt * 1000 < 90_000 ? <>
+            <UsageRow name="Primary limit" window={account.usage.primary} />
+            <UsageRow name="Secondary limit" window={account.usage.secondary} />
+            <div className="settings-help">{account.workspaces.find((item) => item.id === account.usage?.workspace)?.name
+              || "Saved workspace"} · Refreshed {new Date(account.usage.checkedAt * 1000).toLocaleString()}</div>
+          </> : <span className="settings-help">Usage is stale. Refresh for the latest reading.</span>}
+        </div>}
         <label className="controller-consent">
           <span><input type="checkbox" checked={account.enabled} disabled={busy} onChange={(event) => edit({
             action: "accountEnabled", user: account.id, enabled: event.target.checked,
@@ -173,6 +190,11 @@ export function AccountsPage() {
           {!workspace.active && account.enabled && workspace.enabled && workspace.access && account.sessionId && <button
             type="button" className="ghost" disabled={busy || handoff} onClick={() => void act(async () => {
               if (!account.sessionId) return;
+              if ((account.profile ?? null) !== view.executionProfile) {
+                await refresh({ action: "activateProfileWorkspace", profile: account.profile ?? null,
+                  sessionId: account.sessionId, workspace: workspace.id });
+                return;
+              }
               await switchControllerWorkspace(view.executionProfile ? null : loginWorkspace, account.sessionId, workspace.id);
               setView(withoutLiveStatus);
               await refresh();

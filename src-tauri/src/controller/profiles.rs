@@ -86,13 +86,15 @@ pub(crate) async fn controller_profile_login(
         std::fs::create_dir_all(root).map_err(|_| "Cannot open private account storage.")?;
         let home = root.join(id.to_string());
         std::fs::create_dir(&home).map_err(|_| "Cannot create the isolated Codex profile.")?;
-        std::fs::write(
-            home.join("config.toml"),
-            "cli_auth_credentials_store = \"keyring\"\n",
-        )
-        .map_err(|_| "Cannot configure secure Codex credential storage.")?;
+        let config = if crate::backend::app_server::standalone_app_server(launch.bin.as_deref()) {
+            "cli_auth_credentials_store = \"keyring\"\n[features]\nchatgpt_account_switching = true\nsecret_auth_storage = true\n"
+        } else {
+            "cli_auth_credentials_store = \"keyring\"\n"
+        };
+        std::fs::write(home.join("config.toml"), config)
+            .map_err(|_| "Cannot configure secure Codex credential storage.")?;
         launch.auth_profile = Some(id);
-    } else if action != "signIn" {
+    } else if action != "signIn" && action != "addSaved" {
         return Err("Choose an account sign-in action.".into());
     }
     let (events, mut completion) = watch::channel(None);
@@ -110,7 +112,11 @@ pub(crate) async fn controller_profile_login(
                 );
             }
         }
-        let response = rpc(&server, "account/login/start", json!({"type":"chatgpt"})).await?;
+        let response = if action == "addSaved" {
+            rpc(&server, "accountSession/add", json!({})).await?
+        } else {
+            rpc(&server, "account/login/start", json!({"type":"chatgpt"})).await?
+        };
         let id = response["loginId"]
             .as_str()
             .ok_or("Codex did not return a sign-in identifier.")?;
