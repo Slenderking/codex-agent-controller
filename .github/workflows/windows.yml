@@ -61,14 +61,13 @@ jobs:
         id: installer
         shell: pwsh
         run: |
-          $args = @('--bundles', 'nsis', '--target', 'x86_64-pc-windows-msvc')
           if ($env:SAVED_ACCOUNTS_PREVIEW -eq 'true') {
             # Tauri already loads tauri.windows.conf.json automatically.
             npm run doctor:win
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            npm run tauri -- build --config src-tauri/tauri.saved-accounts-preview.conf.json @args
+            npm run tauri -- build --config src-tauri/tauri.saved-accounts-preview.conf.json --bundles nsis --target x86_64-pc-windows-msvc
           } else {
-            npm run tauri:build:win -- @args
+            npm run tauri:build:win -- --bundles nsis --target x86_64-pc-windows-msvc
           }
           exit $LASTEXITCODE
       - name: Smoke test installed build
