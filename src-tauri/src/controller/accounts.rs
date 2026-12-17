@@ -444,7 +444,6 @@ pub(crate) async fn controller_accounts(
     }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
-        "selectedSavedSessions":sessions(&live).count(),
         "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
         "executionProfile":prefs.execution_profile,"profiles":profiles,
         "profileLoginPending":controller.profile_login.lock().await.is_some()}),

@@ -66,7 +66,7 @@ it("lists three accounts and activates a Business workspace from another profile
   const business = { ...personal, id: "business", name: "Business", kind: "workspace" } as const;
   const view: AccountsView = {
     status: "Signed in", supportsSavedSwitch: true, membershipVerified: true, models: [],
-    selectedSavedSessions: 2, executionProfile: null, profileLoginPending: false,
+    executionProfile: null, profileLoginPending: false,
     profiles: [{ id: "isolated", label: "Third profile" }], usage: null, projects: [],
     accounts: [
       { id: "one", email: "one@example.invalid", active: true, enabled: true, sessionId: "one",

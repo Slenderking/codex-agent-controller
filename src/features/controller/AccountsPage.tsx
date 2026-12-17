@@ -132,7 +132,7 @@ export function AccountsPage() {
       <div className="controller-actions">
         <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => refresh())}>Refresh accounts and usage</button>
         <button type="button" className="primary" disabled={busy || handoff} onClick={() => signIn("signIn")}>Sign in to selected profile</button>
-        {view?.supportsSavedSwitch && view.selectedSavedSessions === 1 &&
+        {view?.supportsSavedSwitch &&
           <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("addSaved")}>Add account to selected profile</button>}
         <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("add")}>Add isolated profile</button>
       </div>

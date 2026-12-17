@@ -71,7 +71,6 @@ export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurati
 export type AccountsView = {
   status: string;
   supportsSavedSwitch: boolean | null;
-  selectedSavedSessions?: number;
   membershipVerified: boolean;
   executionProfile: string | null;
   profiles: Array<{ id: string; label: string }>;
