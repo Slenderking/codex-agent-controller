@@ -78,6 +78,7 @@ jobs:
           if (@($bundle).Count -ne 1) { throw 'Expected one NSIS setup executable' }
           $installDir = Join-Path $env:RUNNER_TEMP 'Controller Smoke'
           $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP 'controller-smoke-codex'
+          $env:CODEX_AGENT_CONTROLLER_PREVIEW_HOME = $env:CODEX_HOME
           New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
           $setup = Start-Process -FilePath $bundle.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru -WindowStyle Hidden
           if ($setup.ExitCode -ne 0) { throw "Installer exit code $($setup.ExitCode)" }

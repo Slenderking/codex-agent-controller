@@ -2,10 +2,10 @@
 
 The preview installer uses a separate Windows application identifier, executable name, Start menu entry and settings directory. The regular Controller can stay installed. The preview uses the existing Accounts & Workspaces page and Codex's native account-session protocol.
 
-Use the reviewed Codex app-server build at `aa265005caab87968f6ac4696e8cec79e9912683`. Its Windows x64 executable is named `codex-app-server.exe`, with SHA-256 `949d7c542f101a43212b9b1149601270eac336ab7400b22b1ebc49d2b08d13ff` for the locally validated binary. Set that executable as the Codex binary in the preview's settings and leave extra Codex arguments empty. Close the preview and launch it with `CODEX_HOME` pointing to the existing disposable validation home. On Windows, set the variable in the launching PowerShell process. This keeps both authenticated profiles in the home where Codex originally authorized them. Keep one app-server driver active in that home during the test.
+Use the reviewed Codex app-server build at `aa265005caab87968f6ac4696e8cec79e9912683`. Its Windows x64 executable is named `codex-app-server.exe`, with SHA-256 `949d7c542f101a43212b9b1149601270eac336ab7400b22b1ebc49d2b08d13ff` for the locally validated binary. Set that executable as the Codex binary in the preview's settings and leave extra Codex arguments empty. The preview defaults to a dedicated Codex home. To reuse the two authorized test profiles, close the preview and launch it with `CODEX_AGENT_CONTROLLER_PREVIEW_HOME` pointing to the existing disposable validation home. Keep one app-server driver active in that home during the test.
 
 ```powershell
-$env:CODEX_HOME = Join-Path $env:LOCALAPPDATA 'Temp/codex-native-saved-account-keyring-live-20261217'
+$env:CODEX_AGENT_CONTROLLER_PREVIEW_HOME = Join-Path $env:LOCALAPPDATA 'Temp/codex-native-saved-account-keyring-live-20261217'
 $runtimeTools = Join-Path $env:LOCALAPPDATA 'Temp/codex-upstream-rust-test'
 $env:PATH = (Join-Path $runtimeTools 'llvm-mingw-20261215-msvcrt-x86_64/bin') + ';' + $env:PATH
 & 'C:/path/to/preview/codex-agent-controller-preview.exe'
