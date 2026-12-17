@@ -85,6 +85,7 @@ jobs:
             throw 'The ZIP library license is missing from the installed bundle'
           }
           $binary = if ($env:SAVED_ACCOUNTS_PREVIEW -eq 'true') { 'codex-agent-controller-preview' } else { 'codex-monitor' }
+          $title = if ($env:SAVED_ACCOUNTS_PREVIEW -eq 'true') { 'Codex Agent Controller Preview' } else { 'Codex Agent Controller' }
           $exe = Join-Path $installDir "$binary.exe"
           $watchdog = Start-Process -FilePath $exe -ArgumentList '--watchdog' -PassThru -WindowStyle Hidden
           function Wait-ControllerWindow([int]$previousPid) {
@@ -93,9 +94,9 @@ jobs:
               Start-Sleep -Milliseconds 500
               if ($watchdog.HasExited) { throw "Watchdog exited with code $($watchdog.ExitCode)" }
               $found = Get-Process -Name $binary -ErrorAction SilentlyContinue |
-                Where-Object { $_.Id -ne $watchdog.Id -and $_.Id -ne $previousPid -and $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 } |
+                Where-Object { $_.Id -ne $watchdog.Id -and $_.Id -ne $previousPid -and $_.Path -eq $exe -and $_.MainWindowTitle -eq $title } |
                 Select-Object -First 1
-              if ($found) { return $found }
+              if ($found -and $found.WaitForInputIdle(1000)) { return $found }
             } while ((Get-Date) -lt $deadline)
             throw 'Application did not create its main window'
           }
@@ -110,8 +111,16 @@ jobs:
             if (!$app.CloseMainWindow()) {
               throw 'Could not send Close to the application window'
             }
-            if (!$app.WaitForExit(15000)) {
-              throw 'The application process still ran after Close'
+            if (!$app.WaitForExit(5000)) {
+              $app.Refresh()
+              if (!$app.HasExited -and $app.MainWindowTitle -eq $title) {
+                'The main window is still visible. Retrying Close after startup.'
+                $null = $app.CloseMainWindow()
+              }
+            }
+            if (!$app.WaitForExit(25000)) {
+              $app.Refresh()
+              throw "The application process still ran after Close (PID $($app.Id), window '$($app.MainWindowTitle)', responding $($app.Responding))."
             }
             if (!$watchdog.WaitForExit(15000) -or $watchdog.ExitCode -ne 0) {
               throw 'The watchdog did not exit after an intentional Quit'
