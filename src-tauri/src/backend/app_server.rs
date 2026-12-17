@@ -843,6 +843,14 @@ pub(crate) async fn check_codex_installation(
     })
 }
 
+pub(crate) fn standalone_app_server(bin: Option<&str>) -> bool {
+    bin.and_then(|path| Path::new(path.trim()).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("codex-app-server.exe") || name == "codex-app-server"
+        })
+}
+
 pub(crate) async fn spawn_workspace_session<E: EventSink>(
     entry: WorkspaceEntry,
     default_codex_bin: Option<String>,
@@ -895,21 +903,30 @@ async fn spawn_session<E: EventSink>(
     let codex_bin = default_codex_bin;
     let _ = check_codex_installation(codex_bin.clone()).await?;
 
+    let standalone = standalone_app_server(codex_bin.as_deref());
+    let args = if standalone {
+        Vec::new()
+    } else {
+        vec!["app-server".to_string()]
+    };
     let mut command = build_codex_command_with_bin(
         codex_bin,
         codex_args.as_deref(),
-        vec!["app-server".to_string()],
+        args,
     )?;
     for (key, _) in env::vars_os() {
         let name = key.to_string_lossy();
         if parent_codex_variable(&name)
-            || (isolated_auth
-                && ["CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"]
+            || ((isolated_auth || standalone)
+                && ["CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"]
                     .iter()
                     .any(|credential| name.eq_ignore_ascii_case(credential)))
         {
             command.env_remove(key);
         }
+    }
+    if standalone && cfg!(target_os = "windows") {
+        command.env("CODEX_WINDOWS_REGISTERED_CORE", "0");
     }
     command.current_dir(&entry.path);
     if let Some(path) = codex_home.as_ref() {
@@ -1279,6 +1296,14 @@ fn parent_codex_variable(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standalone_server_uses_its_own_entry_point() {
+        assert!(super::standalone_app_server(Some("codex-app-server")));
+        assert!(super::standalone_app_server(Some("CoDeX-App-Server.EXE")));
+        assert!(!super::standalone_app_server(Some("codex.exe")));
+        assert!(!super::standalone_app_server(None));
+    }
+
     #[test]
     fn parent_session_bindings_are_removed_without_losing_codex_home() {
         assert!(super::parent_codex_variable("codex_app_tools_pipe_path"));

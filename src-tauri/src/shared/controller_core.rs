@@ -1360,11 +1360,11 @@ impl Controller {
                 json!({"threadId": thread, "includeTurns": false}),
             )
             .await
-            .map_err(AttachError::Retry)?;
+            .map_err(saved_thread_error)?;
             assert_cwd(&run.worktree, &previous["thread"]["cwd"]).map_err(AttachError::Blocked)?;
             let goal = rpc(&server, "thread/goal/get", json!({"threadId": thread}))
                 .await
-                .map_err(AttachError::Retry)?;
+                .map_err(saved_thread_error)?;
             let status = goal.pointer("/goal/status").and_then(Value::as_str);
             match status {
                 Some("active") => {
@@ -1382,7 +1382,7 @@ impl Controller {
             params["threadId"] = json!(thread);
             let resumed = rpc(&server, "thread/resume", params)
                 .await
-                .map_err(AttachError::Retry)?;
+                .map_err(saved_thread_error)?;
             assert_scope(&run.worktree, &resumed).map_err(AttachError::Blocked)?;
             confirm_model(&resumed, &model).map_err(AttachError::Blocked)?;
             confirm_mcp_scope(&server, thread)
@@ -1744,6 +1744,14 @@ pub(crate) enum AttachError {
     ContextDisabled(&'static str),
 }
 
+fn saved_thread_error(error: String) -> AttachError {
+    if error.contains("This thread was created with a different ChatGPT account or workspace.") {
+        AttachError::Blocked(error)
+    } else {
+        AttachError::Retry(error)
+    }
+}
+
 fn requires_sign_in(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -2039,6 +2047,7 @@ async fn read_identity(
 
 pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
     let mut args = parse_codex_args(launch.args.as_deref())?;
+    let standalone = crate::backend::app_server::standalone_app_server(launch.bin.as_deref());
     let safe_profile = |value: &str| {
         !value.is_empty()
             && value
@@ -2047,17 +2056,21 @@ pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
     };
     match args.as_slice() {
         [] => {}
+        [flag, _] if standalone && (flag == "-p" || flag == "--profile") => {
+            return Err("Configure the standalone Codex app-server through its Codex home.".into())
+        }
         [flag, name] if (flag == "-p" || flag == "--profile") && safe_profile(name) => {}
         _ => return Err("Autonomous runs accept only a named profile in Codex arguments.".into()),
     }
+    for feature in ["apps", "plugins", "hooks"] {
+        if standalone {
+            args.extend(["-c".into(), format!("features.{feature}=false")]);
+        } else {
+            args.extend(["--disable".into(), feature.into()]);
+        }
+    }
     args.extend(
         [
-            "--disable",
-            "apps",
-            "--disable",
-            "plugins",
-            "--disable",
-            "hooks",
             "-c",
             "web_search=\"disabled\"",
             "-c",
@@ -2201,6 +2214,18 @@ async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvide
 mod tests {
     use super::*;
     use crate::shared::git_core::run_git_command;
+
+    #[test]
+    fn creator_scope_denial_blocks_a_saved_thread_without_retrying() {
+        let denied = "This thread was created with a different ChatGPT account or workspace. Sign in with the original account to resume it.";
+        assert!(
+            matches!(saved_thread_error(denied.into()), AttachError::Blocked(error) if error == denied)
+        );
+        assert!(matches!(
+            saved_thread_error("thread/resume did not respond.".into()),
+            AttachError::Retry(_)
+        ));
+    }
 
     fn fixture_controller(root: PathBuf) -> (Controller, mpsc::Receiver<(u64, Notice)>) {
         let store = RunStore::open(root).unwrap();
