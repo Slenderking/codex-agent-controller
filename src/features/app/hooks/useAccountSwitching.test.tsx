@@ -3,22 +3,18 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppServerEvent, AccountSnapshot } from "../../../types";
-import { cancelCodexLogin, runCodexLogin } from "../../../services/tauri";
+import { cancelCodexLogin, openCodexSignIn, runCodexLogin } from "../../../services/tauri";
 import { subscribeAppServerEvents } from "../../../services/events";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useAccountSwitching } from "./useAccountSwitching";
 
 vi.mock("../../../services/tauri", () => ({
   runCodexLogin: vi.fn(),
   cancelCodexLogin: vi.fn(),
+  openCodexSignIn: vi.fn(),
 }));
 
 vi.mock("../../../services/events", () => ({
   subscribeAppServerEvents: vi.fn(),
-}));
-
-vi.mock("@tauri-apps/plugin-opener", () => ({
-  openUrl: vi.fn(),
 }));
 
 type Handlers = Parameters<typeof useAccountSwitching>[0];
@@ -95,7 +91,7 @@ describe("useAccountSwitching", () => {
     });
 
     expect(runCodexLogin).toHaveBeenCalledWith("ws-1");
-    expect(openUrl).toHaveBeenCalledWith("https://example.com/auth");
+    expect(openCodexSignIn).toHaveBeenCalledWith("https://example.com/auth");
     expect(refreshAccountInfo).not.toHaveBeenCalled();
     expect(refreshAccountRateLimits).not.toHaveBeenCalled();
     expect(latest?.accountSwitching).toBe(true);
@@ -207,7 +203,7 @@ describe("useAccountSwitching", () => {
       await Promise.resolve();
     });
 
-    expect(openUrl).not.toHaveBeenCalled();
+    expect(openCodexSignIn).not.toHaveBeenCalled();
     expect(cancelCodexLogin).toHaveBeenCalledWith("ws-1");
     expect(refreshAccountInfo).not.toHaveBeenCalled();
     expect(refreshAccountRateLimits).not.toHaveBeenCalled();
@@ -239,7 +235,7 @@ describe("useAccountSwitching", () => {
 
     expect(latest?.accountSwitching).toBe(false);
     expect(alertError).not.toHaveBeenCalled();
-    expect(openUrl).not.toHaveBeenCalled();
+    expect(openCodexSignIn).not.toHaveBeenCalled();
     expect(cancelCodexLogin).not.toHaveBeenCalled();
 
     await act(async () => {

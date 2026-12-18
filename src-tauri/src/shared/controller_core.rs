@@ -61,6 +61,14 @@ impl Launch {
             return resolve_default_codex_home()
                 .ok_or_else(|| "Cannot resolve the existing Codex home.".into());
         };
+        if let Some(path) = self.preferences.as_deref() {
+            if super::controller_store::read_account_page_preferences(path)?
+                .archived_profiles
+                .contains(&profile)
+            {
+                return Err("Restore this isolated Codex profile in Accounts & Workspaces before running its projects.".into());
+            }
+        }
         let root = self.account_root()?;
         let path = root.join(profile.to_string());
         let real_root = root

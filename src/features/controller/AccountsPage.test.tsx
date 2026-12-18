@@ -46,17 +46,17 @@ it("keeps a remembered profile distinct from the active session and saves exact 
   const enableAccount = within(remembered).getByRole<HTMLInputElement>("checkbox", { name: /Enable account/ });
   expect(enableAccount.checked).toBe(true);
   fireEvent.click(enableAccount);
-  expect(getControllerAccounts).toHaveBeenLastCalledWith({
+  expect(enableAccount.checked).toBe(false);
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenLastCalledWith({
     action: "accountEnabled", user: "remembered", enabled: false,
-  });
-  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Refresh accounts and usage" }).disabled).toBe(false));
+  }));
   fireEvent.change(screen.getByLabelText("Project"), { target: { value: project } });
   fireEvent.click(screen.getByLabelText(/Restrict execution/));
   fireEvent.click(screen.getByLabelText("active@example.invalid · Business"));
   fireEvent.click(screen.getByRole("button", { name: "Save project permissions" }));
-  expect(getControllerAccounts).toHaveBeenLastCalledWith({
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenLastCalledWith({
     action: "project", project, allowed: [{ user: "active", workspace: "business" }],
-  });
+  }));
   await screen.findByText(/77% remaining/);
 });
 
@@ -90,8 +90,38 @@ it("lists three accounts and activates a Business workspace from another profile
   expect(within(third).getByText(/75% remaining/)).toBeTruthy();
   expect(within(third).getAllByText(/Resets/)).toHaveLength(2);
   fireEvent.click(within(third).getByRole("button", { name: "Switch to Business" }));
-  expect(getControllerAccounts).toHaveBeenLastCalledWith({
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenLastCalledWith({
     action: "activateProfileWorkspace", profile: "isolated", sessionId: "three", workspace: "business",
-  });
+  }));
   await waitFor(() => expect(within(third).getByRole<HTMLButtonElement>("button", { name: "Switch to Business" }).disabled).toBe(false));
+});
+
+it("keeps controls responsive while refreshing and removes profiles from the selector", async () => {
+  const view: AccountsView = {
+    status: "Signed in", supportsSavedSwitch: false, membershipVerified: true, models: [],
+    executionProfile: "isolated", profileLoginPending: false,
+    profiles: [{ id: "isolated", label: "Isolated profile" }],
+    signInBrowser: "default", signInBrowsers: ["default", "firefox"],
+    accounts: [], usage: null, projects: [],
+  };
+  const refreshPending = new Promise<AccountsView>(() => {});
+  vi.mocked(getControllerAccounts).mockResolvedValueOnce(view).mockImplementation((change) =>
+    change ? Promise.resolve(null) : refreshPending);
+  render(<AccountsPage />);
+
+  const selector = await screen.findByRole<HTMLSelectElement>("combobox", { name: /Codex profile for/ });
+  const browser = screen.getByRole<HTMLSelectElement>("combobox", { name: "Codex sign-in browser" });
+  expect(selector.value).toBe("isolated");
+  fireEvent.click(screen.getByText("Manage isolated profiles"));
+  fireEvent.click(screen.getByRole("button", { name: "Remove Isolated profile" }));
+  expect(selector.value).toBe("");
+  expect(within(selector).queryByRole("option", { name: "Isolated profile" })).toBeNull();
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith({ action: "archiveProfile", profile: "isolated", archived: true }));
+  expect(browser.disabled).toBe(false);
+  fireEvent.change(browser, { target: { value: "firefox" } });
+  expect(browser.value).toBe("firefox");
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith({ action: "signInBrowser", browser: "firefox" }));
+  fireEvent.click(screen.getByRole("button", { name: "Restore Isolated profile" }));
+  expect(within(selector).getByRole("option", { name: "Isolated profile" })).toBeTruthy();
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith({ action: "archiveProfile", profile: "isolated", archived: false }));
 });

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ pub(crate) struct WorkspacePreferences {
     pub models: BTreeMap<String, String>,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -35,6 +37,17 @@ pub(crate) struct ProjectContext {
     pub workspace: String,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SignInBrowser {
+    #[default]
+    Default,
+    Edge,
+    Chrome,
+    Firefox,
+    Brave,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ControllerPreferences {
@@ -48,10 +61,34 @@ pub(crate) struct ControllerPreferences {
     pub accounts: BTreeMap<String, WorkspacePreferences>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct AccountPagePreferences {
+    pub archived_profiles: BTreeSet<uuid::Uuid>,
+    pub sign_in_browser: SignInBrowser,
+}
+
+pub(crate) fn account_page_preferences_path(workspace_preferences: &Path) -> PathBuf {
+    workspace_preferences.with_file_name("controller-account-page.json")
+}
+
+pub(crate) fn read_account_page_preferences(
+    workspace_preferences: &Path,
+) -> Result<AccountPagePreferences, String> {
+    match fs::read(account_page_preferences_path(workspace_preferences)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Cannot read saved account page settings.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(AccountPagePreferences::default())
+        }
+        Err(_) => Err("Cannot read saved account page settings.".into()),
+    }
+}
+
 impl ControllerPreferences {
     pub(crate) fn disabled_context(&self, user: &str, workspace: &str) -> Option<&'static str> {
         let account = self.accounts.get(user)?;
-        if account.disabled {
+        if account.disabled || account.hidden {
             return Some("This account is disabled in Accounts & Workspaces.");
         }
         account

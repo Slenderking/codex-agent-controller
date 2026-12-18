@@ -13,7 +13,7 @@ use crate::shared::controller_core::{
     queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
 };
 use crate::shared::controller_store::{
-    read_preferences, replace, ControllerPreferences, ProjectContext, RunIntent, RunRecord, RunSpec,
+    read_preferences, replace, ProjectContext, RunIntent, RunRecord, RunSpec,
 };
 use crate::shared::integration_registry::{ObservationScope, Registry, RememberedIntegration};
 use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
@@ -878,7 +878,7 @@ async fn account_server_with_events<E: EventSink>(
         .await
 }
 
-fn save_account_preferences(path: &std::path::Path, prefs: &ControllerPreferences) -> Result<(), String> {
+fn save_account_preferences(path: &std::path::Path, prefs: &impl serde::Serialize) -> Result<(), String> {
     let root = path.parent().ok_or("Cannot find private app storage.")?;
     let bytes = serde_json::to_vec(prefs).map_err(|_| "Cannot save account preferences.")?;
     if std::fs::read(path).ok().as_deref() != Some(&bytes) {

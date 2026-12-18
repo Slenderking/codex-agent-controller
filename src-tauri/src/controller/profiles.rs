@@ -14,7 +14,7 @@ use super::{
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
 use crate::shared::controller_core::{rpc, Launch};
-use crate::shared::controller_store::read_preferences;
+use crate::shared::controller_store::{read_account_page_preferences, read_preferences, SignInBrowser};
 use crate::shared::controller_store::RunPhase;
 use crate::state::AppState;
 
@@ -69,6 +69,7 @@ pub(crate) async fn controller_profile_login(
     }
     let path = preferences_path(&state);
     let mut prefs = read_preferences(&path)?;
+    let browser = sign_in_program(read_account_page_preferences(&path)?.sign_in_browser)?;
     let mut launch = execution_launch(&state).await?;
     let restoring = action == "signIn"
         && controller.handle.as_ref().is_ok_and(|handle| {
@@ -123,17 +124,9 @@ pub(crate) async fn controller_profile_login(
         let url = response["authUrl"]
             .as_str()
             .ok_or("Codex did not return a sign-in link.")?;
-        let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Codex sign-in link.")?;
-        if parsed.scheme() != "https"
-            || !matches!(parsed.host_str(), Some("auth.openai.com" | "chatgpt.com"))
-        {
-            return Err("Codex returned a sign-in link outside the supported OpenAI hosts.".into());
-        }
+        open_sign_in(&app, url, browser.as_deref())?;
         prefs.execution_profile = launch.auth_profile;
         save_account_preferences(&path, &prefs)?;
-        app.opener()
-            .open_url(url, None::<&str>)
-            .map_err(|_| "Cannot open the official Codex sign-in.")?;
         Ok::<_, String>(id.to_owned())
     }
     .await;
@@ -174,6 +167,91 @@ pub(crate) async fn controller_profile_login(
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn controller_open_codex_sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    let prefs = read_account_page_preferences(&preferences_path(&state))?;
+    let browser = sign_in_program(prefs.sign_in_browser)?;
+    open_sign_in(&app, &url, browser.as_deref())
+}
+
+fn open_sign_in(app: &AppHandle, url: &str, browser: Option<&str>) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Codex sign-in link.")?;
+    if parsed.scheme() != "https"
+        || !matches!(parsed.host_str(), Some("auth.openai.com" | "chatgpt.com"))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Codex returned a sign-in link outside the supported OpenAI hosts.".into());
+    }
+    app.opener().open_url(parsed.as_str(), browser).map_err(|_| {
+        "Could not open the selected browser. Check that it is installed or choose System default."
+            .into()
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn sign_in_program(browser: SignInBrowser) -> Result<Option<String>, String> {
+    use std::path::PathBuf;
+    use winreg::{
+        enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+        RegKey,
+    };
+
+    let (executable, relative_path) = match browser {
+        SignInBrowser::Default => return Ok(None),
+        SignInBrowser::Edge => ("msedge.exe", "Microsoft/Edge/Application/msedge.exe"),
+        SignInBrowser::Chrome => ("chrome.exe", "Google/Chrome/Application/chrome.exe"),
+        SignInBrowser::Firefox => ("firefox.exe", "Mozilla Firefox/firefox.exe"),
+        SignInBrowser::Brave => ("brave.exe", "BraveSoftware/Brave-Browser/Application/brave.exe"),
+    };
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{executable}");
+    let registered = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|root| {
+            let value: String = RegKey::predef(root).open_subkey(&key).ok()?.get_value("").ok()?;
+            Some(PathBuf::from(value.trim().trim_matches('"')))
+        });
+    let standard = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join(relative_path));
+    registered
+        .chain(standard)
+        .find(|path| {
+            path.is_absolute() && path.is_file()
+                && path.file_name().and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(executable))
+        })
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .map(Some)
+        .ok_or_else(|| "The selected browser was not found. Choose another browser or System default.".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sign_in_program(browser: SignInBrowser) -> Result<Option<String>, String> {
+    match browser {
+        SignInBrowser::Default => Ok(None),
+        _ => Err("Choose System default on this platform.".into()),
+    }
+}
+
+pub(super) fn sign_in_browsers() -> Vec<SignInBrowser> {
+    [
+        SignInBrowser::Default,
+        SignInBrowser::Edge,
+        SignInBrowser::Chrome,
+        SignInBrowser::Firefox,
+        SignInBrowser::Brave,
+    ]
+    .into_iter()
+    .filter(|browser| sign_in_program(*browser).is_ok())
+    .collect()
 }
 
 async fn end_login(login: ProfileLogin, cancel: bool) {
