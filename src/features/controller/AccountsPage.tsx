@@ -71,6 +71,7 @@ export function AccountsPage() {
   const [loginResult, setLoginResult] = useState("");
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
+  const refreshing = useRef<number | null>(null);
   const pendingWrites = useRef(Promise.resolve());
   const invalidateRequest = useCallback(() => { revision.current++; }, []);
   const refresh = useCallback(async (edit?: AccountEdit) => {
@@ -78,6 +79,7 @@ export function AccountsPage() {
     try {
       await pendingWrites.current;
       if (request !== revision.current) return;
+      refreshing.current = request;
       const current = await getControllerAccounts(edit);
       if (request === revision.current && current) {
         setView(current);
@@ -93,6 +95,8 @@ export function AccountsPage() {
         });
         setError(String(failure));
       }
+    } finally {
+      if (refreshing.current === request) refreshing.current = null;
     }
   }, []);
 
@@ -131,15 +135,14 @@ export function AccountsPage() {
   };
   const edit = (value: AccountEdit) => void act(() => refresh(value));
   const saveLocal = (change: LocalEdit) => {
+    const refreshAfterSave = refreshing.current !== null || change.action === "selectProfile" || change.action === "archiveProfile";
     ++revision.current;
     setError("");
     setView((current) => current && showLocalEdit(current, change));
     pendingWrites.current = pendingWrites.current.then(async () => {
       try {
         await getControllerAccounts(change);
-        if (change.action === "selectProfile" || change.action === "archiveProfile") {
-          void refresh();
-        }
+        if (refreshAfterSave) void refresh();
       } catch (failure) {
         void refresh().then(() => setError(String(failure)));
       }
