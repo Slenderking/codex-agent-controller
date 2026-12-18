@@ -16,7 +16,7 @@ use super::{
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
 use crate::shared::controller_core::{rpc, Launch};
-use crate::shared::controller_store::{read_account_page_preferences, SignInBrowser};
+use crate::shared::controller_store::{read_account_page_preferences, read_preferences, SignInBrowser};
 use crate::state::AppState;
 
 pub(super) struct ProfileLogin {
@@ -60,6 +60,7 @@ pub(crate) async fn controller_profile_login(
     app: AppHandle,
     action: String,
     isolated: Option<bool>,
+    expected_user: Option<String>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
@@ -78,12 +79,16 @@ pub(crate) async fn controller_profile_login(
     }
     let path = preferences_path(&state);
     let browser = sign_in_program(read_account_page_preferences(&path)?.sign_in_browser)?;
-    if action != "add" {
-        return Err("Choose Add account to sign in.".into());
-    }
+    let expected_user = match (action.as_str(), expected_user) {
+        ("add", None) => None,
+        ("reconnect", Some(user)) if read_preferences(&path)?.accounts.contains_key(&user) => {
+            Some(user)
+        }
+        _ => return Err("Select an existing account to reconnect, or choose Add account.".into()),
+    };
     check_shared_account(&app)?;
     let mut launch = launch(&state).await;
-    if isolated == Some(true) {
+    if isolated == Some(true) || expected_user.is_some() {
         let id = Uuid::new_v4();
         let root = launch.account_root()?;
         std::fs::create_dir_all(root).map_err(|_| "Cannot open private account storage.")?;
@@ -174,7 +179,7 @@ pub(crate) async fn controller_profile_login(
         let mut outcome = result.unwrap_or(Err("Codex sign-in timed out."));
         if launch.auth_profile.is_some() && outcome.is_ok() {
             let state = app.state::<AppState>();
-            outcome = check_new_profile(&state, &launch, &login.server).await;
+            outcome = check_new_profile(&state, &launch, &login.server, expected_user.as_deref()).await;
         }
         end_login(login, timed_out).await;
         if outcome.is_err() {
@@ -190,10 +195,14 @@ async fn check_new_profile(
     state: &AppState,
     launch: &Launch,
     server: &WorkspaceSession,
+    expected_user: Option<&str>,
 ) -> Result<(), &'static str> {
     let identity = crate::shared::controller_core::queue_identity(server, launch)
         .await.map_err(|_| "Codex could not verify the new account.")?;
     let user = identity.user.as_str();
+    if expected_user.is_some_and(|expected| expected != user) {
+        return Err("You signed in to a different account. Reconnect again and choose the account shown on the card.");
+    }
     let probes = std::iter::once(None)
         .chain(local_profiles(launch).into_iter().map(Some))
         .filter(|profile| *profile != launch.auth_profile)

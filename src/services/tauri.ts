@@ -35,6 +35,10 @@ export function manageControllerProfileLogin(action: "add" | "cancel", isolated 
   return invoke<void>("controller_profile_login", { action, isolated });
 }
 
+export function reconnectControllerAccount(expectedUser: string) {
+  return invoke<void>("controller_profile_login", { action: "reconnect", expectedUser });
+}
+
 export function openCodexSignIn(url: string) {
   return isWindowsPlatform() ? invoke<void>("controller_open_codex_sign_in", { url }) : openUrl(url);
 }

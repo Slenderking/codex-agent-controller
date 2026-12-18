@@ -88,6 +88,19 @@ pub(crate) fn read_account_page_preferences(
 }
 
 impl ControllerPreferences {
+    pub(crate) fn forget_account(&mut self, user: &str) -> Result<(), String> {
+        if self
+            .project_contexts
+            .values()
+            .flatten()
+            .any(|context| context.user == user)
+        {
+            return Err("This account is listed in project execution permissions. Remove those references before forgetting it.".into());
+        }
+        self.accounts.remove(user);
+        Ok(())
+    }
+
     pub(crate) fn disabled_context(&self, user: &str, workspace: &str) -> Option<&'static str> {
         let account = self.accounts.get(user)?;
         if account.disabled || account.hidden {
@@ -181,6 +194,26 @@ fn legacy_preferences_and_explicit_project_permissions_are_preserved() {
     assert!(restored.check_access("user", "business", &repo).is_ok());
     restored.project_contexts.insert(repo.clone(), Vec::new());
     assert!(restored.check_access("user", "personal", &repo).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn forgetting_an_account_preserves_existing_project_permissions() {
+    let mut prefs = ControllerPreferences::default();
+    prefs.accounts.insert("unused".into(), WorkspacePreferences::default());
+    prefs.accounts.insert("approved".into(), WorkspacePreferences::default());
+    let repo = PathBuf::from("project");
+    prefs.project_contexts.insert(repo.clone(), vec![ProjectContext {
+        user: "approved".into(),
+        workspace: "workspace".into(),
+    }]);
+
+    prefs.forget_account("unused").unwrap();
+    assert!(!prefs.accounts.contains_key("unused"));
+    assert!(prefs.forget_account("approved").is_err());
+    assert!(prefs.accounts.contains_key("approved"));
+    assert!(prefs.check_access("approved", "workspace", &repo).is_ok());
+    assert!(prefs.check_access("unused", "workspace", &repo).is_err());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
