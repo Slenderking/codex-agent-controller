@@ -62,7 +62,10 @@ export type AccountProfile = {
   active: boolean;
   hidden?: boolean;
   sessionId: string | null;
+  lastSeenConnected?: boolean;
   profile?: string | null;
+  inSharedHome?: boolean;
+  inIsolatedHome?: boolean;
   authenticated?: boolean;
   usage?: AccountsView["usage"];
   preferredWorkspace: string | null;
@@ -70,12 +73,17 @@ export type AccountProfile = {
 };
 export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurationMins?: number };
 export type SignInBrowser = "default" | "edge" | "chrome" | "firefox" | "brave";
+export type HomeSignIn = {
+  status: "signedIn" | "signedOut" | "otherAuth" | "unverified";
+  email: string | null;
+};
 export type AccountsView = {
   status: string;
   supportsSavedSwitch: boolean | null;
   membershipVerified: boolean;
   executionProfile: string | null;
-  profiles: Array<{ id: string; label: string; archived?: boolean; deleting?: boolean }>;
+  sharedSignIn?: HomeSignIn | null;
+  profiles: Array<{ id: string; label: string; archived?: boolean; deleting?: boolean; signIn?: HomeSignIn | null }>;
   signInBrowser?: SignInBrowser;
   signInBrowsers?: SignInBrowser[];
   profileLoginPending: boolean;
