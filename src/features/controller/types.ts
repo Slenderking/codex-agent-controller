@@ -60,6 +60,7 @@ export type AccountProfile = {
   email: string | null;
   enabled: boolean;
   active: boolean;
+  hidden?: boolean;
   sessionId: string | null;
   profile?: string | null;
   authenticated?: boolean;
@@ -68,12 +69,15 @@ export type AccountProfile = {
   workspaces: AccountWorkspace[];
 };
 export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurationMins?: number };
+export type SignInBrowser = "default" | "edge" | "chrome" | "firefox" | "brave";
 export type AccountsView = {
   status: string;
   supportsSavedSwitch: boolean | null;
   membershipVerified: boolean;
   executionProfile: string | null;
-  profiles: Array<{ id: string; label: string }>;
+  profiles: Array<{ id: string; label: string; archived?: boolean }>;
+  signInBrowser?: SignInBrowser;
+  signInBrowsers?: SignInBrowser[];
   profileLoginPending: boolean;
   accounts: AccountProfile[];
   projects: Array<{ name: string; path: string; allowed: ExecutionContext[] | null }>;
@@ -88,6 +92,9 @@ export type AccountsView = {
 };
 export type AccountEdit =
   | { action: "selectProfile"; profile: string | null }
+  | { action: "archiveProfile"; profile: string; archived: boolean }
+  | { action: "hideAccount"; user: string; hidden: boolean }
+  | { action: "signInBrowser"; browser: SignInBrowser }
   | { action: "activateProfileWorkspace"; profile: string | null; sessionId: string; workspace: string }
   | { action: "accountEnabled"; user: string; enabled: boolean }
   | { action: "workspaceEnabled"; user: string; workspace: string; enabled: boolean }

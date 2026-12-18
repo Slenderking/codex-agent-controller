@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ pub(crate) struct WorkspacePreferences {
     pub models: BTreeMap<String, String>,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -35,6 +37,17 @@ pub(crate) struct ProjectContext {
     pub workspace: String,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SignInBrowser {
+    #[default]
+    Default,
+    Edge,
+    Chrome,
+    Firefox,
+    Brave,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ControllerPreferences {
@@ -44,14 +57,24 @@ pub(crate) struct ControllerPreferences {
     pub execution_profile: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_labels: BTreeMap<uuid::Uuid, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub archived_profiles: BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "SignInBrowser::is_default")]
+    pub sign_in_browser: SignInBrowser,
     #[serde(flatten)]
     pub accounts: BTreeMap<String, WorkspacePreferences>,
+}
+
+impl SignInBrowser {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
 }
 
 impl ControllerPreferences {
     pub(crate) fn disabled_context(&self, user: &str, workspace: &str) -> Option<&'static str> {
         let account = self.accounts.get(user)?;
-        if account.disabled {
+        if account.disabled || account.hidden {
             return Some("This account is disabled in Accounts & Workspaces.");
         }
         account

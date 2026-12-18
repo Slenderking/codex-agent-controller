@@ -26,7 +26,7 @@ export function switchControllerWorkspace(workspaceId: string | null, sessionId:
 }
 
 export function getControllerAccounts(edit?: AccountEdit) {
-  return invoke<AccountsView>("controller_accounts", { edit });
+  return invoke<AccountsView | null>("controller_accounts", { edit });
 }
 
 export function manageControllerProfileLogin(action: "add" | "addSaved" | "signIn" | "cancel") {

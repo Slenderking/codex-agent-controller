@@ -4,12 +4,42 @@ import { subscribeAppServerEvents, subscribeControllerProfileLogin } from "@serv
 import {
   getControllerAccounts, listWorkspaces, manageControllerProfileLogin, switchControllerWorkspace,
 } from "@services/tauri";
-import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, UsageWindow } from "./types";
+import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, SignInBrowser, UsageWindow } from "./types";
 import "./controller.css";
 
 const workspaceName = (workspace: AccountWorkspace) =>
   workspace.name || (workspace.kind === "personal" ? "Personal" : "ChatGPT workspace");
 const contextKey = ({ user, workspace }: ExecutionContext) => JSON.stringify([user, workspace]);
+const browserNames: Record<SignInBrowser, string> = {
+  default: "System default", edge: "Microsoft Edge", chrome: "Google Chrome", firefox: "Mozilla Firefox", brave: "Brave",
+};
+
+type LocalEdit = Extract<AccountEdit, { action:
+  "selectProfile" | "archiveProfile" | "hideAccount" | "signInBrowser" | "accountEnabled" | "workspaceEnabled" }>;
+
+function showLocalEdit(view: AccountsView, edit: LocalEdit): AccountsView {
+  switch (edit.action) {
+    case "selectProfile":
+      return { ...withoutLiveStatus(view), executionProfile: edit.profile };
+    case "archiveProfile": {
+      const selected = edit.archived && view.executionProfile === edit.profile;
+      const next = selected ? showLocalEdit(view, { action: "selectProfile", profile: null }) : view;
+      return { ...next, profiles: next.profiles.map((profile) => profile.id === edit.profile
+        ? { ...profile, archived: edit.archived } : profile),
+        accounts: next.accounts.map((account) => edit.archived && account.profile === edit.profile
+          ? { ...account, authenticated: false, sessionId: null, usage: null } : account) };
+    }
+    case "signInBrowser": return { ...view, signInBrowser: edit.browser };
+    case "hideAccount": return { ...view, accounts: view.accounts.map((account) => account.id === edit.user
+      ? { ...account, hidden: edit.hidden } : account) };
+    case "accountEnabled": return { ...view, accounts: view.accounts.map((account) => account.id === edit.user
+      ? { ...account, enabled: edit.enabled } : account) };
+    case "workspaceEnabled": return { ...view, accounts: view.accounts.map((account) => account.id === edit.user
+      ? { ...account, preferredWorkspace: !edit.enabled && account.preferredWorkspace === edit.workspace
+          ? null : account.preferredWorkspace, workspaces: account.workspaces.map((item) => item.id === edit.workspace
+          ? { ...item, enabled: edit.enabled } : item) } : account) };
+  }
+}
 
 function UsageRow({ name, window }: { name: string; window: UsageWindow | null }) {
   if (!window || !Number.isFinite(window.usedPercent)) return null;
@@ -22,8 +52,8 @@ function UsageRow({ name, window }: { name: string; window: UsageWindow | null }
   </div>;
 }
 
-function withoutLiveStatus(previous: AccountsView | null): AccountsView | null {
-  return previous && { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
+function withoutLiveStatus(previous: AccountsView): AccountsView {
+  return { ...previous, status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
     usage: null, models: [], accounts: previous.accounts.map((account) => ({
       ...account, active: false, sessionId: null, authenticated: false, usage: null,
       workspaces: account.workspaces.map((item) => ({ ...item, active: false, access: null })),
@@ -41,12 +71,15 @@ export function AccountsPage() {
   const [loginResult, setLoginResult] = useState("");
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
+  const pendingWrites = useRef(Promise.resolve());
   const invalidateRequest = useCallback(() => { revision.current++; }, []);
   const refresh = useCallback(async (edit?: AccountEdit) => {
     const request = ++revision.current;
     try {
+      await pendingWrites.current;
+      if (request !== revision.current) return;
       const current = await getControllerAccounts(edit);
-      if (request === revision.current) {
+      if (request === revision.current && current) {
         setView(current);
         setHandoff(current.profileLoginPending);
         setClock(Date.now());
@@ -55,7 +88,7 @@ export function AccountsPage() {
     } catch (failure) {
       if (request === revision.current) {
         if (!edit) setView((previous) => {
-          const invalidated = withoutLiveStatus(previous);
+          const invalidated = previous && withoutLiveStatus(previous);
           return invalidated && { ...invalidated, status: "Refresh required" };
         });
         setError(String(failure));
@@ -71,7 +104,7 @@ export function AccountsPage() {
     void refresh();
     const stop = subscribeAppServerEvents(({ message }) => {
       if (message.method === "account/updated" || message.method === "account/login/completed") {
-        setView(withoutLiveStatus);
+        setView((previous) => previous && withoutLiveStatus(previous));
         void refresh();
       }
     });
@@ -93,10 +126,25 @@ export function AccountsPage() {
   const act = async (operation: () => Promise<void>) => {
     setBusy(true);
     setError("");
-    try { await operation(); } catch (failure) { setError(String(failure)); }
+    try { await pendingWrites.current; await operation(); } catch (failure) { setError(String(failure)); }
     finally { setBusy(false); }
   };
   const edit = (value: AccountEdit) => void act(() => refresh(value));
+  const saveLocal = (change: LocalEdit) => {
+    ++revision.current;
+    setError("");
+    setView((current) => current && showLocalEdit(current, change));
+    pendingWrites.current = pendingWrites.current.then(async () => {
+      try {
+        await getControllerAccounts(change);
+        if (change.action === "selectProfile" || change.action === "archiveProfile") {
+          void refresh();
+        }
+      } catch (failure) {
+        void refresh().then(() => setError(String(failure)));
+      }
+    });
+  };
   const signIn = (action: "add" | "addSaved" | "signIn" | "cancel") => void act(async () => {
     setLoginResult("");
     await manageControllerProfileLogin(action);
@@ -106,7 +154,7 @@ export function AccountsPage() {
   const contextOptions = (view?.accounts ?? []).flatMap((account) => account.workspaces.map((workspace) => ({
     user: account.id, workspace: workspace.id,
     title: `${account.email ?? "ChatGPT profile"} · ${workspaceName(workspace)}`,
-    enabled: account.enabled && workspace.enabled,
+    enabled: !account.hidden && account.enabled && workspace.enabled,
   })));
   const saveProject = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -119,18 +167,27 @@ export function AccountsPage() {
   };
   const usage = view?.usage;
   const currentUsage = usage && clock - usage.checkedAt * 1000 < 90_000;
+  const signInBrowser = view?.signInBrowser ?? "default";
+  const signInBrowsers: SignInBrowser[] = view?.signInBrowsers ?? ["default"];
 
   return <SettingsSection title="Accounts & Workspaces" subtitle="Manage Codex sign-in and choose where the controller may run each project.">
     <div className="controller-environment controller-accounts">
       <label>Codex profile for new queue approvals
         <select value={view?.executionProfile ?? ""} disabled={!view || busy || handoff}
-          onChange={(event) => edit({ action: "selectProfile", profile: event.target.value || null })}>
+          onChange={(event) => saveLocal({ action: "selectProfile", profile: event.target.value || null })}>
           <option value="">Existing Codex environment</option>
-          {view?.profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.label}</option>)}
+          {view?.profiles.filter((profile) => !profile.archived).map((profile) => <option key={profile.id} value={profile.id}>{profile.label}</option>)}
+        </select>
+      </label>
+      <label>Codex sign-in browser
+        <select value={signInBrowser} disabled={!view || busy || handoff}
+          onChange={(event) => saveLocal({ action: "signInBrowser", browser: event.target.value as SignInBrowser })}>
+          {!signInBrowsers.includes(signInBrowser) && <option value={signInBrowser}>{browserNames[signInBrowser]} (unavailable)</option>}
+          {signInBrowsers.map((browser) => <option key={browser} value={browser}>{browserNames[browser]}</option>)}
         </select>
       </label>
       <div className="controller-actions">
-        <button type="button" className="ghost" disabled={busy} onClick={() => void act(() => refresh())}>Refresh accounts and usage</button>
+        <button type="button" className="ghost" disabled={busy} onClick={() => void refresh()}>Refresh accounts and usage</button>
         <button type="button" className="primary" disabled={busy || handoff} onClick={() => signIn("signIn")}>Sign in to selected profile</button>
         {view?.supportsSavedSwitch &&
           <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("addSaved")}>Add account to selected profile</button>}
@@ -139,6 +196,17 @@ export function AccountsPage() {
       <div>{view?.status ?? "Checking Codex sign-in…"}</div>
       {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
       <p className="settings-help">Isolated profiles have their own Codex history and sign-in. Existing jobs keep their approved profile.</p>
+      {Boolean(view?.profiles.length) && <details>
+        <summary>Manage isolated profiles</summary>
+        <p className="settings-help">Remove unused profiles from the selector. Restoring a profile brings back its saved sign-in and lets its approved projects run again.</p>
+        {view?.profiles.map((profile) => <div className="controller-list-row" key={profile.id}>
+          <span>{profile.label}</span>
+          <button type="button" className="ghost" aria-label={`${profile.archived ? "Restore" : "Remove"} ${profile.label}`}
+            disabled={busy || handoff} onClick={() => saveLocal({ action: "archiveProfile", profile: profile.id, archived: !profile.archived })}>
+            {profile.archived ? "Restore" : "Remove"}
+          </button>
+        </div>)}
+      </details>}
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
       {handoff && <div>
         <p>Complete sign-in through Codex, then refresh to confirm the active account.</p>
@@ -157,7 +225,7 @@ export function AccountsPage() {
           <div className="settings-help">Active workspace only · Refreshed {new Date(usage.checkedAt * 1000).toLocaleString()}</div>
         </> : <p className="settings-help">{usage ? "Usage is stale. Refresh for the latest reading." : "Usage is unavailable until Codex confirms the active workspace."}</p>}
       </section>
-      {view?.accounts.map((account) => <section key={account.id} className="controller-list" aria-label={account.email ?? "ChatGPT profile"}>
+      {view?.accounts.filter((account) => !account.hidden).map((account) => <section key={account.id} className="controller-list" aria-label={account.email ?? "ChatGPT profile"}>
         <h3>{account.email || "ChatGPT profile"}</h3>
         <span>{account.active ? "Authenticated now" : account.authenticated ? "Authenticated in another profile"
           : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered account · authentication unverified here"}</span>
@@ -170,10 +238,12 @@ export function AccountsPage() {
           </> : <span className="settings-help">Usage is stale. Refresh for the latest reading.</span>}
         </div>}
         <label className="controller-consent">
-          <span><input type="checkbox" checked={account.enabled} disabled={busy} onChange={(event) => edit({
+          <span><input type="checkbox" checked={account.enabled} disabled={busy} onChange={(event) => saveLocal({
             action: "accountEnabled", user: account.id, enabled: event.target.checked,
           })} /> Enable account for controller execution</span>
         </label>
+        <button type="button" className="ghost" disabled={busy}
+          onClick={() => saveLocal({ action: "hideAccount", user: account.id, hidden: true })}>Hide account</button>
         {account.workspaces.map((workspace) => <div key={workspace.id} className="controller-list-row">
           <div>
             <strong>{workspaceName(workspace)}</strong>
@@ -182,7 +252,7 @@ export function AccountsPage() {
             </div>
             {workspace.model && <div>Preferred model · {workspace.model}</div>}
             <label className="controller-consent">
-              <span><input type="checkbox" checked={workspace.enabled} disabled={busy} onChange={(event) => edit({
+              <span><input type="checkbox" checked={workspace.enabled} disabled={busy} onChange={(event) => saveLocal({
                 action: "workspaceEnabled", user: account.id, workspace: workspace.id, enabled: event.target.checked,
               })} /> Enable for controller execution</span>
             </label>
@@ -196,7 +266,7 @@ export function AccountsPage() {
                 return;
               }
               await switchControllerWorkspace(view.executionProfile ? null : loginWorkspace, account.sessionId, workspace.id);
-              setView(withoutLiveStatus);
+              setView((current) => current && withoutLiveStatus(current));
               await refresh();
             })}>Switch to {workspaceName(workspace)}</button>}
           {workspace.active && workspace.enabled && <form className="controller-form"
@@ -221,6 +291,15 @@ export function AccountsPage() {
           </form>}
         </div>)}
       </section>)}
+      {view?.accounts.some((account) => account.hidden) && <details>
+        <summary>Hidden accounts</summary>
+        <p className="settings-help">Hidden accounts stay signed in. Restore an account to make it eligible for controller execution again.</p>
+        {view.accounts.filter((account) => account.hidden).map((account) => <div className="controller-list-row" key={account.id}>
+          <span>{account.email || "ChatGPT profile"}</span>
+          <button type="button" className="ghost" disabled={busy}
+            onClick={() => saveLocal({ action: "hideAccount", user: account.id, hidden: false })}>Restore account</button>
+        </div>)}
+      </details>}
       <section className="controller-list" aria-label="Project execution permissions">
         <h3>Project execution permissions</h3>
         <label>Project

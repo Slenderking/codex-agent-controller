@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, State};
@@ -10,8 +11,12 @@ use super::{
     save_account_preferences, ControllerState,
 };
 use crate::backend::app_server::WorkspaceSession;
-use crate::shared::controller_core::{model_catalog, queue_identity, rpc, scoped_usage, Launch};
-use crate::shared::controller_store::{read_preferences, ControllerPreferences, ProjectContext};
+use crate::shared::controller_core::{
+    model_catalog, queue_identity, rpc, scoped_usage, Launch, WorkspaceIdentity,
+};
+use crate::shared::controller_store::{
+    read_preferences, ControllerPreferences, ProjectContext, SignInBrowser,
+};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -42,6 +47,17 @@ pub(crate) enum AccountEdit {
     },
     SelectProfile {
         profile: Option<uuid::Uuid>,
+    },
+    ArchiveProfile {
+        profile: uuid::Uuid,
+        archived: bool,
+    },
+    HideAccount {
+        user: String,
+        hidden: bool,
+    },
+    SignInBrowser {
+        browser: SignInBrowser,
     },
     ActivateProfileWorkspace {
         profile: Option<uuid::Uuid>,
@@ -180,8 +196,81 @@ pub(crate) async fn controller_accounts(
     let mut launch = execution_launch(&state).await?;
     let mut prefs = read_preferences(&path)?;
     let login_pending = controller.profile_login.lock().await.is_some();
-    let mut profiles = super::profiles::local_profiles(&launch);
-    profiles.sort_unstable();
+    let mut local_profiles = super::profiles::local_profiles(&launch);
+    local_profiles.sort_unstable();
+    let profiles: Vec<_> = local_profiles
+        .iter()
+        .copied()
+        .filter(|id| !prefs.archived_profiles.contains(id))
+        .collect();
+    let edit = match edit {
+        Some(AccountEdit::SelectProfile { profile }) => {
+            if login_pending {
+                return Err(
+                    "Finish or cancel the pending Codex sign-in before selecting another profile."
+                        .into(),
+                );
+            }
+            launch.auth_profile = profile;
+            launch.home()?;
+            prefs.execution_profile = profile;
+            save_account_preferences(&path, &prefs)?;
+            return Ok(Value::Null);
+        }
+        Some(AccountEdit::ArchiveProfile { profile, archived }) => {
+            if login_pending {
+                return Err(
+                    "Finish or cancel the pending Codex sign-in before changing profiles.".into(),
+                );
+            }
+            check_shared_account(&app)?;
+            if !local_profiles.contains(&profile) {
+                return Err("The isolated Codex profile is unavailable.".into());
+            }
+            if archived {
+                prefs.archived_profiles.insert(profile);
+                if prefs.execution_profile == Some(profile) {
+                    prefs.execution_profile = None;
+                }
+            } else {
+                prefs.archived_profiles.remove(&profile);
+            }
+            save_account_preferences(&path, &prefs)?;
+            return Ok(Value::Null);
+        }
+        Some(AccountEdit::HideAccount { user, hidden }) => {
+            check_shared_account(&app)?;
+            prefs.accounts.get_mut(&user).ok_or("Unknown account profile.")?.hidden = hidden;
+            save_account_preferences(&path, &prefs)?;
+            return Ok(Value::Null);
+        }
+        Some(AccountEdit::SignInBrowser { browser }) => {
+            prefs.sign_in_browser = browser;
+            save_account_preferences(&path, &prefs)?;
+            return Ok(Value::Null);
+        }
+        Some(AccountEdit::AccountEnabled { user, enabled }) => {
+            check_shared_account(&app)?;
+            prefs.accounts.get_mut(&user).ok_or("Unknown account profile.")?.disabled = !enabled;
+            save_account_preferences(&path, &prefs)?;
+            return Ok(Value::Null);
+        }
+        Some(AccountEdit::WorkspaceEnabled { user, workspace, enabled }) => {
+            check_shared_account(&app)?;
+            let account = prefs.accounts.get_mut(&user).ok_or("Unknown account profile.")?;
+            let item = account
+                .workspaces
+                .get_mut(&workspace)
+                .ok_or("Unknown ChatGPT workspace.")?;
+            item.disabled = !enabled;
+            if !enabled && account.preferred_workspace.as_ref() == Some(&workspace) {
+                account.preferred_workspace = None;
+            }
+            save_account_preferences(&path, &prefs)?;
+            return Ok(Value::Null);
+        }
+        edit => edit,
+    };
     if let Some(AccountEdit::ActivateProfileWorkspace {
         profile,
         session_id,
@@ -197,17 +286,6 @@ pub(crate) async fn controller_accounts(
         let switched = switch_scope(&server, &prefs, session_id, workspace).await;
         server.close_owned().await;
         switched?;
-        prefs.execution_profile = *profile;
-    }
-    if let Some(AccountEdit::SelectProfile { profile }) = &edit {
-        if login_pending {
-            return Err(
-                "Finish or cancel the pending Codex sign-in before selecting another profile."
-                    .into(),
-            );
-        }
-        launch.auth_profile = *profile;
-        launch.home()?;
         prefs.execution_profile = *profile;
     }
     let project_paths = projects(&state, &controller).await;
@@ -277,70 +355,27 @@ pub(crate) async fn controller_accounts(
     if !login_pending {
         // Refresh each independently authenticated home without switching its login.
         // A single failing or signed-out home does not invalidate the other profiles.
-        for profile in std::iter::once(None).chain(profiles.iter().copied().map(Some)) {
-            if profile == launch.auth_profile {
-                continue;
-            }
-            let other = Launch {
-                auth_profile: profile,
-                ..launch.clone()
-            };
-            let Ok(server) = account_server(&state, &other).await else {
-                continue;
-            };
-            if let (Ok(list), Ok(current)) = (
-                listed_sessions(&server).await,
-                queue_identity(&server, &other).await,
-            ) {
-                if list["activeSessionId"].as_str() == Some(&current.login) {
-                    let limits = usage_view(&server, &current).await;
-                    if queue_identity(&server, &other)
-                        .await
-                        .is_ok_and(|after| after.owner == current.owner)
-                    {
-                        collect_observations(
-                            &mut observations,
-                            &mut prefs,
-                            &other,
-                            &list,
-                            &current,
-                            true,
-                            limits,
-                        );
-                    }
-                }
-            }
-            server.close_owned().await;
+        let account_state: &AppState = &state;
+        let probes = std::iter::once(None)
+            .chain(profiles.iter().copied().map(Some))
+            .filter(|profile| *profile != launch.auth_profile)
+            .map(|profile| {
+                observe_profile(account_state, Launch { auth_profile: profile, ..launch.clone() })
+            });
+        let others = stream::iter(probes)
+            .buffered(3)
+            .collect::<Vec<_>>()
+            .await;
+        for (other, list, current, limits) in others.into_iter().flatten() {
+            collect_observations(
+                &mut observations, &mut prefs, &other, &list, &current, true, limits,
+            );
         }
     }
     if let Some(edit) = edit {
-        if !matches!(&edit, AccountEdit::SelectProfile { .. }) {
-            check_shared_account(&app)?;
-        }
+        check_shared_account(&app)?;
         match edit {
-            AccountEdit::SelectProfile { .. } | AccountEdit::ActivateProfileWorkspace { .. } => {}
-            AccountEdit::AccountEnabled { user, enabled } => {
-                let account = prefs.accounts.get_mut(&user).ok_or("Unknown account profile.")?;
-                account.disabled = !enabled;
-            }
-            AccountEdit::WorkspaceEnabled {
-                user,
-                workspace,
-                enabled,
-            } => {
-                let account = prefs
-                    .accounts
-                    .get_mut(&user)
-                    .ok_or("Unknown account profile.")?;
-                let item = account
-                    .workspaces
-                    .get_mut(&workspace)
-                    .ok_or("Unknown ChatGPT workspace.")?;
-                item.disabled = !enabled;
-                if !enabled && account.preferred_workspace.as_ref() == Some(&workspace) {
-                    account.preferred_workspace = None;
-                }
-            }
+            AccountEdit::ActivateProfileWorkspace { .. } => {}
             AccountEdit::Preference {
                 user,
                 workspace,
@@ -400,6 +435,7 @@ pub(crate) async fn controller_accounts(
                     prefs.project_contexts.remove(&path);
                 }
             }
+            _ => unreachable!("Local account settings return before live discovery"),
         }
     }
     save_account_preferences(&path, &prefs)?;
@@ -424,7 +460,7 @@ pub(crate) async fn controller_accounts(
                 "active":active.is_some_and(|scope| &scope.workspace == id)})
                 })
                 .collect();
-            json!({"id":user,"email":account.email,"active":active.is_some(),"enabled":!account.disabled,
+            json!({"id":user,"email":account.email,"active":active.is_some(),"enabled":!account.disabled,"hidden":account.hidden,
             "sessionId":session.and_then(|s| s["sessionId"].as_str()),
             "profile":observed.and_then(|entry| entry.profile),
             "authenticated":observed.is_some_and(|entry| entry.authenticated),
@@ -439,15 +475,38 @@ pub(crate) async fn controller_accounts(
             "path":crate::utils::normalize_windows_namespace_path(&path.to_string_lossy())})
         })
         .collect();
-    let profiles: Vec<_> = profiles.iter().map(|id| {
-        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8]))})
+    let profiles: Vec<_> = local_profiles.iter().map(|id| {
+        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8])),"archived":prefs.archived_profiles.contains(id)})
     }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
         "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
         "executionProfile":prefs.execution_profile,"profiles":profiles,
+        "signInBrowser":prefs.sign_in_browser,"signInBrowsers":super::profiles::sign_in_browsers(),
         "profileLoginPending":controller.profile_login.lock().await.is_some()}),
     )
+}
+
+async fn observe_profile(
+    state: &AppState,
+    launch: Launch,
+) -> Option<(Launch, Value, WorkspaceIdentity, Option<Value>)> {
+    let server = account_server(state, &launch).await.ok()?;
+    let observed = async {
+        let (list, current) = tokio::join!(listed_sessions(&server), queue_identity(&server, &launch));
+        let (list, current) = (list.ok()?, current.ok()?);
+        if list["activeSessionId"].as_str() != Some(&current.login) {
+            return None;
+        }
+        let limits = usage_view(&server, &current).await;
+        if queue_identity(&server, &launch).await.ok()?.owner != current.owner {
+            return None;
+        }
+        Some((list, current, limits))
+    }
+    .await;
+    server.close_owned().await;
+    observed.map(|(list, current, limits)| (launch, list, current, limits))
 }
 
 fn eligible(workspace: &Value) -> bool {
@@ -550,7 +609,7 @@ async fn switch_verified(
     if response["authUrl"].is_string() {
         return Err("Codex requires browser sign-in for this session.".into());
     }
-    let after = listed_sessions(server).await?;
+    let after = rpc(server, "accountSession/list", json!({})).await?;
     if after["activeSessionId"].as_str() != Some(session_id)
         || !sessions(&after).any(|row| {
             row["sessionId"].as_str() == Some(session_id)
