@@ -65,7 +65,7 @@
 
 .settings-content:has(.controller-accounts) {
   background: var(--surface-messages);
-  background: rgb(from var(--surface-messages) r g b);
+  background: rgb(from var(--surface-messages) r g b / 1);
 }
 
 .controller-accounts {
