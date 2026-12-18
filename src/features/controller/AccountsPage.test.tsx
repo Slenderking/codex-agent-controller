@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { getControllerAccounts, listWorkspaces } from "@services/tauri";
+import { getControllerAccounts, listWorkspaces, manageControllerProfileLogin } from "@services/tauri";
 import { AccountsPage } from "./AccountsPage";
 import type { AccountsView } from "./types";
 
 vi.mock("@services/tauri", () => ({
   getControllerAccounts: vi.fn(),
   listWorkspaces: vi.fn().mockResolvedValue([]),
+  manageControllerProfileLogin: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@services/events", () => ({
   subscribeAppServerEvents: vi.fn(() => () => {}),
@@ -58,6 +59,31 @@ it("keeps a remembered profile distinct from the active session and saves exact 
     action: "project", project, allowed: [{ user: "active", workspace: "business" }],
   }));
   await screen.findByText(/77% remaining/);
+});
+
+it("lists more than five profiles and adds accounts to shared storage by default", async () => {
+  const view: AccountsView = {
+    status: "Signed in", supportsSavedSwitch: true, membershipVerified: true, models: [],
+    executionProfile: "profile-1", profileLoginPending: false,
+    profiles: Array.from({ length: 6 }, (_, index) => ({ id: `profile-${index}`, label: `Profile ${index}` })),
+    accounts: [], usage: null, projects: [],
+  };
+  vi.mocked(getControllerAccounts).mockResolvedValue(view);
+  vi.mocked(manageControllerProfileLogin).mockClear();
+  render(<AccountsPage />);
+
+  const selector = await screen.findByRole("combobox", { name: /Codex profile for/ });
+  await within(selector).findByRole("option", { name: "Profile 5" });
+  expect(within(selector).getAllByRole("option")).toHaveLength(7);
+  fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+  expect(screen.getByLabelText<HTMLInputElement>(/Use separate Codex storage/).checked).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Continue to Codex sign-in" }));
+  await waitFor(() => expect(manageControllerProfileLogin).toHaveBeenLastCalledWith("add", false));
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Add account" }).disabled).toBe(false));
+  fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+  fireEvent.click(screen.getByLabelText(/Use separate Codex storage/));
+  fireEvent.click(screen.getByRole("button", { name: "Continue to Codex sign-in" }));
+  await waitFor(() => expect(manageControllerProfileLogin).toHaveBeenLastCalledWith("add", true));
 });
 
 it("lists three accounts and activates a Business workspace from another profile", async () => {

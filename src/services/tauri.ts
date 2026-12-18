@@ -31,8 +31,8 @@ export function getControllerAccounts(edit?: AccountEdit) {
   return invoke<AccountsView | null>("controller_accounts", { edit });
 }
 
-export function manageControllerProfileLogin(action: "add" | "addSaved" | "signIn" | "cancel") {
-  return invoke<void>("controller_profile_login", { action });
+export function manageControllerProfileLogin(action: "add" | "cancel", isolated = false) {
+  return invoke<void>("controller_profile_login", { action, isolated });
 }
 
 export function openCodexSignIn(url: string) {

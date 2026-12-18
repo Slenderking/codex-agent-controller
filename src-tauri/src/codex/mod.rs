@@ -785,6 +785,13 @@ pub(crate) async fn codex_login(
         .await;
     }
 
+    #[cfg(desktop)]
+    {
+        let current = codex_core::account_read_core(&state.sessions, workspace_id.clone()).await?;
+        if current.get("account") != Some(&Value::Null) {
+            return Err("This Codex environment is already signed in. Use Settings → Accounts & Workspaces to add or switch accounts.".into());
+        }
+    }
     codex_core::codex_login_core(&state.sessions, &state.codex_login_cancels, workspace_id).await
 }
 

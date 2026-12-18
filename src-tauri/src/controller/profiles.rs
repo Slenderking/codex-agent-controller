@@ -2,30 +2,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
-use tauri::{AppHandle, Emitter, State};
+use futures_util::{stream, StreamExt};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    account_server, account_server_with_events, check_shared_account, execution_launch, preferences_path,
+    account_server, account_server_with_events, check_shared_account, launch, preferences_path,
     save_account_preferences, ControllerState,
 };
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
 use crate::shared::controller_core::{rpc, Launch};
-use crate::shared::controller_store::{read_account_page_preferences, read_preferences, SignInBrowser};
-use crate::shared::controller_store::RunPhase;
+use crate::shared::controller_store::{read_account_page_preferences, SignInBrowser};
 use crate::state::AppState;
 
 pub(super) struct ProfileLogin {
     id: String,
     server: Arc<WorkspaceSession>,
+    new_profile: Launch,
 }
 
 #[derive(Clone)]
-struct LoginEvents(watch::Sender<Option<(String, bool)>>);
+struct LoginEvents(watch::Sender<Option<(String, Result<(), &'static str>)>>);
 
 impl EventSink for LoginEvents {
     fn emit_app_server_event(&self, event: AppServerEvent) {
@@ -35,13 +36,17 @@ impl EventSink for LoginEvents {
                 .pointer("/params/loginId")
                 .and_then(serde_json::Value::as_str)
             {
-                self.0.send_replace(Some((
-                    id.into(),
-                    value
-                        .pointer("/params/success")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true),
-                )));
+                let result = if value.pointer("/params/success").and_then(Value::as_bool) == Some(true) {
+                    Ok(())
+                } else {
+                    let error = value.pointer("/params/error").and_then(Value::as_str).unwrap_or_default();
+                    Err(if error.to_ascii_lowercase().contains("already signed in") {
+                        "That ChatGPT account is already signed in. Choose it in Accounts & Workspaces."
+                    } else {
+                        "Codex sign-in did not finish. Check the browser message and try again."
+                    })
+                };
+                self.0.send_replace(Some((id.into(), result)));
             }
         }
     }
@@ -54,6 +59,7 @@ impl EventSink for LoginEvents {
 pub(crate) async fn controller_profile_login(
     app: AppHandle,
     action: String,
+    isolated: Option<bool>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
@@ -61,7 +67,9 @@ pub(crate) async fn controller_profile_login(
     let mut pending = controller.profile_login.lock().await;
     if action == "cancel" {
         if let Some(login) = pending.take() {
+            let launch = login.new_profile.clone();
             end_login(login, true).await;
+            discard_new_profile(&state, &launch, &preferences_path(&state)).await;
         }
         return Ok(());
     }
@@ -69,20 +77,13 @@ pub(crate) async fn controller_profile_login(
         return Err("Finish or cancel the pending Codex sign-in first.".into());
     }
     let path = preferences_path(&state);
-    let mut prefs = read_preferences(&path)?;
     let browser = sign_in_program(read_account_page_preferences(&path)?.sign_in_browser)?;
-    let mut launch = execution_launch(&state).await?;
-    let restoring = action == "signIn"
-        && controller.handle.as_ref().is_ok_and(|handle| {
-            handle.state().is_some_and(|run| {
-                run.phase == RunPhase::WaitingForAuthentication
-                    && run.auth_profile == launch.auth_profile
-            })
-        });
-    if !restoring {
-        check_shared_account(&app)?;
+    if action != "add" {
+        return Err("Choose Add account to sign in.".into());
     }
-    if action == "add" {
+    check_shared_account(&app)?;
+    let mut launch = launch(&state).await;
+    if isolated == Some(true) {
         let id = Uuid::new_v4();
         let root = launch.account_root()?;
         std::fs::create_dir_all(root).map_err(|_| "Cannot open private account storage.")?;
@@ -96,11 +97,15 @@ pub(crate) async fn controller_profile_login(
         std::fs::write(home.join("config.toml"), config)
             .map_err(|_| "Cannot configure secure Codex credential storage.")?;
         launch.auth_profile = Some(id);
-    } else if action != "signIn" && action != "addSaved" {
-        return Err("Choose an account sign-in action.".into());
     }
     let (events, mut completion) = watch::channel(None);
-    let server = account_server_with_events(&state, &launch, LoginEvents(events)).await?;
+    let server = match account_server_with_events(&state, &launch, LoginEvents(events)).await {
+        Ok(server) => server,
+        Err(error) => {
+            discard_new_profile(&state, &launch, &path).await;
+            return Err(error);
+        }
+    };
     let start = async {
         if launch.auth_profile.is_some() {
             let config = rpc(&server, "config/read", json!({"includeLayers":false})).await?;
@@ -114,20 +119,17 @@ pub(crate) async fn controller_profile_login(
                 );
             }
         }
-        let response = if action == "addSaved" {
-            rpc(&server, "accountSession/add", json!({})).await?
-        } else {
-            rpc(&server, "account/login/start", json!({"type":"chatgpt"})).await?
-        };
+        let response = add_login(&server).await?;
         let id = response["loginId"]
             .as_str()
             .ok_or("Codex did not return a sign-in identifier.")?;
         let url = response["authUrl"]
             .as_str()
             .ok_or("Codex did not return a sign-in link.")?;
-        open_sign_in(&app, url, browser.as_deref())?;
-        prefs.execution_profile = launch.auth_profile;
-        save_account_preferences(&path, &prefs)?;
+        if let Err(error) = open_sign_in(&app, url, browser.as_deref()) {
+            let _ = rpc(&server, "account/login/cancel", json!({"loginId":id})).await;
+            return Err(error);
+        }
         Ok::<_, String>(id.to_owned())
     }
     .await;
@@ -135,39 +137,122 @@ pub(crate) async fn controller_profile_login(
         Ok(id) => id,
         Err(error) => {
             server.close_owned().await;
+            discard_new_profile(&state, &launch, &path).await;
             return Err(error);
         }
     };
     *pending = Some(ProfileLogin {
         id: id.clone(),
         server,
+        new_profile: launch.clone(),
     });
     let pending = Arc::clone(&controller.profile_login);
     tauri::async_runtime::spawn(async move {
         let result = tokio::time::timeout(Duration::from_secs(600), async {
             loop {
-                if let Some((_, success)) = completion
+                if let Some((_, result)) = completion
                     .borrow_and_update()
                     .as_ref()
                     .filter(|(candidate, _)| candidate == &id)
                 {
-                    return *success;
+                    return *result;
                 }
                 if completion.changed().await.is_err() {
-                    return false;
+                    return Err("The Codex sign-in process ended early.");
                 }
             }
         })
         .await;
+        let controller = app.state::<ControllerState>();
+        let _guard = controller.gate.lock().await;
         let mut pending = pending.lock().await;
-        if pending.as_ref().is_some_and(|login| login.id == id) {
-            if let Some(login) = pending.take() {
-                end_login(login, result.is_err()).await;
-            }
-            let _ = app.emit("controller-profile-login", result.unwrap_or(false));
+        if !pending.as_ref().is_some_and(|login| login.id == id) {
+            return;
         }
+        let Some(login) = pending.take() else { return };
+        let timed_out = result.is_err();
+        let mut outcome = result.unwrap_or(Err("Codex sign-in timed out."));
+        if launch.auth_profile.is_some() && outcome.is_ok() {
+            let state = app.state::<AppState>();
+            outcome = check_new_profile(&state, &launch, &login.server).await;
+        }
+        end_login(login, timed_out).await;
+        if outcome.is_err() {
+            let state = app.state::<AppState>();
+            discard_new_profile(&state, &launch, &path).await;
+        }
+        let _ = app.emit("controller-profile-login", outcome.err());
     });
     Ok(())
+}
+
+async fn check_new_profile(
+    state: &AppState,
+    launch: &Launch,
+    server: &WorkspaceSession,
+) -> Result<(), &'static str> {
+    let identity = crate::shared::controller_core::queue_identity(server, launch)
+        .await.map_err(|_| "Codex could not verify the new account.")?;
+    let user = identity.user.as_str();
+    let probes = std::iter::once(None)
+        .chain(local_profiles(launch).into_iter().map(Some))
+        .filter(|profile| *profile != launch.auth_profile)
+        .map(|auth_profile| Launch { auth_profile, preferences: None, ..launch.clone() });
+    let matches = stream::iter(probes.map(|other| async move {
+        let Ok(server) = account_server(state, &other).await else { return false };
+        let result = rpc(&server, "accountSession/list", json!({})).await;
+        server.close_owned().await;
+        result.is_ok_and(|list| list["sessions"].as_array().is_some_and(|sessions| {
+            sessions.iter().any(|session| session["userId"].as_str() == Some(user))
+        }))
+    })).buffered(3).collect::<Vec<_>>().await;
+    if matches.into_iter().any(|duplicate| duplicate) {
+        return Err("That account is already signed in. Use the existing account or restore its archived profile.");
+    }
+    Ok(())
+}
+
+async fn discard_new_profile(state: &AppState, launch: &Launch, preferences: &Path) {
+    let Some(profile) = launch.auth_profile else { return };
+    let Ok(Some(target)) = isolated_profile_path(launch, profile) else { return };
+    let signed_out = sign_out_isolated_profile(state, launch, profile).await.is_ok();
+    if signed_out && remove_signed_out_profile(launch, profile, &target).await.is_ok() {
+        return;
+    }
+    if let Ok(mut prefs) = read_account_page_preferences(preferences) {
+        prefs.archived_profiles.insert(profile);
+        if signed_out {
+            prefs.signed_out_for_deletion.insert(profile);
+        }
+        let path = crate::shared::controller_store::account_page_preferences_path(preferences);
+        let _ = save_account_preferences(&path, &prefs);
+    }
+}
+
+async fn add_login(server: &WorkspaceSession) -> Result<Value, String> {
+    let current = rpc(server, "account/read", json!({"refreshToken":false})).await?;
+    let sessions = rpc(server, "accountSession/list", json!({})).await;
+    if current.get("account") == Some(&Value::Null) {
+        if sessions.as_ref().is_ok_and(|list| {
+            list["sessions"].as_array().is_some_and(|rows| !rows.is_empty())
+        }) {
+            return Err("This home still has saved logins. Select an existing login before adding another account.".into());
+        }
+        return rpc(server, "account/login/start", json!({"type":"chatgpt"})).await;
+    }
+    let sessions = sessions.map_err(|_| {
+        "This Codex runtime cannot add another account to the shared home. Its current login is still active."
+    })?;
+    if sessions["supportsChatgptAccountSwitching"].as_bool() != Some(true) {
+        return Err("The configured Codex runtime does not support additional saved accounts in this home.".into());
+    }
+    rpc(server, "accountSession/add", json!({})).await.map_err(|error| {
+        if sessions["sessions"].as_array().is_some_and(|rows| rows.len() > 1) {
+            format!("Codex declined to add a login to this home, which already has {} saved accounts. {error}", sessions["sessions"].as_array().map_or(0, Vec::len))
+        } else {
+            error
+        }
+    })
 }
 
 #[tauri::command]
