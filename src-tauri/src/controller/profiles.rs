@@ -14,7 +14,7 @@ use super::{
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
 use crate::shared::controller_core::{rpc, Launch};
-use crate::shared::controller_store::{read_preferences, SignInBrowser};
+use crate::shared::controller_store::{read_account_page_preferences, read_preferences, SignInBrowser};
 use crate::shared::controller_store::RunPhase;
 use crate::state::AppState;
 
@@ -69,7 +69,7 @@ pub(crate) async fn controller_profile_login(
     }
     let path = preferences_path(&state);
     let mut prefs = read_preferences(&path)?;
-    let browser = sign_in_program(prefs.sign_in_browser)?;
+    let browser = sign_in_program(read_account_page_preferences(&path)?.sign_in_browser)?;
     let mut launch = execution_launch(&state).await?;
     let restoring = action == "signIn"
         && controller.handle.as_ref().is_ok_and(|handle| {
@@ -175,7 +175,7 @@ pub(crate) fn controller_open_codex_sign_in(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<(), String> {
-    let prefs = read_preferences(&preferences_path(&state))?;
+    let prefs = read_account_page_preferences(&preferences_path(&state))?;
     let browser = sign_in_program(prefs.sign_in_browser)?;
     open_sign_in(&app, &url, browser.as_deref())
 }

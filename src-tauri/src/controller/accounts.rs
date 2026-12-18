@@ -15,7 +15,8 @@ use crate::shared::controller_core::{
     model_catalog, queue_identity, rpc, scoped_usage, Launch, WorkspaceIdentity,
 };
 use crate::shared::controller_store::{
-    read_preferences, ControllerPreferences, ProjectContext, SignInBrowser,
+    account_page_preferences_path, read_account_page_preferences, read_preferences, ControllerPreferences,
+    ProjectContext, SignInBrowser,
 };
 use crate::state::AppState;
 
@@ -195,13 +196,14 @@ pub(crate) async fn controller_accounts(
     let path = preferences_path(&state);
     let mut launch = execution_launch(&state).await?;
     let mut prefs = read_preferences(&path)?;
+    let mut page_prefs = read_account_page_preferences(&path)?;
     let login_pending = controller.profile_login.lock().await.is_some();
     let mut local_profiles = super::profiles::local_profiles(&launch);
     local_profiles.sort_unstable();
     let profiles: Vec<_> = local_profiles
         .iter()
         .copied()
-        .filter(|id| !prefs.archived_profiles.contains(id))
+        .filter(|id| !page_prefs.archived_profiles.contains(id))
         .collect();
     let edit = match edit {
         Some(AccountEdit::SelectProfile { profile }) => {
@@ -228,14 +230,15 @@ pub(crate) async fn controller_accounts(
                 return Err("The isolated Codex profile is unavailable.".into());
             }
             if archived {
-                prefs.archived_profiles.insert(profile);
+                page_prefs.archived_profiles.insert(profile);
                 if prefs.execution_profile == Some(profile) {
                     prefs.execution_profile = None;
+                    save_account_preferences(&path, &prefs)?;
                 }
             } else {
-                prefs.archived_profiles.remove(&profile);
+                page_prefs.archived_profiles.remove(&profile);
             }
-            save_account_preferences(&path, &prefs)?;
+            save_account_preferences(&account_page_preferences_path(&path), &page_prefs)?;
             return Ok(Value::Null);
         }
         Some(AccountEdit::HideAccount { user, hidden }) => {
@@ -245,8 +248,8 @@ pub(crate) async fn controller_accounts(
             return Ok(Value::Null);
         }
         Some(AccountEdit::SignInBrowser { browser }) => {
-            prefs.sign_in_browser = browser;
-            save_account_preferences(&path, &prefs)?;
+            page_prefs.sign_in_browser = browser;
+            save_account_preferences(&account_page_preferences_path(&path), &page_prefs)?;
             return Ok(Value::Null);
         }
         Some(AccountEdit::AccountEnabled { user, enabled }) => {
@@ -476,13 +479,13 @@ pub(crate) async fn controller_accounts(
         })
         .collect();
     let profiles: Vec<_> = local_profiles.iter().map(|id| {
-        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8])),"archived":prefs.archived_profiles.contains(id)})
+        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8])),"archived":page_prefs.archived_profiles.contains(id)})
     }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
         "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
         "executionProfile":prefs.execution_profile,"profiles":profiles,
-        "signInBrowser":prefs.sign_in_browser,"signInBrowsers":super::profiles::sign_in_browsers(),
+        "signInBrowser":page_prefs.sign_in_browser,"signInBrowsers":super::profiles::sign_in_browsers(),
         "profileLoginPending":controller.profile_login.lock().await.is_some()}),
     )
 }

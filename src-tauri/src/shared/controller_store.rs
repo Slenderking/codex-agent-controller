@@ -57,17 +57,31 @@ pub(crate) struct ControllerPreferences {
     pub execution_profile: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_labels: BTreeMap<uuid::Uuid, String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub archived_profiles: BTreeSet<uuid::Uuid>,
-    #[serde(default, skip_serializing_if = "SignInBrowser::is_default")]
-    pub sign_in_browser: SignInBrowser,
     #[serde(flatten)]
     pub accounts: BTreeMap<String, WorkspacePreferences>,
 }
 
-impl SignInBrowser {
-    fn is_default(&self) -> bool {
-        matches!(self, Self::Default)
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct AccountPagePreferences {
+    pub archived_profiles: BTreeSet<uuid::Uuid>,
+    pub sign_in_browser: SignInBrowser,
+}
+
+pub(crate) fn account_page_preferences_path(workspace_preferences: &Path) -> PathBuf {
+    workspace_preferences.with_file_name("controller-account-page.json")
+}
+
+pub(crate) fn read_account_page_preferences(
+    workspace_preferences: &Path,
+) -> Result<AccountPagePreferences, String> {
+    match fs::read(account_page_preferences_path(workspace_preferences)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Cannot read saved account page settings.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(AccountPagePreferences::default())
+        }
+        Err(_) => Err("Cannot read saved account page settings.".into()),
     }
 }
 

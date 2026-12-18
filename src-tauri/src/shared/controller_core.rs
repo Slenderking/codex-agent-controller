@@ -62,7 +62,7 @@ impl Launch {
                 .ok_or_else(|| "Cannot resolve the existing Codex home.".into());
         };
         if let Some(path) = self.preferences.as_deref() {
-            if super::controller_store::read_preferences(path)?
+            if super::controller_store::read_account_page_preferences(path)?
                 .archived_profiles
                 .contains(&profile)
             {
