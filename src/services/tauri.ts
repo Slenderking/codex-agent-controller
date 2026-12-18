@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { isWindowsPlatform } from "@utils/platformPaths";
 import type {
   ControllerEnvironment, ControllerRun, IntegrationDiscovery, IntegrationEdit,
   GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RememberedIntegration, RunSpec,
@@ -31,6 +33,10 @@ export function getControllerAccounts(edit?: AccountEdit) {
 
 export function manageControllerProfileLogin(action: "add" | "addSaved" | "signIn" | "cancel") {
   return invoke<void>("controller_profile_login", { action });
+}
+
+export function openCodexSignIn(url: string) {
+  return isWindowsPlatform() ? invoke<void>("controller_open_codex_sign_in", { url }) : openUrl(url);
 }
 
 export function getIntegrations(workspaceId: string) {

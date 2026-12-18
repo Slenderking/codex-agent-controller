@@ -124,15 +124,7 @@ pub(crate) async fn controller_profile_login(
         let url = response["authUrl"]
             .as_str()
             .ok_or("Codex did not return a sign-in link.")?;
-        let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Codex sign-in link.")?;
-        if parsed.scheme() != "https"
-            || !matches!(parsed.host_str(), Some("auth.openai.com" | "chatgpt.com"))
-        {
-            return Err("Codex returned a sign-in link outside the supported OpenAI hosts.".into());
-        }
-        app.opener()
-            .open_url(parsed.as_str(), browser.as_deref())
-            .map_err(|_| "Could not open the selected browser. Check that it is installed or choose System default.")?;
+        open_sign_in(&app, url, browser.as_deref())?;
         prefs.execution_profile = launch.auth_profile;
         save_account_preferences(&path, &prefs)?;
         Ok::<_, String>(id.to_owned())
@@ -175,6 +167,32 @@ pub(crate) async fn controller_profile_login(
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn controller_open_codex_sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    let prefs = read_preferences(&preferences_path(&state))?;
+    let browser = sign_in_program(prefs.sign_in_browser)?;
+    open_sign_in(&app, &url, browser.as_deref())
+}
+
+fn open_sign_in(app: &AppHandle, url: &str, browser: Option<&str>) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Codex sign-in link.")?;
+    if parsed.scheme() != "https"
+        || !matches!(parsed.host_str(), Some("auth.openai.com" | "chatgpt.com"))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Codex returned a sign-in link outside the supported OpenAI hosts.".into());
+    }
+    app.opener().open_url(parsed.as_str(), browser).map_err(|_| {
+        "Could not open the selected browser. Check that it is installed or choose System default."
+            .into()
+    })
 }
 
 #[cfg(target_os = "windows")]
