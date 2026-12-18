@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { getControllerAccounts, listWorkspaces, manageControllerProfileLogin } from "@services/tauri";
+import { getControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount } from "@services/tauri";
 import { AccountsPage } from "./AccountsPage";
 import type { AccountsView } from "./types";
 
@@ -9,12 +9,45 @@ vi.mock("@services/tauri", () => ({
   getControllerAccounts: vi.fn(),
   listWorkspaces: vi.fn().mockResolvedValue([]),
   manageControllerProfileLogin: vi.fn().mockResolvedValue(undefined),
+  reconnectControllerAccount: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@services/events", () => ({
   subscribeAppServerEvents: vi.fn(() => () => {}),
   subscribeControllerProfileLogin: vi.fn(() => () => {}),
 }));
 afterEach(cleanup);
+
+it("reconnects a specific remembered identity and asks before forgetting its entry", async () => {
+  const view: AccountsView = {
+    status: "Signed out", supportsSavedSwitch: false, membershipVerified: false, models: [],
+    executionProfile: null, profiles: [], profileLoginPending: false, usage: null, projects: [],
+    accounts: [{
+      id: "remembered-user", email: "remembered@example.invalid",
+      active: false, enabled: true, sessionId: null, preferredWorkspace: null, workspaces: [],
+    }],
+  };
+  vi.mocked(getControllerAccounts).mockImplementation(async (edit) =>
+    edit?.action === "forgetAccount" ? { ...view, accounts: [] } : view);
+  vi.mocked(getControllerAccounts).mockClear();
+  vi.mocked(reconnectControllerAccount).mockClear();
+  render(<AccountsPage />);
+  const account = await screen.findByRole("region", { name: "remembered@example.invalid" });
+
+  fireEvent.click(within(account).getByRole("button", { name: "Reconnect" }));
+  const reconnect = within(account).getByRole("group", { name: "Reconnect account" });
+  expect(within(reconnect).getByText(/isolated Codex profile/)).toBeTruthy();
+  expect(reconnectControllerAccount).not.toHaveBeenCalled();
+  fireEvent.click(within(reconnect).getByRole("button", { name: "Continue to Codex sign-in" }));
+  await waitFor(() => expect(reconnectControllerAccount).toHaveBeenCalledWith("remembered-user"));
+  await waitFor(() => expect(within(account).getByRole<HTMLButtonElement>("button", { name: "Forget account" }).disabled).toBe(false));
+
+  fireEvent.click(within(account).getByRole("button", { name: "Forget account" }));
+  const forget = within(account).getByRole("group", { name: "Forget remembered account" });
+  expect(getControllerAccounts).not.toHaveBeenCalledWith({ action: "forgetAccount", user: "remembered-user" });
+  fireEvent.click(within(forget).getByRole("button", { name: "Confirm forget" }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "remembered@example.invalid" })).toBeNull());
+  expect(getControllerAccounts).toHaveBeenCalledWith({ action: "forgetAccount", user: "remembered-user" });
+});
 
 it("keeps a remembered profile distinct from the active session and saves exact project scopes", async () => {
   const project = "C:\\Projects\\fixture";

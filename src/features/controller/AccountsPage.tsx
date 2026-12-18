@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import { subscribeAppServerEvents, subscribeControllerProfileLogin } from "@services/events";
 import {
-  getControllerAccounts, listWorkspaces, manageControllerProfileLogin, switchControllerWorkspace,
+  getControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount, switchControllerWorkspace,
 } from "@services/tauri";
 import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, HomeSignIn, SignInBrowser, UsageWindow } from "./types";
 import "./controller.css";
@@ -82,6 +82,7 @@ export function AccountsPage() {
   const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [separateStorage, setSeparateStorage] = useState(false);
   const [deleteCandidate, setDeleteCandidate] = useState<string | null>(null);
+  const [rememberedAction, setRememberedAction] = useState<{ user: string; kind: "reconnect" | "forget" } | null>(null);
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
   const refreshing = useRef<number | null>(null);
@@ -128,6 +129,7 @@ export function AccountsPage() {
     const stopProfileLogin = subscribeControllerProfileLogin((error) => {
       setHandoff(false);
       setLoginResult(error ?? "");
+      if (!error) setRememberedAction((current) => current?.kind === "reconnect" ? null : current);
       void refresh();
     });
     const timer = window.setInterval(() => setClock(Date.now()), 15_000);
@@ -147,6 +149,22 @@ export function AccountsPage() {
     finally { setBusy(false); }
   };
   const edit = (value: AccountEdit) => void act(() => refresh(value));
+  const manageRemembered = (user: string, kind: "reconnect" | "forget") => void act(async () => {
+    if (kind === "reconnect") {
+      setLoginResult("");
+      await reconnectControllerAccount(user);
+      setHandoff(true);
+      await refresh();
+    } else {
+      ++revision.current;
+      const current = await getControllerAccounts({ action: "forgetAccount", user });
+      if (current) {
+        setView(current);
+        setClock(Date.now());
+      }
+      setRememberedAction(null);
+    }
+  });
   const saveLocal = (change: LocalEdit) => {
     const refreshAfterSave = refreshing.current !== null || change.action === "selectProfile" || change.action === "archiveProfile";
     ++revision.current;
@@ -240,7 +258,11 @@ export function AccountsPage() {
         <div className="controller-actions">
           <button type="button" className="ghost" disabled={busy} onClick={() => void refresh()}>Refresh accounts and usage</button>
           <button type="button" className="primary" disabled={!view || busy || handoff || addAccountOpen}
-            onClick={() => { setSeparateStorage(false); setAddAccountOpen(true); }}>Add account</button>
+            onClick={() => {
+              setRememberedAction(null);
+              setSeparateStorage(false);
+              setAddAccountOpen(true);
+            }}>Add account</button>
         </div>
         {addAccountOpen && <form className="controller-form" onSubmit={(event) => { event.preventDefault(); signIn("add"); }}>
           <p className="settings-help">Use the existing Codex home for conversations, memory and configuration. Codex verifies each account's access.</p>
@@ -258,12 +280,12 @@ export function AccountsPage() {
           : view?.status ?? "Checking Codex sign-in…"}</div>
         {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
         <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
-        {handoff && <div>
+        {handoff && rememberedAction?.kind !== "reconnect" && <div>
           <p>Complete sign-in through Codex, then refresh to confirm the active account.</p>
           <button type="button" className="ghost" disabled={busy} onClick={() => signIn("cancel")}>Cancel sign-in</button>
         </div>}
-        {loginResult && <div role="status">{loginResult}</div>}
-        {error && <div role="alert" className="controller-error">{error}</div>}
+        {loginResult && !rememberedAction && <div role="status">{loginResult}</div>}
+        {error && !rememberedAction && <div role="alert" className="controller-error">{error}</div>}
       </section>
       <section className="controller-account-card" aria-label="Live usage">
         <h3>Live Codex usage</h3>
@@ -318,6 +340,7 @@ export function AccountsPage() {
       {view && accountGroups.filter((group) => group.accounts.length || group.title === "Connected accounts").map((group) =>
         <section key={group.title} className="controller-account-group" aria-label={group.title}>
           <h3>{group.title} <span className="controller-account-count">{group.accounts.length}</span></h3>
+          {group.title === "Remembered accounts" && <p className="settings-help">These entries keep previously seen workspaces and preferences. Codex did not report a usable saved session during the last check.</p>}
           {group === accountGroups[0] && connectedAccounts.some((account) => account.lastSeenConnected) &&
             <p className="settings-help">Showing the last account list while sign-in status is checked.</p>}
           {group.title === "Connected accounts" && !group.accounts.length && <p className="settings-help">No verified Codex sessions are visible. Refresh accounts or add an account.</p>}
@@ -333,9 +356,45 @@ export function AccountsPage() {
                     : account.profile ? " · Isolated profile" : " · Shared Codex home")}
                 </div>
               </div>
-              <button type="button" className="ghost" disabled={busy}
-                onClick={() => saveLocal({ action: "hideAccount", user: account.id, hidden: true })}>Hide account</button>
+              <div className="controller-actions">
+                {!account.sessionId && !account.lastSeenConnected && <>
+                  <button type="button" className="ghost" disabled={busy || handoff}
+                    onClick={() => {
+                      setError("");
+                      setLoginResult("");
+                      setRememberedAction({ user: account.id, kind: "reconnect" });
+                    }}>Reconnect</button>
+                  <button type="button" className="ghost" disabled={busy || handoff}
+                    onClick={() => {
+                      setError("");
+                      setRememberedAction({ user: account.id, kind: "forget" });
+                    }}>Forget account</button>
+                </>}
+                <button type="button" className="ghost" disabled={busy || handoff}
+                  onClick={() => saveLocal({ action: "hideAccount", user: account.id, hidden: true })}>Hide account</button>
+              </div>
             </div>
+            {rememberedAction?.user === account.id && !account.sessionId && !account.lastSeenConnected &&
+              <div className="controller-form" role="group" aria-label={rememberedAction.kind === "reconnect" ? "Reconnect account" : "Forget remembered account"}>
+                <p className="settings-help">{rememberedAction.kind === "reconnect"
+                  ? handoff
+                    ? <>Finish signing in as {account.email || "the same ChatGPT account"} in the browser.</>
+                    : <>Choose {account.email || "the same ChatGPT account"} in the browser. Reconnecting creates an isolated Codex profile so the Controller can verify the login before keeping it. Existing conversations stay in their original home.</>
+                  : "Remove this remembered entry and its workspace preferences. Conversations and sign-ins stay where they are."}</p>
+                {rememberedAction.kind === "reconnect" && loginResult && <div role="status">{loginResult}</div>}
+                {error && <div role="alert" className="controller-error">{error}</div>}
+                <div className="controller-actions">
+                  <button type="button" className="ghost" disabled={busy}
+                    onClick={() => {
+                      if (handoff && rememberedAction.kind === "reconnect") signIn("cancel");
+                      setRememberedAction(null);
+                    }}>{handoff ? "Cancel sign-in" : "Cancel"}</button>
+                  {!handoff && <button type="button" className="primary" disabled={busy}
+                    onClick={() => manageRemembered(account.id, rememberedAction.kind)}>
+                    {rememberedAction.kind === "reconnect" ? "Continue to Codex sign-in" : "Confirm forget"}
+                  </button>}
+                </div>
+              </div>}
             {!account.active && account.usage && <div className="controller-account-usage">
               {clock - account.usage.checkedAt * 1000 < 90_000 ? <>
                 <UsageRow name="Primary limit" window={account.usage.primary} />

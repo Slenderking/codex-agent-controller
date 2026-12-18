@@ -103,6 +103,7 @@ export type AccountEdit =
   | { action: "archiveProfile"; profile: string; archived: boolean }
   | { action: "deleteProfile"; profile: string }
   | { action: "hideAccount"; user: string; hidden: boolean }
+  | { action: "forgetAccount"; user: string }
   | { action: "signInBrowser"; browser: SignInBrowser }
   | { action: "activateProfileWorkspace"; profile: string | null; sessionId: string; workspace: string }
   | { action: "accountEnabled"; user: string; enabled: boolean }

@@ -60,6 +60,9 @@ pub(crate) enum AccountEdit {
         user: String,
         hidden: bool,
     },
+    ForgetAccount {
+        user: String,
+    },
     SignInBrowser {
         browser: SignInBrowser,
     },
@@ -471,6 +474,15 @@ pub(crate) async fn controller_accounts(
         check_shared_account(&app)?;
         match edit {
             AccountEdit::ActivateProfileWorkspace { .. } => {}
+            AccountEdit::ForgetAccount { user } => {
+                if login_pending {
+                    return Err("Finish or cancel the pending Codex sign-in before removing a remembered account.".into());
+                }
+                if observations.contains_key(&user) {
+                    return Err("Codex still reports a saved session for this account. Refresh the list to manage its connection.".into());
+                }
+                prefs.forget_account(&user)?;
+            }
             AccountEdit::Preference {
                 user,
                 workspace,
