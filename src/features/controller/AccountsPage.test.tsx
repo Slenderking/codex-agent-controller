@@ -113,7 +113,7 @@ it("keeps controls responsive while refreshing and removes profiles from the sel
   const browser = screen.getByRole<HTMLSelectElement>("combobox", { name: "Codex sign-in browser" });
   expect(selector.value).toBe("isolated");
   fireEvent.click(screen.getByText("Manage isolated profiles"));
-  fireEvent.click(screen.getByRole("button", { name: "Remove Isolated profile" }));
+  fireEvent.click(screen.getByRole("button", { name: "Archive Isolated profile" }));
   expect(selector.value).toBe("");
   expect(within(selector).queryByRole("option", { name: "Isolated profile" })).toBeNull();
   await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith({ action: "archiveProfile", profile: "isolated", archived: true }));
@@ -124,4 +124,27 @@ it("keeps controls responsive while refreshing and removes profiles from the sel
   fireEvent.click(screen.getByRole("button", { name: "Restore Isolated profile" }));
   expect(within(selector).getByRole("option", { name: "Isolated profile" })).toBeTruthy();
   await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith({ action: "archiveProfile", profile: "isolated", archived: false }));
+});
+
+it("asks before permanently deleting an archived profile", async () => {
+  const view: AccountsView = {
+    status: "Signed in", supportsSavedSwitch: false, membershipVerified: true, models: [],
+    executionProfile: null, profileLoginPending: false,
+    profiles: [{ id: "isolated", label: "Isolated profile", archived: true }],
+    accounts: [], usage: null, projects: [],
+  };
+  vi.mocked(getControllerAccounts).mockClear().mockImplementation((change) =>
+    Promise.resolve(change ? null : view)).mockResolvedValueOnce(view);
+  render(<AccountsPage />);
+
+  fireEvent.click(await screen.findByText("Manage isolated profiles"));
+  fireEvent.click(screen.getByRole("button", { name: "Permanently delete Isolated profile" }));
+  expect(getControllerAccounts).not.toHaveBeenCalledWith({ action: "deleteProfile", profile: "isolated" });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("button", { name: "Delete profile and data" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Permanently delete Isolated profile" }));
+  vi.mocked(getControllerAccounts).mockResolvedValueOnce(null).mockResolvedValueOnce({ ...view, profiles: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Delete profile and data" }));
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith({ action: "deleteProfile", profile: "isolated" }));
+  await waitFor(() => expect(screen.queryByText("Manage isolated profiles")).toBeNull());
 });

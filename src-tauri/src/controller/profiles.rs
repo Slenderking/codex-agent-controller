@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    account_server_with_events, check_shared_account, execution_launch, preferences_path,
+    account_server, account_server_with_events, check_shared_account, execution_launch, preferences_path,
     save_account_preferences, ControllerState,
 };
 use crate::backend::app_server::WorkspaceSession;
@@ -264,6 +265,73 @@ async fn end_login(login: ProfileLogin, cancel: bool) {
         .await;
     }
     login.server.close_owned().await;
+}
+
+pub(super) fn isolated_profile_path(
+    launch: &Launch,
+    profile: Uuid,
+) -> Result<Option<PathBuf>, String> {
+    let root = launch
+        .account_root()?
+        .canonicalize()
+        .map_err(|_| "Cannot resolve private account storage.")?;
+    let expected = root.join(profile.to_string());
+    let metadata = match std::fs::symlink_metadata(&expected) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Cannot verify the isolated profile directory.".into()),
+    };
+    let target = expected
+        .canonicalize()
+        .map_err(|_| "Cannot resolve the isolated profile directory.")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || target != expected {
+        return Err("The isolated profile directory is redirected or unavailable.".into());
+    }
+    let shared = Launch {
+        auth_profile: None,
+        ..launch.clone()
+    }
+    .home()?;
+    let shared = shared.canonicalize().unwrap_or(shared);
+    if shared.starts_with(&target) || target.starts_with(&shared) {
+        return Err("The isolated profile overlaps the shared Codex home.".into());
+    }
+    Ok(Some(target))
+}
+
+pub(super) async fn sign_out_isolated_profile(
+    state: &AppState,
+    launch: &Launch,
+    profile: Uuid,
+) -> Result<(), String> {
+    // The account command only calls this for an archived, unused profile.
+    let isolated = Launch {
+        auth_profile: Some(profile),
+        preferences: None,
+        ..launch.clone()
+    };
+    let server = account_server(state, &isolated).await?;
+    let logout = async {
+        let config = rpc(&server, "config/read", json!({"includeLayers":false})).await?;
+        if config
+            .pointer("/config/cli_auth_credentials_store")
+            .and_then(serde_json::Value::as_str)
+            != Some("keyring")
+        {
+            return Err(
+                "Codex did not confirm the isolated profile's secure credential store.".into(),
+            );
+        }
+        rpc(&server, "account/logout", serde_json::Value::Null).await?;
+        let account = rpc(&server, "account/read", json!({"refreshToken":false})).await?;
+        if account.get("account") != Some(&serde_json::Value::Null) {
+            return Err("Codex did not confirm that the isolated profile signed out.".into());
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    server.close_owned().await;
+    logout
 }
 
 pub(super) fn local_profiles(launch: &Launch) -> Vec<Uuid> {

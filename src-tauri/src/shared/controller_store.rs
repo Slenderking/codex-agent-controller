@@ -65,6 +65,8 @@ pub(crate) struct ControllerPreferences {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct AccountPagePreferences {
     pub archived_profiles: BTreeSet<uuid::Uuid>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub signed_out_for_deletion: BTreeSet<uuid::Uuid>,
     pub sign_in_browser: SignInBrowser,
 }
 

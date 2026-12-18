@@ -69,6 +69,7 @@ export function AccountsPage() {
   const [error, setError] = useState("");
   const [handoff, setHandoff] = useState(false);
   const [loginResult, setLoginResult] = useState("");
+  const [deleteCandidate, setDeleteCandidate] = useState<string | null>(null);
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
   const refreshing = useRef<number | null>(null);
@@ -153,6 +154,21 @@ export function AccountsPage() {
     await manageControllerProfileLogin(action);
     await refresh();
   });
+  const deleteProfile = (profile: string) => void act(async () => {
+    ++revision.current;
+    try {
+      await getControllerAccounts({ action: "deleteProfile", profile });
+    } catch (failure) {
+      await refresh();
+      throw failure;
+    }
+    setView((current) => current && {
+      ...current,
+      profiles: current.profiles.filter((item) => item.id !== profile),
+    });
+    setDeleteCandidate(null);
+    void refresh();
+  });
   const selectedProject = view?.projects.find((item) => item.path === project);
   const contextOptions = (view?.accounts ?? []).flatMap((account) => account.workspaces.map((workspace) => ({
     user: account.id, workspace: workspace.id,
@@ -201,13 +217,30 @@ export function AccountsPage() {
       <p className="settings-help">Isolated profiles have their own Codex history and sign-in. Existing jobs keep their approved profile.</p>
       {Boolean(view?.profiles.length) && <details>
         <summary>Manage isolated profiles</summary>
-        <p className="settings-help">Remove unused profiles from the selector. Restoring a profile brings back its saved sign-in and lets its approved projects run again.</p>
-        {view?.profiles.map((profile) => <div className="controller-list-row" key={profile.id}>
-          <span>{profile.label}</span>
-          <button type="button" className="ghost" aria-label={`${profile.archived ? "Restore" : "Remove"} ${profile.label}`}
-            disabled={busy || handoff} onClick={() => saveLocal({ action: "archiveProfile", profile: profile.id, archived: !profile.archived })}>
-            {profile.archived ? "Restore" : "Remove"}
-          </button>
+        <p className="settings-help">Archive a profile to remove it from the selector and keep its sign-in and conversations. Restore it to use it again.</p>
+        {view?.profiles.map((profile) => <div key={profile.id}>
+          <div className="controller-list-row">
+            <span>{profile.label}</span>
+            <div className="controller-actions">
+              {!profile.deleting && <button type="button" className="ghost" aria-label={`${profile.archived ? "Restore" : "Archive"} ${profile.label}`}
+                disabled={busy || handoff} onClick={() => {
+                  setDeleteCandidate(null);
+                  saveLocal({ action: "archiveProfile", profile: profile.id, archived: !profile.archived });
+                }}>
+                {profile.archived ? "Restore" : "Archive"}
+              </button>}
+              {profile.archived && deleteCandidate !== profile.id && <button type="button" className="ghost"
+                aria-label={`Permanently delete ${profile.label}`} disabled={busy || handoff}
+                onClick={() => setDeleteCandidate(profile.id)}>{profile.deleting ? "Finish deleting" : "Permanently delete"}</button>}
+            </div>
+          </div>
+          {profile.archived && deleteCandidate === profile.id && <div role="group" aria-label={`Confirm deletion of ${profile.label}`}>
+            <p>This signs the profile out and permanently deletes its local conversations and configuration.</p>
+            <div className="controller-actions">
+              <button type="button" className="ghost" disabled={busy} onClick={() => setDeleteCandidate(null)}>Cancel</button>
+              <button type="button" className="primary" disabled={busy || handoff} onClick={() => deleteProfile(profile.id)}>Delete profile and data</button>
+            </div>
+          </div>}
         </div>)}
       </details>}
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
