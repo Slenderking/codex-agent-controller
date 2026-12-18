@@ -53,6 +53,9 @@ pub(crate) enum AccountEdit {
         profile: uuid::Uuid,
         archived: bool,
     },
+    DeleteProfile {
+        profile: uuid::Uuid,
+    },
     HideAccount {
         user: String,
         hidden: bool,
@@ -229,6 +232,9 @@ pub(crate) async fn controller_accounts(
             if !local_profiles.contains(&profile) {
                 return Err("The isolated Codex profile is unavailable.".into());
             }
+            if !archived && page_prefs.signed_out_for_deletion.contains(&profile) {
+                return Err("This profile has been signed out for deletion. Finish deleting its files.".into());
+            }
             if archived {
                 page_prefs.archived_profiles.insert(profile);
                 if prefs.execution_profile == Some(profile) {
@@ -238,6 +244,40 @@ pub(crate) async fn controller_accounts(
             } else {
                 page_prefs.archived_profiles.remove(&profile);
             }
+            save_account_preferences(&account_page_preferences_path(&path), &page_prefs)?;
+            return Ok(Value::Null);
+        }
+        Some(AccountEdit::DeleteProfile { profile }) => {
+            if login_pending {
+                return Err("Finish or cancel the pending Codex sign-in before deleting a profile.".into());
+            }
+            check_shared_account(&app)?;
+            if !page_prefs.archived_profiles.contains(&profile)
+                || prefs.execution_profile == Some(profile)
+            {
+                return Err("Archive the isolated profile before deleting it.".into());
+            }
+            let handle = controller.handle.as_ref().map_err(Clone::clone)?;
+            if handle.state().is_some_and(|run| run.auth_profile == Some(profile))
+                || handle.queue().items.iter().any(|job| job.auth_profile == Some(profile))
+            {
+                return Err("A saved project still uses this profile. Keep it archived to preserve that project's conversation and checkpoint.".into());
+            }
+            let target = super::profiles::isolated_profile_path(&launch, profile)?;
+            if let Some(target) = target {
+                if !page_prefs.signed_out_for_deletion.contains(&profile) {
+                    super::profiles::sign_out_isolated_profile(&state, &launch, profile).await?;
+                    page_prefs.signed_out_for_deletion.insert(profile);
+                    save_account_preferences(&account_page_preferences_path(&path), &page_prefs)?;
+                }
+                super::profiles::remove_signed_out_profile(&launch, profile, &target).await?;
+            } else if !page_prefs.signed_out_for_deletion.contains(&profile) {
+                return Err("Cannot find the isolated profile to verify that it is signed out.".into());
+            }
+            prefs.profile_labels.remove(&profile);
+            page_prefs.archived_profiles.remove(&profile);
+            page_prefs.signed_out_for_deletion.remove(&profile);
+            save_account_preferences(&path, &prefs)?;
             save_account_preferences(&account_page_preferences_path(&path), &page_prefs)?;
             return Ok(Value::Null);
         }
@@ -478,8 +518,9 @@ pub(crate) async fn controller_accounts(
             "path":crate::utils::normalize_windows_namespace_path(&path.to_string_lossy())})
         })
         .collect();
-    let profiles: Vec<_> = local_profiles.iter().map(|id| {
-        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8])),"archived":page_prefs.archived_profiles.contains(id)})
+    let profiles: Vec<_> = local_profiles.iter().chain(page_prefs.signed_out_for_deletion.iter()
+        .filter(|id| !local_profiles.contains(id))).map(|id| {
+        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8])),"archived":page_prefs.archived_profiles.contains(id),"deleting":page_prefs.signed_out_for_deletion.contains(id)})
     }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,

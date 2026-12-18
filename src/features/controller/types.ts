@@ -75,7 +75,7 @@ export type AccountsView = {
   supportsSavedSwitch: boolean | null;
   membershipVerified: boolean;
   executionProfile: string | null;
-  profiles: Array<{ id: string; label: string; archived?: boolean }>;
+  profiles: Array<{ id: string; label: string; archived?: boolean; deleting?: boolean }>;
   signInBrowser?: SignInBrowser;
   signInBrowsers?: SignInBrowser[];
   profileLoginPending: boolean;
@@ -93,6 +93,7 @@ export type AccountsView = {
 export type AccountEdit =
   | { action: "selectProfile"; profile: string | null }
   | { action: "archiveProfile"; profile: string; archived: boolean }
+  | { action: "deleteProfile"; profile: string }
   | { action: "hideAccount"; user: string; hidden: boolean }
   | { action: "signInBrowser"; browser: SignInBrowser }
   | { action: "activateProfileWorkspace"; profile: string | null; sessionId: string; workspace: string }

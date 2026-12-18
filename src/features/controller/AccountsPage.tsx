@@ -69,6 +69,9 @@ export function AccountsPage() {
   const [error, setError] = useState("");
   const [handoff, setHandoff] = useState(false);
   const [loginResult, setLoginResult] = useState("");
+  const [addAccountOpen, setAddAccountOpen] = useState(false);
+  const [separateStorage, setSeparateStorage] = useState(false);
+  const [deleteCandidate, setDeleteCandidate] = useState<string | null>(null);
   const [clock, setClock] = useState(Date.now);
   const revision = useRef(0);
   const refreshing = useRef<number | null>(null);
@@ -112,9 +115,9 @@ export function AccountsPage() {
         void refresh();
       }
     });
-    const stopProfileLogin = subscribeControllerProfileLogin((success) => {
+    const stopProfileLogin = subscribeControllerProfileLogin((error) => {
       setHandoff(false);
-      setLoginResult(success ? "" : "Codex sign-in did not finish. You can try again.");
+      setLoginResult(error ?? "");
       void refresh();
     });
     const timer = window.setInterval(() => setClock(Date.now()), 15_000);
@@ -148,10 +151,26 @@ export function AccountsPage() {
       }
     });
   };
-  const signIn = (action: "add" | "addSaved" | "signIn" | "cancel") => void act(async () => {
+  const signIn = (action: "add" | "cancel") => void act(async () => {
     setLoginResult("");
-    await manageControllerProfileLogin(action);
+    await manageControllerProfileLogin(action, action === "add" && separateStorage);
+    setAddAccountOpen(false);
     await refresh();
+  });
+  const deleteProfile = (profile: string) => void act(async () => {
+    ++revision.current;
+    try {
+      await getControllerAccounts({ action: "deleteProfile", profile });
+    } catch (failure) {
+      await refresh();
+      throw failure;
+    }
+    setView((current) => current && {
+      ...current,
+      profiles: current.profiles.filter((item) => item.id !== profile),
+    });
+    setDeleteCandidate(null);
+    void refresh();
   });
   const selectedProject = view?.projects.find((item) => item.path === project);
   const contextOptions = (view?.accounts ?? []).flatMap((account) => account.workspaces.map((workspace) => ({
@@ -191,23 +210,48 @@ export function AccountsPage() {
       </label>
       <div className="controller-actions">
         <button type="button" className="ghost" disabled={busy} onClick={() => void refresh()}>Refresh accounts and usage</button>
-        <button type="button" className="primary" disabled={busy || handoff} onClick={() => signIn("signIn")}>Sign in to selected profile</button>
-        {view?.supportsSavedSwitch &&
-          <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("addSaved")}>Add account to selected profile</button>}
-        <button type="button" className="ghost" disabled={busy || handoff} onClick={() => signIn("add")}>Add isolated profile</button>
+        <button type="button" className="primary" disabled={!view || busy || handoff || addAccountOpen}
+          onClick={() => { setSeparateStorage(false); setAddAccountOpen(true); }}>Add account</button>
       </div>
+      {addAccountOpen && <form className="controller-form" onSubmit={(event) => { event.preventDefault(); signIn("add"); }}>
+        <p className="settings-help">Use the existing Codex home for conversations, memory and configuration. Codex verifies each account's access.</p>
+        <label><span><input type="checkbox" checked={separateStorage} disabled={busy || handoff}
+          onChange={(event) => setSeparateStorage(event.target.checked)} /> Use separate Codex storage for this account</span></label>
+        {separateStorage && <p className="settings-help">Creates a separate home with its own conversations, memory and configuration. Choose storage when adding an account.</p>}
+        <div className="controller-actions">
+          <button type="button" className="ghost" disabled={busy || handoff} onClick={() => setAddAccountOpen(false)}>Cancel</button>
+          <button type="submit" className="primary" disabled={busy || handoff}>Continue to Codex sign-in</button>
+        </div>
+      </form>}
       <div>{view?.status ?? "Checking Codex sign-in…"}</div>
       {view?.status === "Signed in" && !view.membershipVerified && <p className="settings-help">Codex could not refresh workspace access. Refresh again before switching workspaces.</p>}
       <p className="settings-help">Isolated profiles have their own Codex history and sign-in. Existing jobs keep their approved profile.</p>
       {Boolean(view?.profiles.length) && <details>
         <summary>Manage isolated profiles</summary>
-        <p className="settings-help">Remove unused profiles from the selector. Restoring a profile brings back its saved sign-in and lets its approved projects run again.</p>
-        {view?.profiles.map((profile) => <div className="controller-list-row" key={profile.id}>
-          <span>{profile.label}</span>
-          <button type="button" className="ghost" aria-label={`${profile.archived ? "Restore" : "Remove"} ${profile.label}`}
-            disabled={busy || handoff} onClick={() => saveLocal({ action: "archiveProfile", profile: profile.id, archived: !profile.archived })}>
-            {profile.archived ? "Restore" : "Remove"}
-          </button>
+        <p className="settings-help">Archive a profile to remove it from the selector and keep its sign-in and conversations. Restore it to use it again.</p>
+        {view?.profiles.map((profile) => <div key={profile.id}>
+          <div className="controller-list-row">
+            <span>{profile.label}</span>
+            <div className="controller-actions">
+              {!profile.deleting && <button type="button" className="ghost" aria-label={`${profile.archived ? "Restore" : "Archive"} ${profile.label}`}
+                disabled={busy || handoff} onClick={() => {
+                  setDeleteCandidate(null);
+                  saveLocal({ action: "archiveProfile", profile: profile.id, archived: !profile.archived });
+                }}>
+                {profile.archived ? "Restore" : "Archive"}
+              </button>}
+              {profile.archived && deleteCandidate !== profile.id && <button type="button" className="ghost"
+                aria-label={`Permanently delete ${profile.label}`} disabled={busy || handoff}
+                onClick={() => setDeleteCandidate(profile.id)}>{profile.deleting ? "Finish deleting" : "Permanently delete"}</button>}
+            </div>
+          </div>
+          {profile.archived && deleteCandidate === profile.id && <div role="group" aria-label={`Confirm deletion of ${profile.label}`}>
+            <p>This signs the profile out and permanently deletes its local conversations and configuration.</p>
+            <div className="controller-actions">
+              <button type="button" className="ghost" disabled={busy} onClick={() => setDeleteCandidate(null)}>Cancel</button>
+              <button type="button" className="primary" disabled={busy || handoff} onClick={() => deleteProfile(profile.id)}>Delete profile and data</button>
+            </div>
+          </div>}
         </div>)}
       </details>}
       <p className="settings-help">Pause the controller and queue before switching context or editing execution permissions.</p>
@@ -232,6 +276,7 @@ export function AccountsPage() {
         <h3>{account.email || "ChatGPT profile"}</h3>
         <span>{account.active ? "Authenticated now" : account.authenticated ? "Authenticated in another profile"
           : account.sessionId ? "Saved Codex session · activate to verify" : "Remembered account · authentication unverified here"}</span>
+        {account.sessionId && <div className="settings-help">{account.profile ? "Separate Codex home" : "Shared Codex home"}</div>}
         {!account.active && account.usage && <div>
           {clock - account.usage.checkedAt * 1000 < 90_000 ? <>
             <UsageRow name="Primary limit" window={account.usage.primary} />
