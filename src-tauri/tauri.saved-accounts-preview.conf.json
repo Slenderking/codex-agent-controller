@@ -1,0 +1,21 @@
+{
+  "productName": "Codex Agent Controller Preview",
+  "mainBinaryName": "codex-agent-controller-preview",
+  "identifier": "io.github.slenderking.codex-agent-controller-preview",
+  "app": {
+    "windows": [
+      {
+        "title": "Codex Agent Controller Preview",
+        "width": 1200,
+        "height": 700,
+        "minWidth": 360,
+        "minHeight": 600,
+        "dragDropEnabled": true,
+        "titleBarStyle": "Visible",
+        "hiddenTitle": false,
+        "transparent": true,
+        "devtools": false
+      }
+    ]
+  }
+}

@@ -71,6 +71,26 @@ fn is_mobile_runtime() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "windows")]
+    if context.config().identifier == "io.github.slenderking.codex-agent-controller-preview" {
+        let preview_home = std::env::var_os("CODEX_AGENT_CONTROLLER_PREVIEW_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|directory| !directory.is_empty())
+                    .map(|directory| {
+                        std::path::PathBuf::from(directory)
+                            .join(&context.config().identifier)
+                            .join("codex-home")
+                    })
+            })
+            .expect("Cannot resolve the preview Codex home");
+        std::fs::create_dir_all(&preview_home).expect("Cannot create the preview Codex home");
+        std::env::set_var("CODEX_HOME", preview_home);
+    }
+
     #[cfg(target_os = "linux")]
     {
         // Avoid WebKit compositing issues on NVIDIA Linux setups (GBM buffer errors).
@@ -326,7 +346,7 @@ pub fn run() {
             #[cfg(desktop)]
             controller::controller_queue_action,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running tauri application");
 
     app.run(|app_handle, event| {
