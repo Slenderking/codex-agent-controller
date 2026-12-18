@@ -63,6 +63,98 @@
   flex-wrap: wrap;
 }
 
+.settings-content:has(.controller-accounts) {
+  background: var(--surface-messages);
+  background: rgb(from var(--surface-messages) r g b);
+}
+
+.controller-accounts {
+  gap: 20px;
+}
+
+.controller-account-card,
+.controller-account-group {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.controller-account-card {
+  padding: 14px 16px;
+  border: 1px solid var(--ds-border-subtle);
+  border-radius: 12px;
+  background: var(--ds-surface-muted);
+  overflow-wrap: anywhere;
+}
+
+.controller-account-card h3,
+.controller-account-card h4,
+.controller-account-card h5,
+.controller-account-group h3 {
+  margin: 0;
+}
+
+.controller-account-card h3,
+.controller-account-group h3 {
+  font-size: 15px;
+  color: var(--ds-text-strong);
+}
+
+.controller-account-card h4 {
+  font-size: 15px;
+}
+
+.controller-account-card h5 {
+  font-size: 12px;
+  color: var(--ds-text-subtle);
+}
+
+.controller-account-count {
+  margin-inline-start: 4px;
+  color: var(--ds-text-subtle);
+  font-weight: 400;
+}
+
+.controller-account-selectors,
+.controller-account-usage {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 16px;
+}
+
+.controller-account-usage-caption {
+  grid-column: 1 / -1;
+}
+
+.controller-account-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px 16px;
+}
+
+.controller-account-workspaces {
+  display: grid;
+  gap: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--ds-border-subtle);
+}
+
+.controller-account-workspace:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+details.controller-account-card {
+  display: block;
+}
+
+details.controller-account-card > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
 .controller-form textarea {
   resize: vertical;
 }

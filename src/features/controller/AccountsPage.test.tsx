@@ -42,7 +42,7 @@ it("keeps a remembered profile distinct from the active session and saves exact 
 
   expect(await screen.findByText(/77% remaining/)).toBeTruthy();
   const remembered = screen.getByRole("region", { name: "remembered@example.invalid" });
-  expect(within(remembered).getByText(/authentication unverified here/)).toBeTruthy();
+  expect(within(remembered).getByText(/authentication unverified here/i)).toBeTruthy();
   expect(within(remembered).queryByRole("button", { name: /Switch/ })).toBeNull();
   const enableAccount = within(remembered).getByRole<HTMLInputElement>("checkbox", { name: /Enable account/ });
   expect(enableAccount.checked).toBe(true);
@@ -93,6 +93,7 @@ it("lists three accounts and activates a Business workspace from another profile
   const view: AccountsView = {
     status: "Signed in", supportsSavedSwitch: true, membershipVerified: true, models: [],
     executionProfile: null, profileLoginPending: false,
+    sharedSignIn: { status: "signedIn", email: "one@example.invalid" },
     profiles: [{ id: "isolated", label: "Third profile" }], usage: null, projects: [],
     accounts: [
       { id: "one", email: "one@example.invalid", active: true, enabled: true, sessionId: "one",
@@ -111,7 +112,7 @@ it("lists three accounts and activates a Business workspace from another profile
   const third = await screen.findByRole("region", { name: "three@example.invalid" });
   expect(screen.getByRole("region", { name: "one@example.invalid" })).toBeTruthy();
   expect(screen.getByRole("region", { name: "two@example.invalid" })).toBeTruthy();
-  expect(within(third).getByText(/Authenticated in another profile/)).toBeTruthy();
+  expect(within(third).getByText("Signed in · Isolated profile")).toBeTruthy();
   expect(within(third).getByText(/88% remaining/)).toBeTruthy();
   expect(within(third).getByText(/75% remaining/)).toBeTruthy();
   expect(within(third).getAllByText(/Resets/)).toHaveLength(2);
@@ -120,6 +121,37 @@ it("lists three accounts and activates a Business workspace from another profile
     action: "activateProfileWorkspace", profile: "isolated", sessionId: "three", workspace: "business",
   }));
   await waitFor(() => expect(within(third).getByRole<HTMLButtonElement>("button", { name: "Switch to Business" }).disabled).toBe(false));
+});
+
+it("names the shared home when an isolated profile is selected and counts each account once", async () => {
+  const account = { id: "shared", email: "shared@example.invalid", active: true, enabled: true,
+    sessionId: "session", profile: "duplicate", inSharedHome: true, inIsolatedHome: true,
+    preferredWorkspace: null, workspaces: [] };
+  const view: AccountsView = {
+    status: "Signed in", supportsSavedSwitch: true, membershipVerified: true, models: [],
+    executionProfile: "duplicate", profileLoginPending: false,
+    sharedSignIn: { status: "signedIn", email: account.email },
+    profiles: [
+      { id: "duplicate", label: account.email, signIn: { status: "signedIn", email: account.email } },
+      { id: "archived", label: "Archived profile", archived: true },
+    ],
+    usage: null, projects: [],
+    accounts: [account, { ...account, id: "old", email: "old@example.invalid", active: false, sessionId: null }],
+  };
+  vi.mocked(getControllerAccounts).mockResolvedValue(view);
+  render(<AccountsPage />);
+
+  const sharedOption = await screen.findByRole("option", { name: "Shared Codex home · shared@example.invalid" });
+  expect(sharedOption).toBeTruthy();
+  const connected = screen.getByRole("region", { name: "Connected accounts" });
+  expect(within(connected).getByRole("heading", { name: "Connected accounts 1" })).toBeTruthy();
+  const sharedAccount = within(connected).getByRole("region", { name: account.email });
+  expect(within(sharedAccount).getByText("Selected account · Shared Codex home and isolated profile")).toBeTruthy();
+  const remembered = screen.getByRole("region", { name: "Remembered accounts" });
+  expect(within(remembered).getByRole("heading", { name: "Remembered accounts 1" })).toBeTruthy();
+  expect(within(remembered).getByRole("region", { name: "old@example.invalid" })).toBeTruthy();
+  fireEvent.click(screen.getByText("Manage isolated profiles"));
+  expect(screen.getByText("1 available in the selector · 1 archived")).toBeTruthy();
 });
 
 it("keeps controls responsive while refreshing and removes profiles from the selector", async () => {

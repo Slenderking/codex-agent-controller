@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use futures_util::{stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, State};
 
@@ -72,10 +72,50 @@ pub(crate) enum AccountEdit {
 
 struct ObservedSession {
     profile: Option<uuid::Uuid>,
+    in_shared_home: bool,
+    in_isolated_home: bool,
     session: Value,
     membership_verified: bool,
     authenticated: bool,
     usage: Option<Value>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum HomeSignInStatus {
+    #[default]
+    Unverified,
+    SignedOut,
+    SignedIn,
+    OtherAuth,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeSignIn {
+    status: HomeSignInStatus,
+    email: Option<String>,
+}
+
+impl HomeSignIn {
+    fn from_read(read: Result<Value, String>) -> Self {
+        let Ok(read) = read else { return Self::default() };
+        match read.get("account") {
+            Some(Value::Null) => Self { status: HomeSignInStatus::SignedOut, email: None },
+            Some(account) if account["type"].as_str() == Some("chatgpt") => Self {
+                status: HomeSignInStatus::SignedIn,
+                email: account["email"].as_str().filter(|email| !email.is_empty()).map(str::to_owned),
+            },
+            Some(Value::Object(_)) => Self { status: HomeSignInStatus::OtherAuth, email: None },
+            _ => Self::default(),
+        }
+    }
+}
+
+struct ProfileObservation {
+    launch: Launch,
+    sign_in: HomeSignIn,
+    verified: Option<(Value, WorkspaceIdentity, bool, Option<Value>)>,
 }
 
 async fn listed_sessions(server: &WorkspaceSession) -> Result<Value, String> {
@@ -145,8 +185,14 @@ fn collect_observations(
         };
         observations
             .entry(user.to_owned())
+            .and_modify(|observed| {
+                observed.in_shared_home |= launch.auth_profile.is_none();
+                observed.in_isolated_home |= launch.auth_profile.is_some();
+            })
             .or_insert_with(|| ObservedSession {
                 profile: launch.auth_profile,
+                in_shared_home: launch.auth_profile.is_none(),
+                in_isolated_home: launch.auth_profile.is_some(),
                 session: session.clone(),
                 membership_verified,
                 authenticated,
@@ -339,21 +385,23 @@ pub(crate) async fn controller_accounts(
     let mut membership_verified = false;
     let mut status = "Unable to verify the current Codex session";
     let mut observations = BTreeMap::new();
+    let mut home_sign_ins = BTreeMap::new();
     if let Ok(server) = account_server(&state, &launch).await {
-        let fresh = listed_sessions(&server).await;
+        let (fresh, account_read) = tokio::join!(
+            listed_sessions(&server),
+            rpc(&server, "account/read", json!({"refreshToken":false})),
+        );
+        let sign_in = HomeSignIn::from_read(account_read);
+        if sign_in.status == HomeSignInStatus::SignedOut {
+            status = "Signed out";
+        }
+        home_sign_ins.insert(launch.auth_profile, sign_in);
         let fresh_membership = fresh.is_ok();
         let list = match fresh {
             Ok(list) => Ok(list),
             Err(_) => rpc(&server, "accountSession/list", json!({})).await,
         };
         if let Ok(list) = list {
-            let account_read = rpc(&server, "account/read", json!({"refreshToken":false})).await;
-            if account_read
-                .as_ref()
-                .is_ok_and(|value| value["account"].is_null())
-            {
-                status = "Signed out";
-            }
             if let Ok(current) = queue_identity(&server, &launch).await {
                 let (limits, models) =
                     tokio::join!(usage_view(&server, &current), model_catalog(&server));
@@ -409,10 +457,14 @@ pub(crate) async fn controller_accounts(
             .buffered(3)
             .collect::<Vec<_>>()
             .await;
-        for (other, list, current, limits) in others.into_iter().flatten() {
-            collect_observations(
-                &mut observations, &mut prefs, &other, &list, &current, true, limits,
-            );
+        for other in others.into_iter().flatten() {
+            home_sign_ins.insert(other.launch.auth_profile, other.sign_in);
+            if let Some((list, current, membership_verified, limits)) = other.verified {
+                collect_observations(
+                    &mut observations, &mut prefs, &other.launch, &list, &current,
+                    membership_verified, limits,
+                );
+            }
         }
     }
     if let Some(edit) = edit {
@@ -506,6 +558,8 @@ pub(crate) async fn controller_accounts(
             json!({"id":user,"email":account.email,"active":active.is_some(),"enabled":!account.disabled,"hidden":account.hidden,
             "sessionId":session.and_then(|s| s["sessionId"].as_str()),
             "profile":observed.and_then(|entry| entry.profile),
+            "inSharedHome":observed.is_some_and(|entry| entry.in_shared_home),
+            "inIsolatedHome":observed.is_some_and(|entry| entry.in_isolated_home),
             "authenticated":observed.is_some_and(|entry| entry.authenticated),
             "usage":observed.and_then(|entry| entry.usage.as_ref()),
             "preferredWorkspace":account.preferred_workspace,"workspaces":workspaces})
@@ -520,12 +574,17 @@ pub(crate) async fn controller_accounts(
         .collect();
     let profiles: Vec<_> = local_profiles.iter().chain(page_prefs.signed_out_for_deletion.iter()
         .filter(|id| !local_profiles.contains(id))).map(|id| {
-        json!({"id":id,"label":prefs.profile_labels.get(id).cloned().unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8])),"archived":page_prefs.archived_profiles.contains(id),"deleting":page_prefs.signed_out_for_deletion.contains(id)})
+        let sign_in = home_sign_ins.get(&Some(*id));
+        let label = sign_in.and_then(|sign_in| sign_in.email.clone())
+            .or_else(|| prefs.profile_labels.get(id).cloned())
+            .unwrap_or_else(|| format!("Isolated profile {}", &id.to_string()[..8]));
+        json!({"id":id,"label":label,"archived":page_prefs.archived_profiles.contains(id),
+            "deleting":page_prefs.signed_out_for_deletion.contains(id),"signIn":sign_in})
     }).collect();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
         "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
-        "executionProfile":prefs.execution_profile,"profiles":profiles,
+        "executionProfile":prefs.execution_profile,"profiles":profiles,"sharedSignIn":home_sign_ins.get(&None),
         "signInBrowser":page_prefs.sign_in_browser,"signInBrowsers":super::profiles::sign_in_browsers(),
         "profileLoginPending":controller.profile_login.lock().await.is_some()}),
     )
@@ -534,23 +593,37 @@ pub(crate) async fn controller_accounts(
 async fn observe_profile(
     state: &AppState,
     launch: Launch,
-) -> Option<(Launch, Value, WorkspaceIdentity, Option<Value>)> {
+) -> Option<ProfileObservation> {
     let server = account_server(state, &launch).await.ok()?;
+    let (fresh, account_read) = tokio::join!(
+        listed_sessions(&server),
+        rpc(&server, "account/read", json!({"refreshToken":false})),
+    );
+    let sign_in = HomeSignIn::from_read(account_read);
     let observed = async {
-        let (list, current) = tokio::join!(listed_sessions(&server), queue_identity(&server, &launch));
-        let (list, current) = (list.ok()?, current.ok()?);
-        if list["activeSessionId"].as_str() != Some(&current.login) {
+        let membership_verified = fresh.is_ok();
+        let list = match fresh {
+            Ok(list) => list,
+            Err(_) => rpc(&server, "accountSession/list", json!({})).await.ok()?,
+        };
+        let current = queue_identity(&server, &launch).await.ok()?;
+        if list["activeSessionId"].as_str() != Some(&current.login)
+            || !sessions(&list).any(|session| {
+                session["sessionId"].as_str() == Some(&current.login)
+                    && session["selectedWorkspaceAccountId"].as_str() == Some(&current.workspace)
+            })
+        {
             return None;
         }
         let limits = usage_view(&server, &current).await;
         if queue_identity(&server, &launch).await.ok()?.owner != current.owner {
             return None;
         }
-        Some((list, current, limits))
+        Some((list, current, membership_verified, limits))
     }
     .await;
     server.close_owned().await;
-    observed.map(|(list, current, limits)| (launch, list, current, limits))
+    Some(ProfileObservation { launch, sign_in, verified: observed })
 }
 
 fn eligible(workspace: &Value) -> bool {
@@ -670,6 +743,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn home_sign_in_distinguishes_a_missing_identity_from_signing_out() {
+        let account = HomeSignIn::from_read(Ok(json!({
+            "account": {"type":"chatgpt","email":"shared@example.invalid"}
+        })));
+        assert!(account.status == HomeSignInStatus::SignedIn);
+        assert_eq!(account.email.as_deref(), Some("shared@example.invalid"));
+        let signed_out = HomeSignIn::from_read(Ok(json!({"account":null})));
+        assert!(signed_out.status == HomeSignInStatus::SignedOut);
+        let missing = HomeSignIn::from_read(Ok(json!({})));
+        assert!(missing.status == HomeSignInStatus::Unverified);
+    }
+
+    #[test]
     fn combines_three_accounts_and_keeps_saved_workspace_preferences() {
         let shared = Launch {
             bin: None,
@@ -728,12 +814,20 @@ mod tests {
             &mut observations,
             &mut prefs,
             &private,
-            &record("third", vec![session("third", "personal", vec![personal])]),
+            &record(
+                "third",
+                vec![
+                    session("third", "personal", vec![personal.clone()]),
+                    session("first", "personal", vec![personal]),
+                ],
+            ),
             &scope("third", "personal"),
             true,
             Some(json!({"workspace":"personal"})),
         );
         assert_eq!(observations.len(), 3);
+        assert!(observations["first"].in_shared_home && observations["first"].in_isolated_home);
+        assert_eq!(observations["first"].profile, None);
         assert!(prefs.accounts["first"].workspaces["business"].disabled);
         assert!(!prefs.accounts["first"].workspaces["personal"].disabled);
         assert!(!prefs.accounts["third"].disabled);
