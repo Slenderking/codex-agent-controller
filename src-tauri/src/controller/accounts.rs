@@ -270,12 +270,7 @@ pub(crate) async fn controller_accounts(
                     page_prefs.signed_out_for_deletion.insert(profile);
                     save_account_preferences(&account_page_preferences_path(&path), &page_prefs)?;
                 }
-                if super::profiles::isolated_profile_path(&launch, profile)?.as_ref() != Some(&target) {
-                    return Err("The isolated profile directory changed. Its files were retained.".into());
-                }
-                tokio::fs::remove_dir_all(&target).await.map_err(|_| {
-                    "Codex signed out, but the profile files could not be fully deleted. Close any apps using that folder and retry."
-                })?;
+                super::profiles::remove_signed_out_profile(&launch, profile, &target).await?;
             } else if !page_prefs.signed_out_for_deletion.contains(&profile) {
                 return Err("Cannot find the isolated profile to verify that it is signed out.".into());
             }

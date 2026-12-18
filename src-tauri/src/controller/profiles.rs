@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -332,6 +332,27 @@ pub(super) async fn sign_out_isolated_profile(
     .await;
     server.close_owned().await;
     logout
+}
+
+pub(super) async fn remove_signed_out_profile(
+    launch: &Launch,
+    profile: Uuid,
+    target: &Path,
+) -> Result<(), String> {
+    // Windows can briefly retain directory handles after the app-server exits.
+    for delay_ms in [0, 250, 750, 1500] {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        match isolated_profile_path(launch, profile)? {
+            None => return Ok(()),
+            Some(current) if current == target => {
+                if tokio::fs::remove_dir_all(target).await.is_ok() {
+                    return Ok(());
+                }
+            }
+            Some(_) => return Err("The isolated profile directory changed. Its files were retained.".into()),
+        }
+    }
+    Err("Codex signed out, but the profile files could not be fully deleted. Close any apps using that folder and retry.".into())
 }
 
 pub(super) fn local_profiles(launch: &Launch) -> Vec<Uuid> {
