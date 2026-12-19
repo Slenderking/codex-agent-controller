@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 const adopt = process.argv.includes("--adopt-fixture");
 let account = "fixture-account";
 let exhausted = false;
+let membershipFailure = null;
+let renewals = 0;
 let login = "fixture-login";
 let user = "fixture-user";
 const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
@@ -39,9 +41,21 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { thread: original, cwd: original.cwd, model: "fixture-model", modelProvider: "openai" });
       break;
     case "account/read":
+      if (params.refreshToken) {
+        renewals++;
+        if (membershipFailure === "changed") user = "unexpected-user";
+        if (membershipFailure !== "expired") membershipFailure = null;
+      }
       respond(id, { account: { type: "chatgpt" } });
       break;
     case "accountSession/list":
+      if (params.refreshWorkspaceMetadata && membershipFailure) {
+        const message = membershipFailure === "busy"
+          ? "Finish or cancel the current login before refreshing workspaces"
+          : "This account needs to sign in again";
+        process.stdout.write(JSON.stringify({ id, error: { code: -32600, message } }) + "\n");
+        break;
+      }
       respond(id, { activeSessionId: login, sessions: [{ sessionId: login, userId: user, selectedWorkspaceAccountId: account, workspaces: [
         { accountId: "fixture-account", name: "Fixture", canAccessWithSession: true },
         { accountId: "browser-required", name: "Reauthentication only", canAccessWithSession: false },
@@ -56,6 +70,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "fixture/exhaust":
       exhausted = true;
       respond(id, {});
+      break;
+    case "fixture/membership-failure":
+      membershipFailure = params.kind;
+      renewals = 0;
+      respond(id, {});
+      break;
+    case "fixture/renewals":
+      respond(id, { renewals });
       break;
     case "fixture/change-login":
       login = "another-login";
