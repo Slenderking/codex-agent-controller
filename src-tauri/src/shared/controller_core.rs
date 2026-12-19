@@ -2676,7 +2676,7 @@ fn adopted_workspace_candidates(
         candidates.push(active.workspace.clone());
     }
     if row["userId"].as_str() == Some(active.user.as_str()) {
-        for workspace in memberships.filter(|workspace| workspace_eligible(workspace)) {
+        for workspace in memberships.clone().filter(|workspace| workspace_eligible(workspace)) {
             if let Some(id) = workspace["accountId"].as_str() {
                 if id != active.workspace && permitted(id) && !candidates.iter().any(|candidate| candidate == id) {
                     candidates.push(id.into());
