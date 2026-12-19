@@ -54,6 +54,7 @@ impl Launch {
             home,
             self.args.as_deref(),
             self.auth_profile.is_some(),
+            false,
         )
         .await
     }
@@ -1626,11 +1627,15 @@ impl Controller {
         let mut launch = self.launch.clone();
         launch.auth_profile = None;
         let mut checked = std::collections::BTreeSet::new();
+        let mut unavailable = AttachError::ScopeChanged;
         let mut next_retry = match self.try_adopted_profile(run, &launch, &server, thread, &mut checked).await {
             Ok(AdoptedProfile::Attached) => return Ok(()),
             Ok(AdoptedProfile::Wait(at)) => Some(at),
             Ok(AdoptedProfile::Selected(_)) => return Err(AttachError::ScopeChanged),
-            Err(AttachError::ContextDisabled(_) | AttachError::AuthenticationRequired | AttachError::ScopeChanged) => None,
+            Err(error @ (AttachError::ContextDisabled(_) | AttachError::AuthenticationRequired | AttachError::ScopeChanged)) => {
+                unavailable = error;
+                None
+            }
             Err(error) => return Err(error),
         };
         let mut profiles = match launch.preferences.as_deref() {
@@ -1689,7 +1694,7 @@ impl Controller {
             self.disconnect().await;
             return Ok(());
         }
-        Err(AttachError::ScopeChanged)
+        Err(unavailable)
     }
 
     async fn attach_private_writer(
@@ -1728,9 +1733,22 @@ impl Controller {
         checked: &mut std::collections::BTreeSet<(String, String)>,
     ) -> Result<AdoptedProfile, AttachError> {
         let home = launch.home().map_err(AttachError::Blocked)?;
-        let initial = launch.identity(server, &home).await?;
-        let list = rpc(server, "accountSession/list", json!({"refreshWorkspaceMetadata":true}))
-            .await.map_err(AttachError::Retry)?;
+        let mut initial = launch.identity(server, &home).await?;
+        let list = match live_memberships(server).await {
+            Err(AttachError::AuthenticationRequired) => {
+                // Codex owns credential reload and renewal. A successful account/read
+                // alone does not prove that the workspace service accepts the login.
+                let current = read_identity(
+                    server, &home, launch.args.as_deref(), launch.auth_profile.is_some(), true,
+                ).await?;
+                if current.user != initial.user || current.workspace != initial.workspace {
+                    return Err(AttachError::ScopeChanged);
+                }
+                initial = current;
+                live_memberships(server).await?
+            }
+            result => result?,
+        };
         let candidates = adopted_workspace_candidates(run, launch, &home, &initial, &list)?;
         let mut next_retry = None;
         let mut last_error = None;
@@ -2607,7 +2625,7 @@ pub(super) async fn identity(
     home: &Path,
     profile: Option<&str>,
 ) -> Result<WorkspaceIdentity, AttachError> {
-    read_identity(server, home, profile, false).await
+    read_identity(server, home, profile, false, false).await
 }
 
 async fn read_identity(
@@ -2615,11 +2633,12 @@ async fn read_identity(
     home: &Path,
     profile: Option<&str>,
     isolated: bool,
+    refresh_token: bool,
 ) -> Result<WorkspaceIdentity, AttachError> {
-    let account = rpc(server, "account/read", json!({"refreshToken": false}))
+    let account = rpc(server, "account/read", json!({"refreshToken": refresh_token}))
         .await
         .map_err(|error| {
-            if requires_sign_in(&error) {
+            if refresh_token || requires_sign_in(&error) {
                 AttachError::AuthenticationRequired
             } else {
                 AttachError::Retry(error)
@@ -2630,7 +2649,11 @@ async fn read_identity(
     }
     let sessions = rpc(server, "accountSession/list", json!({}))
         .await
-        .map_err(AttachError::Blocked)?;
+        .map_err(|error| if refresh_token {
+            AttachError::AuthenticationRequired
+        } else {
+            AttachError::Blocked(error)
+        })?;
     let active = sessions["activeSessionId"].as_str()
         .ok_or_else(|| AttachError::Blocked("Cannot verify the active Codex login.".into()))?;
     let session = sessions["sessions"]
@@ -2690,6 +2713,27 @@ fn workspace_owner(login: &str, user: &Value, workspace: &str, home: &Path, prof
 pub(crate) fn workspace_eligible(workspace: &Value) -> bool {
     workspace["canAccessWithSession"].as_bool() == Some(true)
         && workspace["isDeactivated"].as_bool() != Some(true)
+}
+
+// Keep app-server messages out of checkpoints. Only an authentication failure
+// warrants a forced refresh. A login in progress or a policy rejection must
+// leave that profile alone and allow other authorized profiles to be checked.
+async fn live_memberships(server: &WorkspaceSession) -> Result<Value, AttachError> {
+    let response = timeout(RPC_TIMEOUT, server.send_request(
+        "accountSession/list", json!({"refreshWorkspaceMetadata":true}),
+    )).await.map_err(|_| AttachError::Retry("Workspace discovery timed out.".into()))?
+        .map_err(AttachError::Retry)?;
+    if let Some(error) = response.get("error") {
+        let message = error["message"].as_str().unwrap_or_default();
+        if message == "This account needs to sign in again" || requires_sign_in(message) {
+            return Err(AttachError::AuthenticationRequired);
+        }
+        if error["code"] == -32600 {
+            return Err(AttachError::ContextDisabled("Codex declined workspace discovery for this profile. Waiting to retry."));
+        }
+        return Err(AttachError::Retry("Codex could not refresh workspace membership.".into()));
+    }
+    response.get("result").cloned().ok_or_else(|| AttachError::Retry("Codex returned no workspace list.".into()))
 }
 
 fn adopted_workspace_candidates(
@@ -3163,12 +3207,14 @@ mod tests {
         challenge["params"]["mode"] = json!("openai/userVerification");
         assert!(!is_tool_approval(&challenge));
         rpc(&server, "fixture/exhaust", json!({})).await.unwrap();
+        rpc(&server, "fixture/membership-failure", json!({"kind":"stale"})).await.unwrap();
         controller.refresh_usage_wait().await.unwrap();
         let checkpoint = controller.store.load().unwrap().unwrap();
         assert!(checkpoint.workspace_check_due());
         assert!(checkpoint.next_retry_at.unwrap() > now());
         controller.tick().await;
         let switched = controller.run().unwrap();
+        assert_eq!(rpc(&server, "fixture/renewals", json!({})).await.unwrap()["renewals"], 1);
         assert_eq!(switched.phase, RunPhase::Running);
         assert_eq!(switched.thread_id.as_deref(), Some(original_id));
         assert_eq!(switched.owner, approved_owner);
@@ -3180,6 +3226,29 @@ mod tests {
         // A shared-login change is usable only with a known, enabled membership
         // and the same durable goal. An isolated login must also match the file.
         controller.refresh_usage_wait().await.unwrap();
+        rpc(&server, "fixture/membership-failure", json!({"kind":"expired"})).await.unwrap();
+        controller.tick().await;
+        let waiting = controller.store.load().unwrap().unwrap();
+        assert_eq!(waiting.phase, RunPhase::WaitingForAuthentication);
+        assert_eq!(waiting.intent, RunIntent::Running);
+        assert_eq!(waiting.thread_id, checkpoint.thread_id);
+        assert_eq!(waiting.spec, checkpoint.spec);
+        assert!(waiting.next_retry_at.is_some());
+        assert_eq!(rpc(&server, "fixture/renewals", json!({})).await.unwrap()["renewals"], 1);
+        for (kind, renewals) in [("busy", 0), ("changed", 1)] {
+            rpc(&server, "fixture/membership-failure", json!({"kind":kind})).await.unwrap();
+            let saved = controller.run().unwrap().clone();
+            let mut checked = std::collections::BTreeSet::new();
+            let result = controller.try_adopted_profile(
+                &saved, &controller.launch.clone(), &server, original_id, &mut checked,
+            ).await;
+            match kind {
+                "busy" => assert!(matches!(result, Err(AttachError::ContextDisabled(_)))),
+                _ => assert!(matches!(result, Err(AttachError::ScopeChanged))),
+            }
+            assert!(checked.is_empty());
+            assert_eq!(rpc(&server, "fixture/renewals", json!({})).await.unwrap()["renewals"], renewals);
+        }
         rpc(&server, "fixture/change-login", json!({})).await.unwrap();
         let preferences = root.join("preferences.json");
         controller.launch.preferences = Some(preferences.clone());
