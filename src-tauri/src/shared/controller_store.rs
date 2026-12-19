@@ -343,6 +343,9 @@ pub(crate) struct RunRecord {
     // The approval anchor stays in owner; the current native workspace can change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_owner: Option<String>,
+    // Credential home of the live writer. Queue approval remains anchored to auth_profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_workspaces_checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
