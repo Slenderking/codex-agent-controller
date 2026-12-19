@@ -449,7 +449,7 @@ async fn analysis_turns(
         launch: &Launch,
         owner: &str,
     ) -> Result<(), String> {
-        let (actual, capacity) = identity_and_capacity(server, home, launch.args.as_deref())
+        let (actual, retry) = identity_and_capacity(server, home, launch.args.as_deref())
             .await
             .map_err(|e| match e {
                 AttachError::Retry(_) => RETRY_ANALYSIS,
@@ -459,8 +459,8 @@ async fn analysis_turns(
         if actual != owner {
             return Err(IDENTITY_WAIT.into());
         }
-        if !capacity {
-            return Err(USAGE_WAIT.into());
+        if let Some(at) = retry {
+            return Err(format!("{USAGE_WAIT} {at}"));
         }
         Ok(())
     }
@@ -505,6 +505,7 @@ async fn analysis_turns(
     preference.await.map_err(|error| match error {
         AttachError::Blocked(message) | AttachError::Retry(message) => message,
         AttachError::ScopeChanged | AttachError::AuthenticationRequired | AttachError::ContextDisabled(_) => IDENTITY_WAIT.into(),
+        AttachError::WriterBusy => RETRY_ANALYSIS.into(),
     })?;
     let root = snapshot.repository.clone();
     let files = tokio::task::spawn_blocking(move || repository_context(&root))
@@ -685,7 +686,9 @@ async fn collect_turn(
                     }
                     let error = &params["turn"]["error"]["codexErrorInfo"];
                     if error == "usageLimitExceeded" {
-                        return Err(USAGE_WAIT.into());
+                        let usage = rpc(server, "account/rateLimits/read", Value::Null).await.ok();
+                        let retry = super::controller_core::next_usage_check(usage.as_ref(), chrono::Utc::now().timestamp());
+                        return Err(format!("{USAGE_WAIT} {retry}"));
                     }
                     if matches!(
                         error.as_str(),

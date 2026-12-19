@@ -246,6 +246,9 @@ pub(crate) struct RunSpec {
     pub criteria: String,
     pub verification_command: Vec<String>,
     pub token_budget: u32,
+    /// Explicitly adopt a native conversation in its original checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_thread_id: Option<String>,
 }
 
 impl RunSpec {
@@ -258,7 +261,11 @@ impl RunSpec {
                 "Enter an objective and criteria. The combined goal and verification command must fit in 3,800 UTF-8 bytes.".into(),
             );
         }
-        if !(1_000..=5_000_000).contains(&self.token_budget) {
+        if let Some(thread) = &self.existing_thread_id {
+            uuid::Uuid::parse_str(thread).map_err(|_| "Enter a valid native Codex conversation ID.")?;
+        }
+        if !(1_000..=5_000_000).contains(&self.token_budget)
+            && !(self.existing_thread_id.is_some() && self.token_budget == 0) {
             return Err("Choose a budget between 1,000 and 5,000,000 tokens.".into());
         }
         if self.verification_command.is_empty()
@@ -275,8 +282,13 @@ impl RunSpec {
     }
 
     pub(crate) fn goal(&self) -> String {
+        let instructions = if self.existing_thread_id.is_some() {
+            "Continue in this original conversation and checkout using its existing permissions, history and integrations. Run verification and mark the goal complete only when the entire objective and criteria are met."
+        } else {
+            "Work in the supplied worktree. Leave edits for review. Run verification and mark the goal complete only when the criteria are met. Do not commit, push or open pull requests."
+        };
         format!(
-            "{}\n\nAcceptance criteria\n{}\n\nVerification command (JSON argument array)\n{}\n\nWork in the supplied worktree. Leave edits for review. Run verification and mark the goal complete only when the criteria are met. Do not commit, push or open pull requests.",
+            "{}\n\nAcceptance criteria\n{}\n\nVerification command (JSON argument array)\n{}\n\n{instructions}",
             self.objective.trim(),
             self.criteria.trim(),
             serde_json::json!(&self.verification_command),
@@ -322,9 +334,6 @@ pub(crate) struct RunRecord {
     pub next_retry_at: Option<i64>,
     pub retries: u8,
     pub repairs: u8,
-    pub deadline: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_wait_since: Option<i64>,
     pub detail: String,
     pub evidence: Option<CheckEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -340,13 +349,7 @@ impl RunRecord {
         matches!(self.phase, RunPhase::Completed | RunPhase::Stopped)
     }
 
-    pub(crate) fn restore_usage_time(&mut self, now: i64) {
-        if let Some(started) = self.usage_wait_since.take() {
-            self.deadline = self
-                .deadline
-                .saturating_add(now.saturating_sub(started).max(0));
-        }
-    }
+
 }
 
 pub(crate) struct RunStore {
@@ -392,8 +395,12 @@ impl RunStore {
             .map_err(|_| "The run checkpoint is invalid.".to_string())?;
         if run.version != 1
             || uuid::Uuid::parse_str(&run.id).is_err()
-            || super::controller_repo::worktree_path(&run.repo, &run.id).as_ref()
-                != Some(&run.worktree)
+            || (if let Some(thread) = &run.spec.existing_thread_id {
+                run.worktree != run.repo || run.thread_id.as_ref() != Some(thread)
+            } else {
+                super::controller_repo::worktree_path(&run.repo, &run.id).as_ref()
+                    != Some(&run.worktree)
+            })
             || !run.repo.is_absolute()
         {
             return Err("The checkpoint does not describe a supported local run.".into());
@@ -502,6 +509,7 @@ mod tests {
             criteria: "The test succeeds".into(),
             verification_command: vec!["node.exe".into(), "scripts/check file.mjs".into()],
             token_budget: 5000,
+            existing_thread_id: None,
         };
         assert!(spec.validate().is_ok());
         assert!(spec

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { controlObjective, getControllerRun, startObjective } from "@services/tauri";
 import type { WorkspaceInfo } from "@/types";
 import type { ControllerRun } from "./types";
@@ -24,6 +24,7 @@ const run: ControllerRun = {
 };
 
 describe("ControllerPanel", () => {
+  afterEach(cleanup);
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -47,6 +48,26 @@ describe("ControllerPanel", () => {
       verificationCommand: ["node", "check file.cjs"],
       tokenBudget: 50000,
     });
+  });
+
+  it("adopts the explicit original thread using an unlimited goal when budget is blank", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(startObjective).mockResolvedValue(undefined);
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    const adopt = screen.getByRole("button", { name: "Adopt existing conversation" });
+    await waitFor(() => expect((adopt as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(adopt);
+    const id = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
+    fireEvent.change(screen.getByLabelText("Native conversation ID"), { target: { value: id } });
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Finish the roadmap" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Verify all checkpoints" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Queue and resume conversation" }));
+    await waitFor(() => expect(startObjective).toHaveBeenCalledWith(workspace.id, {
+      objective: "Finish the roadmap", criteria: "Verify all checkpoints", verificationCommand: ["node", "check.cjs"], tokenBudget: 0, existingThreadId: id,
+    }));
   });
 
   it("offers pause and stop for a recovered running objective", async () => {

@@ -181,6 +181,7 @@ mod tests {
             workspace_ids: Mutex::new(HashSet::from(["test-owner".to_string()])),
             workspace_roots: Mutex::new(HashMap::new()),
             usage_workspace_label: Mutex::new(None),
+            controller_events: tokio::sync::broadcast::channel(256).0,
         })
     }
 

@@ -11,12 +11,16 @@ pub(crate) fn worktree_path(repo: &Path, id: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
+    inspect(path, false)
+}
+
+pub(crate) fn inspect(path: &Path, existing: bool) -> Result<(PathBuf, String), String> {
     let root = path
         .canonicalize()
         .map_err(|_| "The selected directory is unavailable.")?;
     let repo = git2::Repository::open(&root).map_err(|_| "Select the root of a Git repository.")?;
     if repo.is_bare()
-        || repo.is_worktree()
+        || (!existing && repo.is_worktree())
         || repo
             .workdir()
             .and_then(|path| path.canonicalize().ok())
@@ -33,7 +37,7 @@ pub(crate) fn preflight(path: &Path) -> Result<(PathBuf, String), String> {
         .to_string();
     let mut options = git2::StatusOptions::new();
     options.include_untracked(true).include_ignored(false);
-    if !repo
+    if !existing && !repo
         .statuses(Some(&mut options))
         .map_err(|_| "Cannot inspect repository status.")?
         .is_empty()
@@ -102,6 +106,14 @@ pub(crate) fn create(run: &RunRecord) -> Result<(), String> {
 }
 
 pub(crate) fn validate(run: &RunRecord) -> Result<(), String> {
+    if run.spec.existing_thread_id.is_some() {
+        let (root, _) = inspect(&run.repo, true)?;
+        return if root == run.repo && root == run.worktree {
+            Ok(())
+        } else {
+            Err("The original project checkout changed.".into())
+        };
+    }
     if worktree_path(&run.repo, &run.id).as_ref() != Some(&run.worktree) {
         return Err("The run worktree path changed.".into());
     }
@@ -191,7 +203,8 @@ fn hash_tree(run: &RunRecord, paths: &[u8]) -> Result<String, String> {
         .canonicalize()
         .map_err(|_| "The run worktree is missing.")?;
     let mut sha = Sha256::new();
-    sha.update(run.base.as_bytes());
+    let (_, head) = inspect(&run.worktree, true)?;
+    sha.update(head.as_bytes());
     let mut paths: Vec<_> = paths
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())

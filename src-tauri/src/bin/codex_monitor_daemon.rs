@@ -1681,6 +1681,7 @@ mod tests {
             workspace_ids: Mutex::new(HashSet::from([owner_workspace_id.clone()])),
             workspace_roots: Mutex::new(HashMap::new()),
             usage_workspace_label: Mutex::new(None),
+            controller_events: tokio::sync::broadcast::channel(256).0,
             owner_workspace_id,
         })
     }

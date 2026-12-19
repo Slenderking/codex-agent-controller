@@ -28,6 +28,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   const [run, setRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [adopt, setAdopt] = useState(false);
   const [error, setError] = useState("");
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
   const workspaceId = useRef(workspace.id);
@@ -79,12 +80,16 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
     const values = new FormData(event.currentTarget);
     const command = String(values.get("command") ?? "").split(/\r?\n/);
     while (command.length > 1 && command[command.length - 1] === "") command.pop();
-    void execute(() => startObjective(workspace.id, {
-      objective: String(values.get("objective") ?? ""),
-      criteria: String(values.get("criteria") ?? ""),
-      verificationCommand: command,
-      tokenBudget: Number(values.get("budget")),
-    }));
+    void execute(async () => {
+      await startObjective(workspace.id, {
+        objective: String(values.get("objective") ?? ""),
+        criteria: String(values.get("criteria") ?? ""),
+        verificationCommand: command,
+        tokenBudget: adopt && !String(values.get("budget") ?? "").trim() ? 0 : Number(values.get("budget")),
+        ...(adopt ? { existingThreadId: String(values.get("threadId") ?? "").trim() } : {}),
+      });
+      setAdopt(false);
+    });
   };
 
   return (
@@ -100,8 +105,9 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <div>{run.detail}</div>
             <div className="controller-path">{run.worktree}</div>
             {run.model && <div>Model · {run.model}</div>}
-            <div>{run.tokensUsed.toLocaleString()} of {run.spec.tokenBudget.toLocaleString()} tokens used</div>
-            {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleTimeString()}</div>}
+            <div>{run.tokensUsed.toLocaleString()}{run.spec.tokenBudget > 0 ? ` of ${run.spec.tokenBudget.toLocaleString()}` : ""} tokens used</div>
+            {run.spec.existingThreadId && <div className="controller-path">Original conversation · {run.spec.existingThreadId}</div>}
+            {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleString()}</div>}
             {run.evidence && <div>{run.evidence.independentReview
               ? `Independent verification recorded on ${run.evidence.head.slice(0, 8)}`
               : `Verification exit code ${run.evidence.exitCode} on ${run.evidence.head.slice(0, 8)}`}</div>}
@@ -115,19 +121,28 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             )}
           </div>
         )}
-        {terminal && (
-          <form className="controller-form" onSubmit={start}>
+        {(terminal || !live) && (
+          <button type="button" className="ghost" disabled={busy || !ready} onClick={() => setAdopt(value => !value)}>
+            {adopt ? "Cancel conversation adoption" : "Adopt existing conversation"}
+          </button>
+        )}
+        {(terminal || (adopt && !live)) && (
+          <form key={adopt ? "existing" : "new"} className="controller-form" onSubmit={start}>
+            {adopt && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID" required /></label>}
+
             <label>Objective<textarea name="objective" rows={2} maxLength={2400} required /></label>
             <label>Acceptance criteria<textarea name="criteria" rows={2} maxLength={1100} required /></label>
             <label>Verification command
               <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
             </label>
-            <label className="controller-budget">Token budget<input name="budget" type="number" defaultValue={50000} min={1000} max={5000000} required /></label>
+            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={5000000} required={!adopt} /></label>
             <label className="controller-consent">
               <input type="checkbox" required />
-              Allow Codex and the verification command to modify the isolated worktree. Network tools and Git publication are disabled for the objective.
+              {adopt
+                ? "Authorize the original conversation and checkout using their existing Codex permissions. Existing edits and integrations are preserved."
+                : "Allow Codex and the verification command to modify the isolated worktree. Network tools and Git publication are disabled for the objective."}
             </label>
-            <button type="submit" className="primary" disabled={!ready || busy}>Start objective</button>
+            <button type="submit" className="primary" disabled={!ready || busy}>{adopt ? "Queue and resume conversation" : "Start objective"}</button>
           </form>
         )}
         <div className="controller-environment">

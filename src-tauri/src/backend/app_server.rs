@@ -453,6 +453,7 @@ pub(crate) struct WorkspaceSession {
     pub(crate) workspace_ids: Mutex<HashSet<String>>,
     pub(crate) workspace_roots: Mutex<HashMap<String, String>>,
     pub(crate) usage_workspace_label: Mutex<Option<WorkspaceLabel>>,
+    pub(crate) controller_events: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl WorkspaceSession {
@@ -955,6 +956,7 @@ async fn spawn_session<E: EventSink>(
         owner_workspace_id: entry.id.clone(),
         workspace_ids: Mutex::new(HashSet::from([entry.id.clone()])),
         usage_workspace_label: Mutex::new(None),
+            controller_events: tokio::sync::broadcast::channel(256).0,
         workspace_roots: Mutex::new(HashMap::from([(
             entry.id.clone(),
             normalize_root_path(&entry.path),
@@ -989,6 +991,13 @@ async fn spawn_session<E: EventSink>(
             let has_method = value.get("method").is_some();
             let has_result_or_error = value.get("result").is_some() || value.get("error").is_some();
             let method_name = value.get("method").and_then(|method| method.as_str());
+
+            if session_clone.controller_events.receiver_count() > 0
+                && (matches!(method_name, Some("account/updated" | "turn/started" | "turn/completed" | "item/started"))
+                    || (has_method && value.get("id").is_some()))
+            {
+                let _ = session_clone.controller_events.send(value.clone());
+            }
 
             // Check if this event is for a background thread
             let thread_id = extract_thread_id(&value);

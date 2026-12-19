@@ -21,6 +21,8 @@ pub(crate) struct ProjectJob {
     pub base: String,
     pub spec: RunSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recovery_key: Option<String>,
