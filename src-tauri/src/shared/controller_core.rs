@@ -17,7 +17,9 @@ use crate::codex::{args::parse_codex_args, home::resolve_default_codex_home};
 use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 use super::controller_repo;
-use super::controller_store::{CheckEvidence, RunIntent, RunPhase, RunRecord, RunSpec, RunStore};
+use super::controller_store::{
+    CheckEvidence, RunContextUse, RunIntent, RunPhase, RunRecord, RunSpec, RunStore,
+};
 use super::project_queue::{JobState, ProjectJob, ProjectQueue};
 use super::recovery_codex::RecoveryPlan;
 use super::{recovery_codex, recovery_history};
@@ -384,6 +386,34 @@ struct Controller {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+fn context_use(
+    run: &RunRecord,
+    scope: &WorkspaceIdentity,
+    profile: Option<uuid::Uuid>,
+    thread_id: Option<String>,
+    model: &str,
+    switched: bool,
+) -> RunContextUse {
+    RunContextUse {
+        used_at: now(),
+        account_id: scope.user.clone(),
+        email: scope.email.clone(),
+        profile_id: profile.map(|id| id.to_string()),
+        workspace_id: scope.workspace.clone(),
+        workspace_name: scope.workspace_name.clone(),
+        project_name: run
+            .repo
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        run_id: run.id.clone(),
+        thread_id,
+        model: Some(model.into()),
+        switched,
+    }
 }
 
 fn check_queued_repository(job: &ProjectJob) -> Result<(PathBuf, String), String> {
@@ -1052,6 +1082,7 @@ impl Controller {
             execution_profile: None,
             usage_workspaces_checked: false,
             auth_profile: job.auth_profile,
+            context_history: Vec::new(),
         };
         self.store.save(&run)?;
         self.run = Some(run.clone());
@@ -1494,8 +1525,8 @@ impl Controller {
         }
         self.publish_usage_session.send_replace(Some(UsageSession {
             server: server.clone(),
-            login: confirmed.login,
-            workspace: confirmed.workspace,
+            login: confirmed.login.clone(),
+            workspace: confirmed.workspace.clone(),
         }));
         self.save(|run| run.model = Some(model.clone()))
             .map_err(AttachError::Blocked)?;
@@ -1590,7 +1621,25 @@ impl Controller {
                 .await
                 .map_err(AttachError::Retry)?;
         }
+        let current = self
+            .run
+            .as_ref()
+            .ok_or_else(|| AttachError::Blocked("The run checkpoint disappeared.".into()))?;
+        let switched = current
+            .execution_owner()
+            .is_some_and(|owner| owner != confirmed.owner.as_str());
+        let thread_id = current.thread_id.clone();
+        let usage_record = context_use(
+            current,
+            &confirmed,
+            launch.auth_profile,
+            thread_id,
+            &model,
+            switched,
+        );
         self.save(|run| {
+            run.execution_profile = launch.auth_profile;
+            run.record_context_use(usage_record);
             run.phase = RunPhase::Running;
             run.turn_id = None;
             run.next_retry_at = None;
@@ -1943,9 +1992,14 @@ impl Controller {
         if !same && !goal.is_null() && goal["status"] != "complete" {
             return Err(AttachError::Blocked("The conversation's native goal changed during adoption.".into()));
         }
-        self.publish_usage_session.send_replace(Some(UsageSession {server:server.clone(),login:scope.login,workspace:scope.workspace}));
+        self.publish_usage_session.send_replace(Some(UsageSession {
+            server: server.clone(),
+            login: scope.login.clone(),
+            workspace: scope.workspace.clone(),
+        }));
         self.save(|record| {
-            record.execution_owner = (record.owner.as_ref() != Some(&scope.owner)).then_some(scope.owner);
+            record.execution_owner = (record.owner.as_ref() != Some(&scope.owner))
+                .then_some(scope.owner.clone());
             record.execution_profile = launch.auth_profile;
             if switched { record.rejected_models.clear(); }
             record.model = Some(actual_model.into());
@@ -1968,7 +2022,18 @@ impl Controller {
             goal_status(&server, thread, "active", "user").await.map_err(AttachError::Retry)?;
         }
         self.adopted_goal_attached = true;
-        self.save(|record| record.detail = "Codex is pursuing the persistent objective in the original conversation.".into())
+        let usage_record = context_use(
+            run,
+            &scope,
+            launch.auth_profile,
+            Some(thread.into()),
+            actual_model,
+            switched,
+        );
+        self.save(|record| {
+            record.record_context_use(usage_record);
+            record.detail = "Codex is pursuing the persistent objective in the original conversation.".into();
+        })
             .map_err(AttachError::Blocked)
     }
 
@@ -2560,6 +2625,8 @@ pub(crate) struct WorkspaceIdentity {
     pub login: String,
     pub user: String,
     pub workspace: String,
+    pub workspace_name: String,
+    pub email: Option<String>,
 }
 
 pub(crate) async fn scoped_usage(server: &WorkspaceSession, scope: &WorkspaceIdentity) -> Result<Option<Value>, String> {
@@ -2703,6 +2770,8 @@ async fn read_identity(
         login: active.into(),
         user: user.into(),
         workspace: workspace.into(),
+        workspace_name: workspace_name.into(),
+        email: email.map(str::to_owned),
     })
 }
 

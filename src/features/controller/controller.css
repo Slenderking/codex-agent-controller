@@ -155,6 +155,21 @@ details.controller-account-card > summary {
   font-weight: 600;
 }
 
+details.controller-account-history {
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--ds-border-subtle);
+  border-radius: 0;
+  background: transparent;
+}
+
+.controller-account-history ol {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 0;
+  padding-inline-start: 22px;
+}
+
 .controller-form textarea {
   resize: vertical;
 }

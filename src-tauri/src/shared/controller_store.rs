@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -309,6 +309,43 @@ pub(crate) struct CheckEvidence {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct RunContextUse {
+    pub used_at: i64,
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub project_name: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub switched: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountExecutionHistoryEntry {
+    pub used_at: Option<i64>,
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub profile_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub workspace_name: Option<String>,
+    pub project_name: String,
+    pub run_id: String,
+    pub thread_id: Option<String>,
+    pub model: Option<String>,
+    pub switched: bool,
+    pub legacy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RunRecord {
     pub version: u8,
     pub id: String,
@@ -350,6 +387,8 @@ pub(crate) struct RunRecord {
     pub usage_workspaces_checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_history: Vec<RunContextUse>,
 }
 
 impl RunRecord {
@@ -367,7 +406,21 @@ impl RunRecord {
         matches!(self.phase, RunPhase::Completed | RunPhase::Stopped)
     }
 
-
+    pub(crate) fn record_context_use(&mut self, usage: RunContextUse) {
+        let duplicate = self.context_history.last().is_some_and(|last| {
+            last.account_id == usage.account_id
+                && last.workspace_id == usage.workspace_id
+                && last.profile_id == usage.profile_id
+                && last.thread_id == usage.thread_id
+        });
+        if duplicate {
+            return;
+        }
+        self.context_history.push(usage);
+        if self.context_history.len() > 100 {
+            self.context_history.remove(0);
+        }
+    }
 }
 
 pub(crate) struct RunStore {
@@ -408,7 +461,7 @@ impl RunStore {
         Self::decode_run(&bytes).map(Some)
     }
 
-    fn decode_run(bytes: &[u8]) -> Result<RunRecord, String> {
+    pub(crate) fn decode_run(bytes: &[u8]) -> Result<RunRecord, String> {
         let run: RunRecord = serde_json::from_slice(bytes)
             .map_err(|_| "The run checkpoint is invalid.".to_string())?;
         if run.version != 1
@@ -489,6 +542,97 @@ impl RunStore {
         let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
         replace(&self.root, &self.root.join(name), &bytes)
     }
+}
+
+pub(crate) fn read_account_execution_history(
+    root: &std::path::Path,
+) -> Vec<AccountExecutionHistoryEntry> {
+    let active = root.join("active.json");
+    let mut paths = Vec::new();
+    if active.is_file() {
+        paths.push(active);
+    }
+    let mut archived = std::fs::read_dir(root.join("runs"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    archived.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::UNIX_EPOCH)
+    });
+    archived.reverse();
+    paths.extend(archived.into_iter().take(500));
+
+    let mut seen_runs = HashSet::new();
+    let mut history = Vec::new();
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(run) = RunStore::decode_run(&bytes) else {
+            continue;
+        };
+        if !seen_runs.insert(run.id.clone()) {
+            continue;
+        }
+        let project_name = run
+            .repo
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        // Older runs did not record account identity. Their isolated profile ID
+        // still proves that profile ran, but does not identify its workspace.
+        let legacy_profile = run.execution_profile.map(|id| id.to_string());
+        if legacy_profile.as_ref().is_some_and(|profile_id| {
+            !run.context_history
+                .iter()
+                .any(|event| event.profile_id.as_ref() == Some(profile_id))
+        }) {
+            history.push(AccountExecutionHistoryEntry {
+                used_at: None,
+                account_id: None,
+                email: None,
+                profile_id: legacy_profile,
+                workspace_id: None,
+                workspace_name: None,
+                project_name: project_name.clone(),
+                run_id: run.id.clone(),
+                thread_id: run.thread_id.clone(),
+                model: run.model.clone(),
+                switched: false,
+                legacy: true,
+            });
+        }
+        history.extend(
+            run.context_history
+                .into_iter()
+                .map(|event| AccountExecutionHistoryEntry {
+                    used_at: Some(event.used_at),
+                    account_id: Some(event.account_id),
+                    email: event.email,
+                    profile_id: event.profile_id,
+                    workspace_id: Some(event.workspace_id),
+                    workspace_name: Some(event.workspace_name),
+                    project_name: event.project_name,
+                    run_id: event.run_id,
+                    thread_id: event.thread_id,
+                    model: event.model,
+                    switched: event.switched,
+                    legacy: false,
+                }),
+        );
+    }
+    history.sort_by_key(|entry| entry.used_at.unwrap_or(0));
+    history.reverse();
+    history.truncate(500);
+    history
 }
 
 pub(crate) fn replace(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
