@@ -1,6 +1,10 @@
 import { createInterface } from "node:readline";
 
-let goal = "complete";
+const adopt = process.argv.includes("--adopt-fixture");
+const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
+const original = { id: originalThread, cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
+let goal = adopt ? null : "complete";
+let goalObjective = null;
 let verifications = 0;
 const respond = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + "\n");
 const connectedHistory = process.argv.includes("--connected-history-fixture");
@@ -13,9 +17,29 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { userAgent: "controller fixture" });
       break;
     case "thread/read":
-      respond(id, { thread: { id: "fixture-thread", turns: [], status: { type: "idle" } } });
+      respond(id, { thread: adopt ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
+      break;
+    case "thread/resume":
+      if (!adopt || params.threadId !== originalThread || params.excludeTurns !== true || params.sandbox !== undefined) throw new Error("Incorrect native adoption");
+      respond(id, { thread: original, cwd: original.cwd, model: "fixture-model", modelProvider: "openai" });
+      break;
+    case "account/read":
+      respond(id, { account: { type: "chatgpt" } });
+      break;
+    case "accountSession/list":
+      respond(id, { activeSessionId: "fixture-login", sessions: [{ sessionId: "fixture-login", userId: "fixture-user", selectedWorkspaceAccountId: "fixture-account", workspaces: [{ accountId: "fixture-account", name: "Fixture" }] }] });
+      break;
+    case "account/rateLimits/read":
+      respond(id, { accountId: "fixture-account", ordinaryUsageAllowed: true });
+      break;
+    case "config/read":
+      respond(id, { config: { model: "fixture-model" } });
+      break;
+    case "model/list":
+      respond(id, { data: [{ model: "fixture-model", isDefault: true }], nextCursor: null });
       break;
     case "thread/start":
+      if (adopt) throw new Error("Adoption attempted to create a conversation");
       respond(id, { thread: { id: "fixture-recovery" }, modelProvider: "openai", approvalPolicy: params.approvalPolicy, sandbox: { type: "readOnly" } });
       break;
     case "mcpServerStatus/list":
@@ -83,12 +107,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       }) + "\n");
       break;
     case "thread/goal/get":
-      respond(id, { goal: { status: goal, tokensUsed: 130 } });
+      respond(id, { goal: goal == null ? null : { status: goal, tokensUsed: 130, objective: goalObjective } });
       break;
     case "thread/goal/set":
       goal = params.status;
-      respond(id, { goal: { status: goal } });
-      if (goal === "active") goal = "complete";
+      if (params.objective !== undefined) goalObjective = params.objective;
+      respond(id, { goal: { status: goal, objective: goalObjective } });
+      if (adopt && goal === "active") {
+        process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: originalThread, turn: { id: "adopted-turn" } } }) + "\n");
+      } else if (goal === "active") goal = "complete";
       break;
     case "command/exec":
       respond(id, { exitCode: ++verifications === 1 ? 1 : 0 });

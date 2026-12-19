@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval, timeout, MissedTickBehavior};
+use std::future::Future;
+use std::pin::Pin;
 
 use crate::backend::app_server::{
     spawn_isolated_workspace_session, spawn_workspace_session, WorkspaceSession,
@@ -23,8 +25,9 @@ use super::{recovery_codex, recovery_history};
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RETRIES: u8 = 5;
 const MAX_REPAIRS: u8 = 1;
-const USAGE_WAIT_SECONDS: i64 = 120;
-const RUN_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
+// Only used when Codex has not supplied a future reset (e.g. unavailable authentication).
+const UNKNOWN_USAGE_RECHECK_SECONDS: i64 = 60;
+const WRITER_RECHECK_SECONDS: i64 = 15;
 
 #[derive(Clone)]
 pub(crate) struct Launch {
@@ -102,8 +105,11 @@ impl Launch {
     }
 }
 
+pub(crate) type SharedSessionProvider = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Arc<WorkspaceSession>, String>> + Send>> + Send + Sync>;
+
 pub(crate) enum RunCommand {
     Start(WorkspaceEntry, RunSpec, Launch),
+    Adopt(WorkspaceEntry, RunSpec, Launch, Arc<WorkspaceSession>),
     Pause,
     Stop,
     Resume(Launch),
@@ -131,24 +137,9 @@ struct UsageSession {
 }
 
 impl ControllerHandle {
-    pub(crate) fn spawn(root: PathBuf, launch: Launch) -> Result<Self, String> {
+    pub(crate) fn spawn(root: PathBuf, launch: Launch, shared_session: SharedSessionProvider) -> Result<Self, String> {
         let store = RunStore::open(root)?;
-        let mut run = store.load()?;
-        if let Some(record) = run.as_mut() {
-            if record.usage_wait_since.is_none()
-                && matches!(
-                    record.phase,
-                    RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication
-                )
-            {
-                record.usage_wait_since = Some(
-                    record
-                        .next_retry_at
-                        .map(|time| time.saturating_sub(USAGE_WAIT_SECONDS))
-                        .unwrap_or_else(now),
-                );
-            }
-        }
+        let run = store.load()?;
         let queue = store.load_queue()?;
         let (commands, inbox) = mpsc::channel(8);
         let (publish, view) = watch::channel(run.clone());
@@ -165,6 +156,9 @@ impl ControllerHandle {
             events,
             connection: 0,
             server: None,
+            shared_session: Some(shared_session),
+            borrowed_events: None,
+            adopted_goal_attached: false,
             publish_usage_session,
             verification: None,
             recovery: None,
@@ -334,6 +328,10 @@ struct Controller {
     events: mpsc::Sender<(u64, Notice)>,
     connection: u64,
     server: Option<Arc<WorkspaceSession>>,
+    // The local desktop adapter reconnects the existing shared app-server.
+    shared_session: Option<SharedSessionProvider>,
+    borrowed_events: Option<tokio::task::JoinHandle<()>>,
+    adopted_goal_attached: bool,
     publish_usage_session: watch::Sender<Option<UsageSession>>,
     verification: Option<tokio::task::JoinHandle<()>>,
     recovery: Option<(String, Option<oneshot::Sender<()>>)>,
@@ -344,8 +342,9 @@ fn now() -> i64 {
 }
 
 fn check_queued_repository(job: &ProjectJob) -> Result<(PathBuf, String), String> {
-    let (repo, base) = controller_repo::preflight(&job.repo)?;
-    if !job.base.is_empty() && base != job.base {
+    let adopted = job.spec.existing_thread_id.is_some();
+    let (repo, base) = controller_repo::inspect(&job.repo, adopted)?;
+    if !adopted && !job.base.is_empty() && base != job.base {
         return Err(
             "The repository or its source revision changed. Review it before continuing.".into(),
         );
@@ -378,9 +377,6 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
             "Execution blocked by an unacknowledged operation. Review the saved run.".into(),
         );
     }
-    if run.usage_wait_since.is_none() && now() >= run.deadline {
-        return Err("The saved run reached its time limit. Its worktree is preserved.".into());
-    }
     if run.owner.as_deref() != owner {
         if run.thread_id.is_some() || !run.prior_threads.is_empty() {
             return Err(
@@ -399,12 +395,11 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
     }
 }
 
-fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, at: i64) {
+fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, _at: i64) {
     if run.owner != owner {
         run.tokens_before_thread = run.tokens_used;
         run.model = None;
         run.rejected_models.clear();
-        run.restore_usage_time(at);
         run.owner = owner;
     }
     run.turn_id = None;
@@ -432,6 +427,21 @@ impl Controller {
         let mut pulse = interval(Duration::from_secs(5));
         pulse.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let retry = self.run.as_ref()
+                .filter(|run| run.intent == RunIntent::Running)
+                .and_then(|run| run.next_retry_at)
+                .filter(|at| *at > now());
+            let next_queue_retry = self.queue.enabled.then(|| self.queue.items.iter()
+                .filter(|job| job.state == JobState::Pending)
+                .filter_map(|job| job.retry_at)
+                .filter(|at| *at > now()).min()).flatten();
+            let next = retry.into_iter().chain(next_queue_retry).min();
+            let reset_wait = async move {
+                match next {
+                    Some(at) => tokio::time::sleep(Duration::from_secs(at.saturating_sub(now()).max(0) as u64)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 biased;
                 command = commands.recv() => {
@@ -446,6 +456,7 @@ impl Controller {
                     if let Err(error) = self.notice(notice).await { self.block(error).await; }
                 }
                 _ = pulse.tick() => self.tick().await,
+                _ = reset_wait => self.tick().await,
             }
         }
         self.disconnect().await;
@@ -491,6 +502,7 @@ impl Controller {
                         repo: PathBuf::from(entry.path),
                         base: String::new(),
                         spec,
+                        workspace_id: None,
                         source_revision: None,
                         recovery_key: None,
                         recovery: None,
@@ -506,8 +518,14 @@ impl Controller {
                 )
                 .await
             }
+            RunCommand::Adopt(entry, spec, launch, server) => {
+                self.adopt(entry, spec, launch, &server).await
+            }
             RunCommand::Enqueue(job, launch) => {
                 job.spec.validate()?;
+                if job.spec.existing_thread_id.is_some() {
+                    return Err("Adopt a conversation from its original workspace.".into());
+                }
                 if self.queue.items.len() >= 200 {
                     return Err("Remove finished entries before adding more projects.".into());
                 }
@@ -592,7 +610,9 @@ impl Controller {
                     });
                 })
             }
-            RunCommand::Quit if self.queue.enabled => {
+            RunCommand::Quit if self.queue.enabled || self.run.as_ref().is_some_and(|run| {
+                run.intent == RunIntent::Running
+            }) => {
                 self.cancel_recovery();
                 self.quiesce().await;
                 Ok(())
@@ -645,7 +665,6 @@ impl Controller {
                     .pending
                     .as_deref()
                     .is_some_and(|pending| pending != "createWorktree")
-                    || (run.usage_wait_since.is_none() && now() >= run.deadline)
                 {
                     return Err("Review the interrupted operation or start a new run.".into());
                 }
@@ -660,6 +679,58 @@ impl Controller {
                 })
             }
         }
+    }
+
+    async fn adopt(&mut self, entry: WorkspaceEntry, spec: RunSpec, launch: Launch, server: &WorkspaceSession) -> Result<(), String> {
+        spec.validate()?;
+        let thread = spec.existing_thread_id.as_deref().ok_or("Select an existing Codex conversation.")?;
+        if self.recovery.is_some() || self.run.as_ref().is_some_and(|run| {
+            run.intent == RunIntent::Running && !run.terminal()
+        }) {
+            return Err("Pause the active objective before adopting another conversation.".into());
+        }
+        if self.queue.items.len() >= 200 || self.queue.items.iter().any(|job| {
+            job.spec.existing_thread_id.as_deref() == Some(thread)
+        }) {
+            return Err("This conversation is already in the queue, or the queue is full. Resume its saved objective.".into());
+        }
+        let path = PathBuf::from(&entry.path);
+        let (repo, base) = tokio::task::spawn_blocking(move || controller_repo::inspect(&path, true))
+            .await.map_err(|_| "Repository inspection stopped.")??;
+        let scope = queue_identity(server, &launch).await?;
+        check_project_context(&launch, &scope, &repo).map_err(|error| error.message())?;
+        let info = rpc(server, "thread/read", json!({"threadId": thread, "includeTurns": false})).await?;
+        validate_adopted_thread(&repo, thread, &info)?;
+        if queue_owner(server, &launch).await? != scope.owner {
+            return Err("The authenticated workspace changed during review.".into());
+        }
+        // Persist the job before the first attach. The previous checkpoint is archived by start_run.
+        if self.run.as_ref().is_some_and(|run| run.phase == RunPhase::Paused) {
+            self.save(|run| run.phase = RunPhase::Blocked)?;
+        }
+        let job = ProjectJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            repo,
+            base,
+            spec,
+            workspace_id: Some(entry.id.clone()),
+            source_revision: None,
+            recovery_key: None,
+            recovery: None,
+            recovery_plan: None,
+            retry_at: None,
+            recovery_attempts: 0,
+            context: Some(scope.owner),
+            auth_profile: None,
+            state: JobState::Pending,
+            detail: "Waiting to resume the original conversation.".into(),
+        };
+        self.save_queue(|queue| {
+            queue.enabled = true;
+            queue.items.insert(0, job.clone());
+        })?;
+        self.start_run(entry.id, job, launch).await?;
+        self.reconcile_queue()
     }
 
     fn saved_run(&self, id: &str) -> Result<Option<RunRecord>, String> {
@@ -844,7 +915,7 @@ impl Controller {
         }
         let evidence = CheckEvidence {
             exit_code: 0,
-            head: run.base.clone(),
+            head: controller_repo::inspect(&run.worktree, true)?.1,
             fingerprint: controller_repo::fingerprint(&run).await?,
             checked_at: now(),
             independent_review: Some(review.into()),
@@ -897,8 +968,14 @@ impl Controller {
             tokio::task::spawn_blocking(move || check_queued_repository(&pending_job))
                 .await
                 .map_err(|_| "Repository inspection stopped.")??;
-        let worktree = controller_repo::worktree_path(&repo, &job.id)
-            .ok_or("Select a repository with a parent directory for the isolated worktree.")?;
+        let existing_thread = job.spec.existing_thread_id.clone();
+        let adopted = existing_thread.is_some();
+        let worktree = if adopted {
+            repo.clone()
+        } else {
+            controller_repo::worktree_path(&repo, &job.id)
+                .ok_or("Select a repository with a parent directory for the isolated worktree.")?
+        };
         let run = RunRecord {
             version: 1,
             worktree,
@@ -906,11 +983,11 @@ impl Controller {
             workspace_id,
             repo,
             spec: job.spec,
-            base,
+            base: if adopted && !job.base.is_empty() { job.base } else { base },
             intent: RunIntent::Running,
             phase: RunPhase::Preparing,
             generation: 1,
-            thread_id: None,
+            thread_id: existing_thread,
             prior_threads: Vec::new(),
             turn_id: None,
             model: None,
@@ -920,11 +997,9 @@ impl Controller {
             next_retry_at: None,
             retries: 0,
             repairs: 0,
-            deadline: now() + RUN_LIFETIME_SECONDS,
-            usage_wait_since: None,
-            detail: "Preparing an isolated worktree.".into(),
+            detail: if adopted { "Preparing to resume the original conversation." } else { "Preparing an isolated worktree." }.into(),
             evidence: None,
-            pending: Some("createWorktree".into()),
+            pending: (!adopted).then(|| "createWorktree".into()),
             owner: job.context,
             auth_profile: job.auth_profile,
         };
@@ -932,6 +1007,9 @@ impl Controller {
         self.run = Some(run.clone());
         self.publish.send_replace(Some(run));
         self.launch = launch;
+        if adopted {
+            return Ok(());
+        }
         let record = self.run()?.clone();
         let result = tokio::task::spawn_blocking(move || controller_repo::create(&record))
             .await
@@ -1038,7 +1116,8 @@ impl Controller {
             if job.recovery.is_some() {
                 return self.start_recovery(job);
             }
-            if let Err(error) = self.start_run(id.clone(), job, self.launch.clone()).await {
+            let workspace_id = job.workspace_id.clone().unwrap_or_else(|| id.clone());
+            if let Err(error) = self.start_run(workspace_id, job, self.launch.clone()).await {
                 self.save_queue(|queue| queue.set_state(&id, JobState::NeedsAttention, error))?;
             }
             self.reconcile_queue()?;
@@ -1174,13 +1253,12 @@ impl Controller {
                         "Codex reconstructed the approved project objective.".into()
                     };
                 }
-                Err(error)
-                    if error == recovery_codex::USAGE_WAIT
-                        || error == recovery_codex::IDENTITY_WAIT =>
-                {
+                Err(error) if error.starts_with(recovery_codex::USAGE_WAIT) || error == recovery_codex::IDENTITY_WAIT => {
                     job.state = JobState::Pending;
-                    job.retry_at = Some(now() + USAGE_WAIT_SECONDS);
-                    job.detail = error;
+                    let reset = error.strip_prefix(recovery_codex::USAGE_WAIT)
+                        .and_then(|value| value.trim().parse::<i64>().ok());
+                    job.retry_at = Some(reset.unwrap_or_else(|| now() + UNKNOWN_USAGE_RECHECK_SECONDS));
+                    job.detail = if reset.is_some() { recovery_codex::USAGE_WAIT.into() } else { error };
                 }
                 Err(error) if error == recovery_codex::RETRY_ANALYSIS && job.recovery_attempts < MAX_RETRIES => {
                     job.recovery_attempts += 1;
@@ -1215,15 +1293,21 @@ impl Controller {
         {
             return;
         }
-        if run.usage_wait_since.is_none() && now() >= run.deadline {
-            self.block("The 24-hour run deadline expired.".into()).await;
-            return;
-        }
         if self.server.is_none() {
             match self.attach().await {
                 Ok(()) => {}
                 Err(AttachError::Blocked(error)) => self.block(error).await,
                 Err(AttachError::Retry(error)) => self.retry(error).await,
+                Err(AttachError::WriterBusy) => {
+                    self.disconnect().await;
+                    if let Err(error) = self.save(|run| {
+                        run.phase = RunPhase::Reconnecting;
+                        run.next_retry_at = Some(now() + WRITER_RECHECK_SECONDS);
+                        run.detail = "Waiting for the original conversation's active writer to detach gracefully.".into();
+                    }) {
+                        self.block(error).await;
+                    }
+                }
                 Err(AttachError::ScopeChanged) => {
                     self.wait_for_context("Waiting for the original authorized Codex profile and workspace.").await;
                 }
@@ -1255,6 +1339,9 @@ impl Controller {
             return Err(AttachError::Blocked("The previous operation lacked an acknowledgement. Review the saved worktree before starting again.".into()));
         }
         controller_repo::validate(&run).map_err(AttachError::Blocked)?;
+        if run.spec.existing_thread_id.is_some() {
+            return self.attach_adopted(&run).await;
+        }
         let mut launch = self.launch.clone();
         launch.auth_profile = run.auth_profile;
         let home = launch.home().map_err(AttachError::Blocked)?;
@@ -1291,7 +1378,7 @@ impl Controller {
             self.save(|run| run.owner = Some(owner))
                 .map_err(AttachError::Blocked)?;
         }
-        let capacity = scoped_usage(&server, &scope)
+        let usage = scoped_usage(&server, &scope)
             .await
             .map_err(|error| {
                 if requires_sign_in(&error) {
@@ -1299,15 +1386,10 @@ impl Controller {
                 } else {
                     AttachError::Retry(error)
                 }
-            })?
-            .is_some_and(|usage| usage["ordinaryUsageAllowed"].as_bool() == Some(true));
-        if !capacity {
-            self.wait_for_usage().await.map_err(AttachError::Blocked)?;
+            })?;
+        if !usage.as_ref().is_some_and(usage_allowed) {
+            self.wait_for_usage(usage.as_ref()).await.map_err(AttachError::Blocked)?;
             return Ok(());
-        }
-        if run.usage_wait_since.is_some() {
-            self.save(|record| record.restore_usage_time(now()))
-                .map_err(AttachError::Blocked)?;
         }
         let mut params = thread_params(&run);
         let config = rpc(
@@ -1388,6 +1470,7 @@ impl Controller {
                 }
             }
             params["threadId"] = json!(thread);
+            params["excludeTurns"] = json!(true);
             let resumed = rpc(&server, "thread/resume", params)
                 .await
                 .map_err(saved_thread_error)?;
@@ -1460,6 +1543,122 @@ impl Controller {
         .map_err(AttachError::Blocked)
     }
 
+    async fn attach_adopted(&mut self, run: &RunRecord) -> Result<(), AttachError> {
+        let thread = run.thread_id.as_deref().ok_or_else(|| AttachError::Blocked("The adopted checkpoint has no conversation ID.".into()))?;
+        let connect = self.shared_session.as_ref().ok_or_else(|| AttachError::Blocked("The original desktop Codex session is unavailable.".into()))?;
+        let server = connect(run.workspace_id.clone()).await.map_err(AttachError::Retry)?;
+        let mut events = server.controller_events.subscribe();
+        let thread_id = thread.to_owned();
+        let workspace_id = run.workspace_id.clone();
+        self.connection = self.connection.wrapping_add(1);
+        let sink = ControllerEvents(self.events.clone(), self.connection);
+        self.borrowed_events = Some(tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(message) => {
+                        if message.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id.as_str())
+                            || message["method"] == "account/updated"
+                        {
+                            sink.emit_app_server_event(AppServerEvent { workspace_id: workspace_id.clone(), message });
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+        self.server = Some(server.clone());
+        let mut launch = self.launch.clone();
+        launch.auth_profile = None;
+        let home = launch.home().map_err(AttachError::Blocked)?;
+        let scope = launch.identity(&server, &home).await?;
+        if run.owner.as_ref() != Some(&scope.owner) {
+            return Err(AttachError::ScopeChanged);
+        }
+        check_project_context(&launch, &scope, &run.repo)?;
+        let usage = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?;
+        if !usage.as_ref().is_some_and(usage_allowed) {
+            self.wait_for_usage(usage.as_ref()).await.map_err(AttachError::Blocked)?;
+            return Ok(());
+        }
+        let info = rpc(&server, "thread/read", json!({"threadId": thread,"includeTurns":false}))
+            .await.map_err(saved_thread_error)?;
+        validate_adopted_thread(&run.repo, thread, &info).map_err(AttachError::Blocked)?;
+        let earlier = rpc(&server, "thread/goal/get", json!({"threadId":thread}))
+            .await.map_err(saved_thread_error)?;
+        let objective = adopted_goal(run);
+        let existing = &earlier["goal"];
+        let same_goal = existing["objective"].as_str() == Some(objective.as_str());
+        if !existing.is_null() && !same_goal && existing["status"] != "complete" {
+            return Err(AttachError::Blocked("This conversation has a different unfinished native goal. Review it before assigning another objective.".into()));
+        }
+        if info.pointer("/thread/status/type").and_then(Value::as_str) == Some("active")
+            && !same_goal
+        {
+            return Err(AttachError::WriterBusy);
+        }
+
+        // Do not override sandbox, approvals, plugins, MCP servers, memory or the original cwd.
+        let mut params = json!({"threadId":thread,"excludeTurns":true});
+        let config = rpc(&server, "config/read", json!({
+            "cwd":crate::utils::normalize_windows_namespace_path(&run.repo.to_string_lossy()), "includeLayers":false
+        })).await.map_err(AttachError::Retry)?;
+        let preferred = preferred_model(&launch, &scope, false)?;
+        let model = apply_eligible_model(&server, &config, preferred.as_deref(), &run.rejected_models, &mut params).await?;
+        let response = timeout(Duration::from_secs(120), server.send_request_for_workspace(&run.workspace_id,"thread/resume",params))
+            .await.map_err(|_| AttachError::Retry("The original conversation is still loading.".into()))?
+            .map_err(AttachError::Retry)?;
+        let resumed = native_resume_result(response)?;
+        validate_adopted_thread(&run.repo, thread, &resumed).map_err(AttachError::Blocked)?;
+        assert_cwd(&run.repo, &resumed["cwd"]).map_err(AttachError::Blocked)?;
+        let actual_model = resumed["model"].as_str().ok_or_else(|| AttachError::Blocked("Codex did not report the resumed model.".into()))?;
+        if actual_model != model {
+            // A loaded native thread can retain its current eligible model.
+            let catalog = model_catalog(&server).await.map_err(AttachError::Retry)?;
+            if !catalog["data"].as_array().is_some_and(|models| models.iter().any(|row| {
+                row["model"].as_str() == Some(actual_model) && row["hidden"].as_bool() != Some(true)
+                    && !run.rejected_models.iter().any(|name| name == actual_model)
+            })) {
+                return Err(AttachError::Blocked("The loaded conversation's model is unavailable in this workspace.".into()));
+            }
+        }
+        if launch.identity(&server, &home).await?.owner != scope.owner {
+            return Err(AttachError::ScopeChanged);
+        }
+        self.publish_usage_session.send_replace(Some(UsageSession {server:server.clone(),login:scope.login,workspace:scope.workspace}));
+        self.save(|record| {
+            record.model = Some(actual_model.into());
+            record.phase = RunPhase::Running;
+            record.turn_id = None;
+            record.next_retry_at = None;
+            record.detail = "Resumed the original Codex conversation. Activating its persistent goal.".into();
+        }).map_err(AttachError::Blocked)?;
+        // The native goal is durable and compared by exact objective on restart. A lost
+        // acknowledgement can be reconciled by reading it instead of creating another thread.
+        let current = rpc(&server, "thread/goal/get", json!({"threadId":thread}))
+            .await.map_err(saved_thread_error)?;
+        let goal = &current["goal"];
+        let same = goal["objective"].as_str() == Some(objective.as_str());
+        if !same && !goal.is_null() && goal["status"] != "complete" {
+            return Err(AttachError::Blocked("The conversation's native goal changed during adoption.".into()));
+        }
+        if !same {
+            let budget = (run.spec.token_budget != 0).then_some(run.spec.token_budget);
+            let result = rpc(&server, "thread/goal/set", json!({
+                "threadId":thread, "origin":"user", "objective":objective,
+                "status":"active", "tokenBudget":budget
+            })).await.map_err(saved_thread_error)?;
+            if result.pointer("/goal/objective").and_then(Value::as_str) != Some(objective.as_str()) {
+                return Err(AttachError::Blocked("Codex did not acknowledge the adopted goal.".into()));
+            }
+        } else if matches!(goal["status"].as_str(), Some("paused" | "usageLimited")) {
+            goal_status(&server, thread, "active", "user").await.map_err(AttachError::Retry)?;
+        }
+        self.adopted_goal_attached = true;
+        self.save(|record| record.detail = "Codex is pursuing the persistent objective in the original conversation.".into())
+            .map_err(AttachError::Blocked)
+    }
+
     async fn observe(&mut self) -> Result<(), String> {
         let run = self.run()?.clone();
         let Some(thread) = run.thread_id.as_deref() else {
@@ -1470,6 +1669,20 @@ impl Controller {
         };
         if !matches!(server.child.lock().await.try_wait(), Ok(None)) {
             return Err("The Codex child process exited.".into());
+        }
+        if run.spec.existing_thread_id.is_some() {
+            let mut launch = self.launch.clone();
+            launch.auth_profile = run.auth_profile;
+            let home = launch.home()?;
+            let scope = launch.identity(&server, &home).await.map_err(AttachError::message)?;
+            if run.owner.as_ref() != Some(&scope.owner) {
+                self.wait_for_context("Waiting for the original authorized Codex workspace.").await;
+                return Ok(());
+            }
+            if let Err(error) = check_project_context(&launch, &scope, &run.repo) {
+                self.wait_for_context(&error.message()).await;
+                return Ok(());
+            }
         }
         if self.verification.is_some() {
             return Ok(());
@@ -1491,16 +1704,11 @@ impl Controller {
                 let info = rpc(
                     &server,
                     "thread/read",
-                    json!({"threadId": thread, "includeTurns": true}),
+                    json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await?;
                 if info.pointer("/thread/status/type").and_then(Value::as_str) == Some("active")
-                    || info
-                        .pointer("/thread/turns")
-                        .and_then(Value::as_array)
-                        .and_then(|turns| turns.last())
-                        .and_then(|turn| turn["status"].as_str())
-                        == Some("inProgress")
+
                 {
                     return Ok(());
                 }
@@ -1519,7 +1727,7 @@ impl Controller {
                 }));
             }
             Some("complete") => {}
-            Some("usageLimited") => self.wait_for_usage().await?,
+            Some("usageLimited") => self.refresh_usage_wait().await?,
             Some("budgetLimited") => {
                 self.block("The native goal reached this project's token budget.".into())
                     .await
@@ -1551,7 +1759,7 @@ impl Controller {
                     && run.turn_id.as_deref().is_none_or(|active| active == id) => {
                 self.save(|run| run.turn_id = None)?;
                 if quota {
-                    self.wait_for_usage().await?;
+                    self.refresh_usage_wait().await?;
                 } else if model_unavailable {
                     if let Some(model) = self.run()?.model.clone() {
                         self.save(|run| run.rejected_models.push(model))?;
@@ -1562,7 +1770,7 @@ impl Controller {
                 } else if status == "failed" {
                     self.retry("The Codex turn failed.".into()).await;
                 } else if status == "interrupted" {
-                    self.block("The Codex turn was interrupted.".into()).await;
+                    self.retry("The Codex turn was interrupted. Reconnecting to its saved conversation.".into()).await;
                 }
             }
             Notice::Activity(detail) => {
@@ -1578,13 +1786,15 @@ impl Controller {
                 let server = self.server.clone().ok_or("Codex session closed.")?;
                 let result = async {
                     let scope = launch.identity(&server, &home).await?;
-                    let capacity = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?
-                        .is_some_and(|usage| usage["ordinaryUsageAllowed"].as_bool() == Some(true));
-                    Ok::<_, AttachError>((scope.owner, capacity))
+                    let usage = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?;
+                    Ok::<_, AttachError>((scope.owner, usage))
                 }.await;
                 match result {
-                    Ok((current, true)) if owner.as_ref() == Some(&current) => {}
-                    Ok((current, false)) if owner.as_ref() == Some(&current) => self.wait_for_usage().await?,
+                    Ok((current, usage)) if owner.as_ref() == Some(&current) => {
+                        if !usage.as_ref().is_some_and(usage_allowed) {
+                            self.wait_for_usage(usage.as_ref()).await?;
+                        }
+                    }
                     Err(AttachError::AuthenticationRequired) => self.wait_for_context("Waiting for the approved Codex profile to sign in again.").await,
                     Err(AttachError::Retry(error)) => {
                         self.disconnect().await;
@@ -1621,8 +1831,16 @@ impl Controller {
         }
         let exit = evidence.exit_code;
         let budget = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
-        self.save(|run| run.evidence = Some(evidence))?;
-        if run.repairs >= MAX_REPAIRS || budget < 1_000 {
+        let adopted = run.spec.existing_thread_id.is_some();
+        let same_failure = run.evidence.as_ref().is_some_and(|previous| {
+            previous.exit_code == evidence.exit_code && previous.fingerprint == evidence.fingerprint
+        });
+        self.save(|run| {
+            run.evidence = Some(evidence);
+            if adopted && !same_failure { run.repairs = 0; }
+        })?;
+        if (!adopted && run.repairs >= MAX_REPAIRS) || (adopted && same_failure && run.repairs >= 3)
+            || (run.spec.token_budget != 0 && budget < 1_000) {
             return Err(format!(
                 "Verification failed with exit code {exit}. Review the preserved worktree."
             ));
@@ -1633,15 +1851,15 @@ impl Controller {
             .cloned()
             .ok_or("The Codex session closed during verification.")?;
         self.save(|run| {
-            run.repairs += 1;
-            run.pending = Some("repairGoal".into());
+            run.repairs = run.repairs.saturating_add(1);
+            run.pending = (!adopted).then(|| "repairGoal".into());
             run.phase = RunPhase::Running;
             run.detail =
-                format!("Verification exited with code {exit}. Codex has one repair attempt.");
+                format!("Verification exited with code {exit}. Codex will correct the failure.");
         })?;
         rpc(&server, "thread/goal/set", json!({
             "threadId": run.thread_id, "origin": "user", "status": "active",
-            "objective": format!("{}\n\nIndependent verification exited with code {exit}. Reproduce the failure, correct it and recheck the same acceptance criteria.", run.spec.goal()),
+            "objective": repair_goal(&run, exit),
         })).await?;
         self.save(|run| run.pending = None)
     }
@@ -1649,12 +1867,12 @@ impl Controller {
     async fn retry(&mut self, detail: String) {
         self.quiesce().await;
         let Ok(run) = self.run() else { return };
-        if run.pending.is_some() || run.retries >= MAX_RETRIES {
+        if run.pending.is_some() {
             self.block(detail).await;
             return;
         }
         let result = self.save(|run| {
-            run.retries += 1;
+            run.retries = run.retries.saturating_add(1).min(MAX_RETRIES);
             let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0] % 5);
             run.next_retry_at = Some(now() + (10 << (run.retries - 1)) + jitter);
             run.phase = RunPhase::Reconnecting;
@@ -1665,14 +1883,29 @@ impl Controller {
         }
     }
 
-    async fn wait_for_usage(&mut self) -> Result<(), String> {
+    async fn refresh_usage_wait(&mut self) -> Result<(), String> {
+        let usage = if let (Some(server), Ok(run)) = (&self.server, self.run()) {
+            let mut launch = self.launch.clone();
+            launch.auth_profile = run.auth_profile;
+            if let Ok(home) = launch.home() {
+                if let Ok(scope) = launch.identity(server, &home).await {
+                    if run.owner.as_ref() == Some(&scope.owner) {
+                        scoped_usage(server, &scope).await.ok().flatten()
+                    } else { None }
+                } else { None }
+            } else { None }
+        } else { None };
+        self.wait_for_usage(usage.as_ref()).await
+    }
+
+    async fn wait_for_usage(&mut self, usage: Option<&Value>) -> Result<(), String> {
+        let retry = next_usage_check(usage, now());
         self.save(|run| {
-            run.usage_wait_since.get_or_insert_with(now);
             run.phase = RunPhase::WaitingForUsage;
-            run.next_retry_at = Some(now() + USAGE_WAIT_SECONDS);
+            run.next_retry_at = Some(retry);
             run.detail = "Waiting for confirmed usage capacity in the same Codex workspace.".into();
         })?;
-        self.disconnect().await;
+        self.quiesce().await;
         Ok(())
     }
 
@@ -1680,9 +1913,8 @@ impl Controller {
         // The app-server may already be using a different account.
         self.disconnect().await;
         if let Err(error) = self.save(|run| {
-            run.usage_wait_since.get_or_insert_with(now);
             run.phase = RunPhase::WaitingForAuthentication;
-            run.next_retry_at = Some(now() + USAGE_WAIT_SECONDS);
+            run.next_retry_at = Some(now() + UNKNOWN_USAGE_RECHECK_SECONDS);
             run.detail = detail.into();
         }) {
             self.block(error).await;
@@ -1711,6 +1943,10 @@ impl Controller {
 
     async fn quiesce(&mut self) {
         if let (Some(server), Ok(run)) = (&self.server, self.run()) {
+            if run.spec.existing_thread_id.is_some() && !self.adopted_goal_attached {
+                self.disconnect().await;
+                return;
+            }
             if let Some(thread) = run.thread_id.as_deref() {
                 let _ = timeout(
                     Duration::from_secs(2),
@@ -1738,9 +1974,19 @@ impl Controller {
         if let Some(verification) = self.verification.take() {
             verification.abort();
         }
-        if let Some(server) = self.server.take() {
+        if let Some(task) = self.borrowed_events.take() {
+            task.abort();
+            if self.adopted_goal_attached {
+                if let (Some(server), Ok(run)) = (&self.server, self.run()) {
+                    let _ = rpc(server, "thread/unsubscribe", json!({"threadId": run.thread_id})).await;
+                }
+            }
+            self.server.take();
+        } else if let Some(server) = self.server.take() {
             server.close_owned().await;
         }
+        self.adopted_goal_attached = false;
+        self.connection = self.connection.wrapping_add(1);
     }
 }
 
@@ -1748,8 +1994,75 @@ pub(crate) enum AttachError {
     Blocked(String),
     Retry(String),
     ScopeChanged,
+    WriterBusy,
     AuthenticationRequired,
     ContextDisabled(&'static str),
+}
+
+impl AttachError {
+    fn message(self) -> String {
+        match self {
+            Self::Blocked(message) | Self::Retry(message) => message,
+            Self::ContextDisabled(message) => message.into(),
+            Self::WriterBusy => "The conversation has another active writer.".into(),
+            Self::ScopeChanged => "The authenticated Codex workspace changed.".into(),
+            Self::AuthenticationRequired => "Sign in to the authorized Codex workspace.".into(),
+        }
+    }
+}
+
+fn repair_goal(run: &RunRecord, exit: i64) -> String {
+    format!("{}\n\nIndependent verification exited with code {exit}. Reproduce the failure, correct it and recheck the same acceptance criteria.", run.spec.goal())
+}
+
+fn adopted_goal(run: &RunRecord) -> String {
+    run.evidence.as_ref().filter(|evidence| evidence.exit_code != 0)
+        .map_or_else(|| run.spec.goal(), |evidence| repair_goal(run, evidence.exit_code))
+}
+
+fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<(), String> {
+    let thread = &response["thread"];
+    if thread["id"].as_str() != Some(id)
+        || thread["ephemeral"].as_bool() != Some(false)
+        || thread["modelProvider"].as_str() != Some("openai")
+    {
+        return Err("Codex did not resolve the selected persistent OpenAI conversation.".into());
+    }
+    assert_cwd(repo, &thread["cwd"])
+}
+
+fn native_resume_result(response: Value) -> Result<Value, AttachError> {
+    if let Some(error) = response.get("error") {
+        let message = error["message"].as_str().unwrap_or_default();
+        if message.contains("already has an active writer") {
+            return Err(AttachError::WriterBusy);
+        }
+        if message.contains("different ChatGPT account or workspace") {
+            return Err(AttachError::ScopeChanged);
+        }
+        return Err(AttachError::Retry(format!("Native conversation resume failed (RPC code {}).", error["code"])));
+    }
+    response.get("result").cloned().ok_or_else(|| AttachError::Retry("Codex returned no native conversation.".into()))
+}
+
+fn usage_allowed(usage: &Value) -> bool {
+    usage["ordinaryUsageAllowed"].as_bool() == Some(true)
+}
+
+pub(super) fn next_usage_check(usage: Option<&Value>, at: i64) -> i64 {
+    let limit = usage.and_then(|report| {
+        report.get("rateLimits").filter(|limit| limit.is_object())
+            .or_else(|| report.pointer("/rateLimitsByLimitId/codex"))
+    });
+    let reset = limit.and_then(|limit| {
+        ["primary", "secondary"].into_iter()
+            .filter_map(|key| limit.get(key))
+            .filter(|window| window["usedPercent"].as_f64().is_some_and(|percent| percent >= 100.0))
+            .filter_map(|window| window["resetsAt"].as_i64())
+            .filter(|reset| *reset > at)
+            .max()
+    });
+    reset.unwrap_or(at + UNKNOWN_USAGE_RECHECK_SECONDS)
 }
 
 fn saved_thread_error(error: String) -> AttachError {
@@ -1851,9 +2164,9 @@ pub(crate) async fn identity_and_capacity(
     server: &WorkspaceSession,
     home: &Path,
     profile: Option<&str>,
-) -> Result<(String, bool), AttachError> {
+) -> Result<(String, Option<i64>), AttachError> {
     let identity = identity(server, home, profile).await?;
-    let usage = rpc(server, "account/rateLimits/read", Value::Null)
+    let usage = scoped_usage(server, &identity)
         .await
         .map_err(|error| {
             if requires_sign_in(&error) {
@@ -1862,9 +2175,9 @@ pub(crate) async fn identity_and_capacity(
                 AttachError::Retry(error)
             }
         })?;
-    let capacity = usage["ordinaryUsageAllowed"].as_bool() == Some(true)
-        && usage["accountId"].as_str() == Some(identity.workspace.as_str());
-    Ok((identity.owner, capacity))
+    let retry = (!usage.as_ref().is_some_and(usage_allowed))
+        .then(|| next_usage_check(usage.as_ref(), now()));
+    Ok((identity.owner, retry))
 }
 
 pub(crate) async fn queue_owner(
@@ -1888,6 +2201,7 @@ pub(crate) async fn queue_identity(
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::Retry(s) => s,
             AttachError::ContextDisabled(reason) => reason.into(),
+            AttachError::WriterBusy => "The conversation has another active writer.".into(),
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
             AttachError::AuthenticationRequired => {
                 "Sign in to this Codex profile with ChatGPT first.".into()
@@ -1904,8 +2218,10 @@ pub(crate) struct WorkspaceIdentity {
 }
 
 pub(crate) async fn scoped_usage(server: &WorkspaceSession, scope: &WorkspaceIdentity) -> Result<Option<Value>, String> {
-    let usage = rpc(server, "account/rateLimits/read", Value::Null).await?;
-    Ok((usage["accountId"].as_str() == Some(&scope.workspace)).then_some(usage))
+    let usage = timeout(Duration::from_secs(30), super::codex_core::verified_rate_limits(server, Some((&scope.login, &scope.workspace))))
+        .await.map_err(|_| "Usage refresh did not respond.")??;
+    let result = usage.get("result").cloned().unwrap_or(usage);
+    Ok((result["accountId"].as_str() == Some(&scope.workspace)).then_some(result))
 }
 
 pub(crate) fn check_project_context(launch: &Launch, scope: &WorkspaceIdentity, repo: &Path) -> Result<(), AttachError> {
@@ -2211,7 +2527,7 @@ async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvide
         .ok_or("Codex did not report a verification exit code.")?;
     Ok(CheckEvidence {
         exit_code,
-        head: run.base.clone(),
+        head: controller_repo::inspect(&run.worktree, true)?.1,
         fingerprint: after,
         checked_at: now(),
         independent_review: None,
@@ -2222,6 +2538,20 @@ async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvide
 mod tests {
     use super::*;
     use crate::shared::git_core::run_git_command;
+
+    #[test]
+    fn usage_checks_wait_for_both_exhausted_windows_and_use_provider_reset() {
+        let at = 1000;
+        let report = |five, week| json!({"rateLimits": {
+            "primary": {"usedPercent":five,"resetsAt":at+600},
+            "secondary":{"usedPercent":week,"resetsAt":at+10000}
+        }});
+        assert_eq!(next_usage_check(Some(&report(100, 25)), at), at + 600);
+        assert_eq!(next_usage_check(Some(&report(50, 100)), at), at + 10000);
+        assert_eq!(next_usage_check(Some(&report(100, 100)), at), at + 10000);
+        assert_eq!(next_usage_check(Some(&report(100, 100)), at + 10001), at + 10001 + UNKNOWN_USAGE_RECHECK_SECONDS);
+        assert!(matches!(native_resume_result(json!({"error":{"code":-32600,"message":"thread x already has an active writer"}})), Err(AttachError::WriterBusy)));
+    }
 
     #[test]
     fn creator_scope_denial_blocks_a_saved_thread_without_retrying() {
@@ -2259,12 +2589,87 @@ mod tests {
                 events,
                 connection: 1,
                 server: None,
+                shared_session: None,
+                borrowed_events: None,
+                adopted_goal_attached: false,
                 publish_usage_session: watch::channel(None).0,
                 verification: None,
                 recovery: None,
             },
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn adopts_existing_thread_in_dirty_checkout_and_reuses_shared_server() {
+        let root = std::env::temp_dir().join(format!("controller-adopt-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = git2::Repository::init(&repo).unwrap();
+        let mut index = git.index().unwrap();
+        std::fs::write(repo.join("value.txt"), "base").unwrap();
+        index.add_path(Path::new("value.txt")).unwrap();
+        index.write().unwrap();
+        let tree = git.find_tree(index.write_tree().unwrap()).unwrap();
+        let user = git2::Signature::now("Fixture", "test@example.invalid").unwrap();
+        git.commit(Some("HEAD"), &user, &user, "Initialize fixture", &tree, &[]).unwrap();
+        std::fs::write(repo.join("value.txt"), "uncommitted edit").unwrap();
+        let entry = WorkspaceEntry {
+            id: "original-workspace".into(),
+            name: "Fixture".into(),
+            path: repo.to_string_lossy().into_owned(),
+            kind: WorkspaceKind::Main,
+            parent_id: None,
+            settings: Default::default(),
+            worktree: None,
+        };
+        let (mut controller, mut notices) = fixture_controller(root.join("state"));
+        let launch = controller.launch.clone();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/fixtures/controller-app-server.mjs");
+        let args = shell_words::join([script.to_string_lossy().into_owned(), "--adopt-fixture".into()]);
+        let server = spawn_workspace_session(entry.clone(), Some("node".into()), Some(args), None, "fixture".into(), ControllerEvents(controller.events.clone(), 0)).await.unwrap();
+        let shared = server.clone();
+        controller.shared_session = Some(Arc::new(move |_| {
+            let session = shared.clone();
+            Box::pin(async move { Ok(session) })
+        }));
+        let original_id = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
+        let spec = RunSpec {
+            objective: "Complete all fixture phases".into(),
+            criteria: "Verify the existing project".into(),
+            verification_command: vec!["check-fixture".into()],
+            token_budget: 0,
+            existing_thread_id: Some(original_id.into()),
+        };
+        controller.apply(RunCommand::Adopt(entry, spec.clone(), launch, server.clone())).await.unwrap();
+        controller.attach().await.map_err(AttachError::message).unwrap();
+        assert!(Arc::ptr_eq(controller.server.as_ref().unwrap(), &server));
+        let run = controller.run().unwrap();
+        assert_eq!(run.thread_id.as_deref(), Some(original_id));
+        assert_eq!(run.repo, run.worktree);
+        assert_eq!(run.spec, spec);
+        assert!(controller.queue.enabled);
+        let persisted = controller.store.load().unwrap().unwrap();
+        assert_eq!(persisted.thread_id, run.thread_id);
+        assert!(!root.join(".codex-agent-worktrees").exists());
+        assert_eq!(std::fs::read_to_string(repo.join("value.txt")).unwrap(), "uncommitted edit");
+        let notice = timeout(Duration::from_secs(5), async {
+            while let Some((connection, notice)) = notices.recv().await {
+                if connection == controller.connection && matches!(notice, Notice::TurnStarted { .. }) { return notice; }
+            }
+            panic!("The adopted native goal did not start a turn");
+        }).await.unwrap();
+        controller.notice(notice).await.unwrap();
+        assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
+        controller.apply(RunCommand::Quit).await.unwrap();
+        assert_eq!(controller.store.load().unwrap().unwrap().intent, RunIntent::Running);
+        assert!(matches!(server.child.lock().await.try_wait(), Ok(None)));
+        server.close_owned().await;
+        drop(controller);
+        drop(tree);
+        drop(index);
+        drop(git);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -2304,11 +2709,13 @@ mod tests {
                         id,
                         repo,
                         base: base.to_string(),
+                        workspace_id: None,
                         spec: RunSpec {
                             objective: "Finish the fixture".into(),
                             criteria: "The fixture check succeeds".into(),
                             verification_command: vec!["check-fixture".into()],
                             token_budget: 5000,
+                            existing_thread_id: None,
                         },
                         source_revision: None,
                         recovery_key: None,
@@ -2342,27 +2749,15 @@ mod tests {
             std::fs::read(run.worktree.join("interrupted-edit.txt")).unwrap(),
             b"keep this edit"
         );
-        original.wait_for_usage().await.unwrap();
-        let usage_started = now() - 3 * RUN_LIFETIME_SECONDS;
-        original
-            .save(|run| {
-                run.usage_wait_since = Some(usage_started);
-                run.deadline = usage_started + RUN_LIFETIME_SECONDS;
-            })
-            .unwrap();
+        let reset = now() + 600;
+        let usage = json!({"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":100,"resetsAt":reset}}});
+        original.wait_for_usage(Some(&usage)).await.unwrap();
         drop(original);
         let (mut resumed, _) = fixture_controller(private);
         resumed.advance_queue().await.unwrap();
         assert_eq!(resumed.run().unwrap().id, ids[0]);
         assert_eq!(resumed.run().unwrap().phase, RunPhase::WaitingForUsage);
-        assert_eq!(resumed.run().unwrap().usage_wait_since, Some(usage_started));
-        let capacity_restored = usage_started + 3 * RUN_LIFETIME_SECONDS;
-        let mut checkpoint = resumed.run().unwrap().clone();
-        checkpoint.restore_usage_time(capacity_restored);
-        assert_eq!(
-            checkpoint.deadline,
-            capacity_restored + RUN_LIFETIME_SECONDS
-        );
+        assert_eq!(resumed.run().unwrap().next_retry_at, Some(reset));
         resumed.save(|run| {
             run.thread_id = Some("waiting-thread".into());
             run.tokens_used = 1375;
@@ -2390,7 +2785,6 @@ mod tests {
         assert_eq!(resumed.run().unwrap().id, ids[0]);
         assert_eq!(resumed.run().unwrap().thread_id.as_deref(), Some("waiting-thread"));
         assert_eq!(resumed.run().unwrap().tokens_used, 1375);
-        assert_eq!(resumed.run().unwrap().usage_wait_since, Some(usage_started));
         assert_eq!(resumed.run().unwrap().owner.as_deref(), Some("original owner"));
         assert!(run.worktree.join("interrupted-edit.txt").exists());
         resumed.block("Permission required.".into()).await;
@@ -2472,7 +2866,6 @@ mod tests {
         assert_eq!(continued.id, original.id);
         assert_eq!(continued.worktree, original.worktree);
         assert_eq!(continued.spec, original.spec);
-        assert_eq!(continued.deadline, original.deadline);
         assert_eq!(continued.tokens_used, 1375);
         assert_eq!(continued.tokens_before_thread, original.tokens_before_thread);
         assert_eq!(continued.repairs, 1);
@@ -2532,6 +2925,7 @@ mod tests {
                         criteria: "The fixture check succeeds".into(),
                         verification_command: vec!["check-fixture".into()],
                         token_budget: 5000,
+                        existing_thread_id: None,
                     },
                     launch,
                 ))
@@ -2540,7 +2934,7 @@ mod tests {
             original
                 .save(|run| run.thread_id = Some("fixture-thread".into()))
                 .unwrap();
-            original.wait_for_usage().await.unwrap();
+            original.wait_for_usage(None).await.unwrap();
             assert!(original.run().unwrap().next_retry_at.unwrap() > now());
             drop(original);
 

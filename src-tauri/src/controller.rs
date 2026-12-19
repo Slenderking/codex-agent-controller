@@ -74,11 +74,21 @@ pub(crate) fn setup(app: &AppHandle) {
         .app_local_data_dir()
         .ok()
         .map(|path| path.join("controller"));
+    let reconnect_app = app.clone();
+    let shared_session: crate::shared::controller_core::SharedSessionProvider = std::sync::Arc::new(move |id| {
+        let app = reconnect_app.clone();
+        Box::pin(async move {
+            let state = app.state::<AppState>();
+            crate::workspaces::connect_workspace(id.clone(), state, app.clone()).await?;
+            let state = app.state::<AppState>();
+            workspace_session(&state, &id).await.map(|(_, server)| server)
+        })
+    });
     let handle = app
         .path()
         .app_local_data_dir()
         .map_err(|error| error.to_string())
-        .and_then(|path| ControllerHandle::spawn(path.join("controller"), launch));
+        .and_then(|path| ControllerHandle::spawn(path.join("controller"), launch, shared_session));
     if let Ok(handle) = &handle {
         let mut view = handle.subscribe();
         let run_app = app.clone();
@@ -121,7 +131,11 @@ fn queue_view(queue: ProjectQueue) -> Value {
                     .as_ref()
                     .is_some_and(|plan| plan.human_review);
             let worktree = matches!(job.state, JobState::NeedsAttention | JobState::Cancelled)
-                .then(|| controller_repo::worktree_path(&job.repo, &job.id))
+                .then(|| if job.spec.existing_thread_id.is_some() {
+                    Some(job.repo.clone())
+                } else {
+                    controller_repo::worktree_path(&job.repo, &job.id)
+                })
                 .flatten()
                 .filter(|path| path.is_dir())
                 .map(|path| {
@@ -295,7 +309,7 @@ pub(crate) async fn controller_recover_groups(
         let name = group.name.clone();
         let result = async {
             let spec = RunSpec { objective: format!("Recover {name}"), criteria: "Codex will reconstruct the acceptance criteria.".into(),
-                verification_command: verification_command.clone(), token_budget };
+                verification_command: verification_command.clone(), token_budget, existing_thread_id: None };
             spec.validate()?;
             if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
             let mut public = HashSet::new();
@@ -326,7 +340,7 @@ pub(crate) async fn controller_recover_groups(
             let source_revision = group.snapshots.first().and_then(|item| item.asset.revision.clone()).unwrap_or_else(|| snapshot.revision.clone());
             handle.command(RunCommand::Enqueue(ProjectJob {
                 id: uuid::Uuid::new_v4().to_string(), repo: snapshot.repository.clone(), base: snapshot.revision.clone(),
-                spec, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()), auth_profile: None,
+                spec, workspace_id: None, source_revision: Some(source_revision), recovery_key: Some(recovery_key), context: Some(owner.clone()), auth_profile: None,
                 state: JobState::Pending, detail: detail.clone(), recovery: Some(RecoveryInput { group, snapshot }),
                 recovery_plan: None, retry_at: None, recovery_attempts: 0,
             }, launch.clone())).await?;
@@ -720,6 +734,7 @@ pub(crate) async fn controller_enqueue_project(
                 repo: repository,
                 base,
                 spec,
+                workspace_id: None,
                 source_revision: Some(draft.source_revision),
                 recovery_key: None,
                 recovery: None,
@@ -949,16 +964,13 @@ pub(crate) async fn controller_start(
         .get(&workspace_id)
         .cloned()
         .ok_or("Select a repository first.")?;
-    controller
-        .handle
-        .as_ref()
-        .map_err(Clone::clone)?
-        .command(RunCommand::Start(
-            workspace,
-            spec,
-            execution_launch(&state).await?,
-        ))
-        .await
+    let handle = controller.handle.as_ref().map_err(Clone::clone)?;
+    if spec.existing_thread_id.is_some() {
+        let (_, server) = workspace_session(&state, &workspace_id).await?;
+        handle.command(RunCommand::Adopt(workspace, spec, launch(&state).await, server)).await
+    } else {
+        handle.command(RunCommand::Start(workspace, spec, execution_launch(&state).await?)).await
+    }
 }
 
 #[tauri::command]

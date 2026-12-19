@@ -7,6 +7,7 @@ export type RunSpec = {
   criteria: string;
   verificationCommand: string[];
   tokenBudget: number;
+  existingThreadId?: string;
 };
 
 export type ControllerRun = {
