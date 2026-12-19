@@ -58,6 +58,7 @@ fn project_view(record: Option<RunRecord>) -> Value {
     if let Some(record) = value.as_object_mut() {
         record.remove("owner");
         record.remove("executionOwner");
+        record.remove("executionProfile");
         record.remove("usageWorkspacesChecked");
         record.remove("priorThreads");
         if let Some(path) = record.get("worktree").and_then(Value::as_str) {
@@ -86,11 +87,13 @@ pub(crate) fn setup(app: &AppHandle) {
             workspace_session(&state, &id).await.map(|(_, server)| server)
         })
     });
+    let desktop = crate::event_sink::TauriEventSink::new(app.clone());
     let handle = app
         .path()
         .app_local_data_dir()
         .map_err(|error| error.to_string())
-        .and_then(|path| ControllerHandle::spawn(path.join("controller"), launch, shared_session));
+        .and_then(|path| ControllerHandle::spawn(path.join("controller"), launch, shared_session,
+            std::sync::Arc::new(move |event| desktop.emit_app_server_event(event))));
     if let Ok(handle) = &handle {
         let mut view = handle.subscribe();
         let run_app = app.clone();
