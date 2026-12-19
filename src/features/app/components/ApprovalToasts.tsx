@@ -32,7 +32,7 @@ export function ApprovalToasts({
   const primaryRequest = approvals[approvals.length - 1];
 
   useEffect(() => {
-    if (!primaryRequest) {
+    if (!primaryRequest || primaryRequest.method === "mcpServer/elicitation/request") {
       return;
     }
 
@@ -94,8 +94,13 @@ export function ApprovalToasts({
       {approvals.map((request) => {
         const workspaceName = workspaceLabels.get(request.workspace_id);
         const params = request.params ?? {};
-        const commandInfo = getApprovalCommandInfo(params);
-        const entries = Object.entries(params);
+        const mcp = request.method === "mcpServer/elicitation/request";
+        const meta = params._meta as Record<string, unknown> | undefined;
+        const commandInfo = mcp ? null : getApprovalCommandInfo(params);
+        const entries = Object.entries(mcp ? {
+          server: params.serverName, tool: meta?.tool_name, message: params.message,
+          arguments: meta?.tool_params ?? meta?.tool_params_display,
+        } : params);
         return (
           <ToastCard
             key={`${request.workspace_id}-${request.request_id}`}
@@ -108,7 +113,7 @@ export function ApprovalToasts({
                 <div className="approval-toast-workspace">{workspaceName}</div>
               ) : null}
             </ToastHeader>
-            <div className="approval-toast-method">{methodLabel(request.method)}</div>
+            <div className="approval-toast-method">{mcp ? "MCP tool request" : methodLabel(request.method)}</div>
             <div className="approval-toast-details">
               {entries.length ? (
                 entries.map(([key, value]) => {
@@ -156,7 +161,7 @@ export function ApprovalToasts({
                 className="primary"
                 onClick={() => onDecision(request, "accept")}
               >
-                Approve (Enter)
+                {mcp ? "Approve once" : "Approve (Enter)"}
               </button>
             </ToastActions>
           </ToastCard>

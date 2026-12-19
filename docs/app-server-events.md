@@ -1,5 +1,7 @@
 # App-Server Events Reference (Codex `50c90d2e9294930c2a5ee77eb106498f1e2a096e`)
 
+Tool approval and thread settings compatibility also checked against the Windows runtime source at [9776d3c](https://github.com/openai/codex/tree/9776d3c2ab8e0f822058177ea4db70103e76fcd6/codex-rs/app-server-protocol/src/protocol). The general inventory below retains its original baseline.
+
 This document helps agents quickly answer:
 - Which app-server events CodexMonitor supports right now.
 - Which app-server requests CodexMonitor sends right now.
@@ -74,6 +76,7 @@ subscriptions.
 - `item/reasoning/summaryTextDelta`
 - `item/reasoning/textDelta`
 - `item/started`
+- `serverRequest/resolved` clears the matching approval prompt
 - `skills/changed`
 - `thread/archived`
 - `thread/closed`
@@ -133,7 +136,6 @@ events are examples of methods the frontend does not route:
 - `mcpServer/startupStatus/updated`
 - `model/rerouted`
 - `rawResponseItem/completed`
-- `serverRequest/resolved`
 - `thread/goal/updated`
 - `thread/goal/cleared`
 - `thread/compacted` (deprecated; intentionally not routed)
@@ -152,6 +154,7 @@ These are v2 request methods CodexMonitor currently sends to Codex app-server:
 
 - `thread/start`
 - `thread/resume`
+- `thread/settings/update` for an idle adopted conversation that retained different model, effort or Full access settings
 - `thread/fork`
 - `thread/list`
 - `thread/read`
@@ -268,6 +271,8 @@ Supported server requests:
 - `item/permissions/requestApproval`
 - `item/tool/requestUserInput`
 
+The desktop handles `mcpServer/elicitation/request` for Codex MCP tool approvals with an empty form. An adopted shared conversation keeps its turn open for this decision. The reply uses an explicit one-time `action` without remembered command rules or a global Enter shortcut. URL, verification and data-entry requests are outside this handler.
+
 These are interactive workflows. The supervisor pauses a repository-only
 objective when its owned session receives a server request. App-only
 verification keeps bounded evidence fields and discards command output.
@@ -276,7 +281,7 @@ Missing server requests:
 
 - `item/tool/call`
 - `account/chatgptAuthTokens/refresh`
-- `mcpServer/elicitation/request`
+- Other `mcpServer/elicitation/request` variants
 
 ## Where To Look In ../Codex
 

@@ -844,6 +844,7 @@ pub(crate) async fn controller_record_independent_check(
 async fn launch(state: &AppState) -> Launch {
     let settings = state.app_settings.lock().await;
     Launch {
+        access_mode: settings.default_access_mode.clone(),
         bin: settings.codex_bin.clone(),
         args: settings.codex_args.clone(),
         preferences: Some(preferences_path(state)),

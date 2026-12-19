@@ -738,6 +738,7 @@ mod tests {
     #[test]
     fn combines_three_accounts_and_keeps_saved_workspace_preferences() {
         let shared = Launch {
+            access_mode: "current".into(),
             bin: None,
             args: None,
             preferences: None,

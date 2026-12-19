@@ -60,6 +60,7 @@ describe("useAppServerEvents", () => {
       onReasoningSummaryBoundary: vi.fn(),
       onPlanDelta: vi.fn(),
       onApprovalRequest: vi.fn(),
+      onServerRequestResolved: vi.fn(),
       onRequestUserInput: vi.fn(),
       onItemCompleted: vi.fn(),
       onAgentMessageCompleted: vi.fn(),
@@ -269,6 +270,24 @@ describe("useAppServerEvents", () => {
       method: "item/permissions/requestApproval",
       params: { mode: "full", threadId: "thread-2" },
     });
+    const tool = { threadId: "thread-2", serverName: "Studio", mode: "form",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "run_script" } };
+    const emitTool = (params: Record<string, unknown>) => listener?.({
+      workspace_id: "ws-1", message: { method: "mcpServer/elicitation/request", id: 8, params },
+    });
+    act(() => {
+      emitTool({ ...tool, mode: "url" });
+      emitTool({ ...tool, requestedSchema: { type: "object", properties: { secret: {} } } });
+      emitTool({ ...tool, _meta: {} });
+      emitTool(tool);
+      listener?.({ workspace_id: "ws-1", message: {
+        method: "serverRequest/resolved", params: { requestId: 8, threadId: "thread-2" },
+      } });
+    });
+    expect(handlers.onApprovalRequest).toHaveBeenCalledTimes(2);
+    expect(handlers.onApprovalRequest).toHaveBeenCalledWith(expect.objectContaining({ request_id: 8, params: tool }));
+    expect(handlers.onServerRequestResolved).toHaveBeenCalledWith("ws-1", 8);
 
     act(() => {
       listener?.({

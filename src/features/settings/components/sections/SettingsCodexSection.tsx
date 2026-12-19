@@ -481,7 +481,7 @@ export function SettingsCodexSection({
             Access mode
           </label>
         }
-        subtitle="Used when there is no thread-specific override."
+        subtitle="Applies to autonomous projects when they start or resume, and to chats without an override. Full access allows commands anywhere on this PC without prompts."
       >
         <select
           id="default-access"

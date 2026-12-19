@@ -30,6 +30,20 @@ const approvals: ApprovalRequest[] = [
 ];
 
 describe("ApprovalToasts", () => {
+  it("requires a deliberate one-time choice for MCP even if a command is present", () => {
+    const request = { ...approvals[0], method: "mcpServer/elicitation/request",
+      params: { command: "echo example", serverName: "Studio", _meta: { tool_name: "run_script" } } };
+    const decide = vi.fn();
+    const view = render(<ApprovalToasts approvals={[request]} workspaces={workspaces}
+      onDecision={decide} onRemember={vi.fn()} />);
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(decide).not.toHaveBeenCalled();
+    expect(view.queryByText("Always allow")).toBeNull();
+    fireEvent.click(view.getByText("Approve once"));
+    expect(decide).toHaveBeenCalledWith(request, "accept");
+    view.unmount();
+  });
+
   it("renders live-region semantics and handles Enter on primary request", () => {
     const onDecision = vi.fn();
     render(

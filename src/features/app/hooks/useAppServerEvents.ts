@@ -10,6 +10,7 @@ import {
   getAppServerRawMethod,
   getAppServerRequestId,
   isApprovalRequestMethod,
+  isMcpToolApproval,
   isSupportedAppServerMethod,
 } from "../../../utils/appServerEvents";
 import type { SupportedAppServerMethod } from "../../../utils/appServerEvents";
@@ -56,6 +57,7 @@ type AppServerEventHandlers = {
     action: string,
   ) => void;
   onApprovalRequest?: (request: ApprovalRequest) => void;
+  onServerRequestResolved?: (workspaceId: string, requestId: string | number) => void;
   onRequestUserInput?: (request: RequestUserInputRequest) => void;
   onAgentMessageDelta?: (event: AgentDelta) => void;
   onAgentMessageCompleted?: (event: AgentCompleted) => void;
@@ -127,6 +129,8 @@ export const METHODS_ROUTED_IN_USE_APP_SERVER_EVENTS = [
   "item/reasoning/textDelta",
   "item/started",
   "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
+  "serverRequest/resolved",
   "thread/archived",
   "thread/closed",
   "thread/name/updated",
@@ -194,7 +198,16 @@ export function useAppServerEvents(handlers: AppServerEventHandlers) {
       const requestId = getAppServerRequestId(payload);
       const hasRequestId = requestId !== null;
 
-      if (isApprovalRequestMethod(method) && hasRequestId) {
+      if (method === "serverRequest/resolved") {
+        const id = params.requestId;
+        if (typeof id === "string" || typeof id === "number") {
+          currentHandlers.onServerRequestResolved?.(workspace_id, id);
+        }
+        return;
+      }
+
+      if (hasRequestId && (isApprovalRequestMethod(method) ||
+        (method === "mcpServer/elicitation/request" && isMcpToolApproval(params)))) {
         currentHandlers.onApprovalRequest?.({
           workspace_id,
           request_id: requestId as string | number,

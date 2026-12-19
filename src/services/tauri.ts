@@ -639,11 +639,12 @@ export async function respondToServerRequest(
   workspaceId: string,
   requestId: number | string,
   decision: "accept" | "decline",
+  mcpTool = false,
 ) {
   return invoke("respond_to_server_request", {
     workspaceId,
     requestId,
-    result: { decision },
+    result: mcpTool ? { action: decision, content: null, _meta: null } : { decision },
   });
 }
 
