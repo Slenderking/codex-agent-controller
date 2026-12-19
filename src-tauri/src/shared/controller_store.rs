@@ -340,11 +340,26 @@ pub(crate) struct RunRecord {
     pub pending: Option<String>,
     // Opaque digest of app-server account, workspace and launch context.
     pub owner: Option<String>,
+    // The approval anchor stays in owner; the current native workspace can change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_workspaces_checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile: Option<uuid::Uuid>,
 }
 
 impl RunRecord {
+    pub(crate) fn execution_owner(&self) -> Option<&str> {
+        self.execution_owner.as_deref().or(self.owner.as_deref())
+    }
+
+    pub(crate) fn workspace_check_due(&self) -> bool {
+        self.spec.existing_thread_id.is_some()
+            && self.phase == RunPhase::WaitingForUsage
+            && !self.usage_workspaces_checked
+    }
+
     pub(crate) fn terminal(&self) -> bool {
         matches!(self.phase, RunPhase::Completed | RunPhase::Stopped)
     }
