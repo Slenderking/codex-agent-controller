@@ -4,7 +4,7 @@ import { subscribeAppServerEvents, subscribeControllerProfileLogin } from "@serv
 import {
   getControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount, switchControllerWorkspace,
 } from "@services/tauri";
-import type { AccountEdit, AccountWorkspace, AccountsView, ExecutionContext, HomeSignIn, SignInBrowser, UsageWindow } from "./types";
+import type { AccountEdit, AccountExecutionHistoryEntry, AccountWorkspace, AccountsView, ExecutionContext, HomeSignIn, SignInBrowser, UsageWindow } from "./types";
 import "./controller.css";
 
 const workspaceName = (workspace: AccountWorkspace) =>
@@ -21,6 +21,14 @@ function homeSignInLabel(signIn?: HomeSignIn | null) {
     case "otherAuth": return "Non-ChatGPT authentication";
     default: return "Sign-in unverified";
   }
+}
+
+function accountHistory(view: AccountsView | null, account: AccountsView["accounts"][number]): AccountExecutionHistoryEntry[] {
+  const email = account.email?.toLowerCase();
+  return (view?.executionHistory ?? []).filter((entry) =>
+    entry.accountId === account.id
+      || (Boolean(account.profile) && entry.profileId === account.profile)
+      || (Boolean(email) && entry.email?.toLowerCase() === email));
 }
 
 type LocalEdit = Extract<AccountEdit, { action:
@@ -404,6 +412,26 @@ export function AccountsPage() {
                   {" · "}Refreshed {new Date(account.usage.checkedAt * 1000).toLocaleString()}</div>
               </> : <span className="settings-help">Usage is stale. Refresh for the latest reading.</span>}
             </div>}
+            {(() => {
+              const history = accountHistory(view, account);
+              return <details className="controller-account-card controller-account-history">
+                <summary>Controller execution history <span className="controller-account-count">{history.length}</span></summary>
+                {history.length ? <ol>
+                  {history.map((entry, index) => <li key={`${entry.runId}:${entry.usedAt ?? "legacy"}:${index}`}>
+                    <strong>{entry.projectName || "Unnamed project"}</strong>
+                    <div className="settings-help">
+                      {entry.legacy ? "Earlier run record · account identity unavailable" : entry.usedAt
+                        ? new Date(entry.usedAt * 1000).toLocaleString() : "Recorded time unavailable"}
+                    </div>
+                    <div className="settings-help">{entry.workspaceName || (entry.legacy ? "Workspace not recorded" : "Workspace name unavailable")}
+                      {entry.model && <> · {entry.model}</>}
+                      {entry.legacy && <> · Isolated profile evidence</>}
+                      {!entry.legacy && entry.switched && <> · Switched execution context</>}
+                    </div>
+                  </li>)}
+                </ol> : <p className="settings-help">No execution has been recorded for this account in the available controller history. Older shared-home runs may not identify which account was active, so an empty history cannot prove it was never used.</p>}
+              </details>;
+            })()}
             <label className="controller-consent">
               <span><input type="checkbox" checked={account.enabled} disabled={busy} onChange={(event) => saveLocal({
                 action: "accountEnabled", user: account.id, enabled: event.target.checked,

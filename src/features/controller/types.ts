@@ -72,6 +72,20 @@ export type AccountProfile = {
   preferredWorkspace: string | null;
   workspaces: AccountWorkspace[];
 };
+export type AccountExecutionHistoryEntry = {
+  usedAt: number | null;
+  accountId: string | null;
+  email: string | null;
+  profileId: string | null;
+  workspaceId: string | null;
+  workspaceName: string | null;
+  projectName: string;
+  runId: string;
+  threadId: string | null;
+  model: string | null;
+  switched: boolean;
+  legacy: boolean;
+};
 export type UsageWindow = { usedPercent: number; resetsAt?: number; windowDurationMins?: number };
 export type SignInBrowser = "default" | "edge" | "chrome" | "firefox" | "brave";
 export type HomeSignIn = {
@@ -89,6 +103,7 @@ export type AccountsView = {
   signInBrowsers?: SignInBrowser[];
   profileLoginPending: boolean;
   accounts: AccountProfile[];
+  executionHistory?: AccountExecutionHistoryEntry[];
   projects: Array<{ name: string; path: string; allowed: ExecutionContext[] | null }>;
   models: string[];
   usage: {

@@ -61,6 +61,7 @@ fn project_view(record: Option<RunRecord>) -> Value {
         record.remove("executionProfile");
         record.remove("usageWorkspacesChecked");
         record.remove("priorThreads");
+        record.remove("contextHistory");
         if let Some(path) = record.get("worktree").and_then(Value::as_str) {
             let path = crate::utils::normalize_windows_namespace_path(path);
             record.insert("worktree".into(), Value::String(path));

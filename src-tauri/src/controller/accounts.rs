@@ -16,7 +16,8 @@ use crate::shared::controller_core::{
     Launch, WorkspaceIdentity,
 };
 use crate::shared::controller_store::{
-    account_page_preferences_path, read_account_page_preferences, read_preferences, ControllerPreferences,
+    account_page_preferences_path, read_account_execution_history, read_account_page_preferences,
+    read_preferences, ControllerPreferences,
     ProjectContext, SignInBrowser,
 };
 use crate::state::AppState;
@@ -594,9 +595,15 @@ pub(crate) async fn controller_accounts(
         json!({"id":id,"label":label,"archived":page_prefs.archived_profiles.contains(id),
             "deleting":page_prefs.signed_out_for_deletion.contains(id),"signIn":sign_in})
     }).collect();
+    let execution_history = controller
+        .catalog_root
+        .as_deref()
+        .map(read_account_execution_history)
+        .unwrap_or_default();
     Ok(
         json!({"status":status,"supportsSavedSwitch":saved_switch,"membershipVerified":membership_verified,
         "accounts":accounts,"projects":projects,"models":model_ids,"usage":usage,
+        "executionHistory":execution_history,
         "executionProfile":prefs.execution_profile,"profiles":profiles,"sharedSignIn":home_sign_ins.get(&None),
         "signInBrowser":page_prefs.sign_in_browser,"signInBrowsers":super::profiles::sign_in_browsers(),
         "profileLoginPending":controller.profile_login.lock().await.is_some()}),
@@ -775,6 +782,8 @@ mod tests {
             login: id.into(),
             user: id.into(),
             workspace: workspace.into(),
+            workspace_name: workspace.into(),
+            email: None,
         };
         collect_observations(
             &mut observations,
