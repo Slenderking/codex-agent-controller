@@ -86,6 +86,9 @@ export function useThreadEventHandlers({
     approvalAllowlistRef,
   });
   const onRequestUserInput = useThreadUserInputEvents({ dispatch });
+  const onServerRequestResolved = useCallback((workspaceId: string, requestId: string | number) => {
+    dispatch({ type: "removeApproval", workspaceId, requestId });
+  }, [dispatch]);
   const {
     onHookStarted: handleHookStarted,
     onHookCompleted: handleHookCompleted,
@@ -197,6 +200,7 @@ export function useThreadEventHandlers({
   const onAppServerEvent = useCallback(
     (event: AppServerEvent) => {
       const method = getAppServerRawMethod(event) ?? "";
+      if (method === "mcpServer/elicitation/request") return;
       const inferredSource = method === "codex/stderr" ? "stderr" : "event";
       onDebug?.({
         id: `${Date.now()}-server-event`,
@@ -213,6 +217,7 @@ export function useThreadEventHandlers({
     () => ({
       onWorkspaceConnected,
       onApprovalRequest,
+      onServerRequestResolved,
       onRequestUserInput,
       onHookStarted,
       onHookCompleted,
@@ -246,6 +251,7 @@ export function useThreadEventHandlers({
     [
       onWorkspaceConnected,
       onApprovalRequest,
+      onServerRequestResolved,
       onRequestUserInput,
       onHookStarted,
       onHookCompleted,

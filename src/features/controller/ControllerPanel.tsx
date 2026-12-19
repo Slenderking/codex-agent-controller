@@ -139,8 +139,9 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <label className="controller-consent">
               <input type="checkbox" required />
               {adopt
-                ? "Authorize the original conversation and checkout using their existing Codex permissions. Existing edits and integrations are preserved."
-                : "Allow Codex and the verification command to modify the isolated worktree. Network tools and Git publication are disabled for the objective."}
+                ? "Authorize the original conversation and checkout."
+                : "Authorize the objective in an isolated worktree and run its verification command."}
+              {" "}Settings → Codex controls access. Full access allows commands outside the project without prompts.
             </label>
             <button type="submit" className="primary" disabled={!ready || busy}>{adopt ? "Queue and resume conversation" : "Start objective"}</button>
           </form>

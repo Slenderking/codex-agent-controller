@@ -41,6 +41,7 @@ export function useThreadApprovals({ dispatch, onDebug }: UseThreadApprovalsOpti
         request.workspace_id,
         request.request_id,
         decision,
+        request.method === "mcpServer/elicitation/request",
       );
       dispatch({
         type: "removeApproval",

@@ -23,6 +23,8 @@ export const SUPPORTED_APP_SERVER_METHODS = [
   "item/reasoning/textDelta",
   "item/started",
   "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
+  "serverRequest/resolved",
   "thread/archived",
   "thread/closed",
   "thread/name/updated",
@@ -104,6 +106,17 @@ export function getAppServerRequestId(event: AppServerEvent): string | number | 
 
 export function isApprovalRequestMethod(method: string): boolean {
   return method.endsWith("requestApproval");
+}
+
+export function isMcpToolApproval(params: Record<string, unknown>): boolean {
+  const meta = params._meta as Record<string, unknown> | undefined;
+  const schema = params.requestedSchema as Record<string, unknown> | undefined;
+  const properties = schema?.properties;
+  return params.mode === "form" && typeof params.serverName === "string" &&
+    typeof params.threadId === "string" && meta?.codex_approval_kind === "mcp_tool_call" &&
+    typeof meta.tool_name === "string" && meta.codex_requires_user_input !== true &&
+    schema?.type === "object" && !!properties && typeof properties === "object" &&
+    !Array.isArray(properties) && Object.keys(properties).length === 0;
 }
 
 export function isSkillsUpdateAvailableEvent(event: AppServerEvent): boolean {

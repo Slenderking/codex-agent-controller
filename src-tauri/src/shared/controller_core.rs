@@ -31,6 +31,7 @@ const WRITER_RECHECK_SECONDS: i64 = 15;
 
 #[derive(Clone)]
 pub(crate) struct Launch {
+    pub access_mode: String,
     pub bin: Option<String>,
     pub args: Option<String>,
     pub preferences: Option<PathBuf>,
@@ -39,6 +40,10 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
+    fn full_access(&self) -> bool {
+        self.access_mode == "full-access"
+    }
+
     async fn identity(
         &self,
         server: &WorkspaceSession,
@@ -93,8 +98,14 @@ impl Launch {
         entry: WorkspaceEntry,
         sink: E,
     ) -> Result<Arc<WorkspaceSession>, String> {
+        self.spawn_with_access(entry, sink, false).await
+    }
+
+    async fn spawn_with_access<E: EventSink>(
+        &self, entry: WorkspaceEntry, sink: E, full_access: bool,
+    ) -> Result<Arc<WorkspaceSession>, String> {
         let bin = self.bin.clone();
-        let args = Some(scoped_arguments(self)?);
+        let args = Some(launch_arguments(self, full_access)?);
         let home = Some(self.home()?);
         let version = env!("CARGO_PKG_VERSION").into();
         if self.auth_profile.is_some() {
@@ -275,6 +286,7 @@ enum Notice {
     },
     Activity(&'static str),
     Interaction,
+    ToolApproval,
     AccountChanged,
     Verification(u64, Result<CheckEvidence, String>),
     Recovery {
@@ -291,6 +303,7 @@ impl EventSink for ControllerEvents {
         let turn_id = turn.and_then(|turn| turn.get("id")).and_then(Value::as_str);
         let thread_id = message.pointer("/params/threadId").and_then(Value::as_str);
         let notice = match method {
+            Some("mcpServer/elicitation/request") if is_tool_approval(&message) => Notice::ToolApproval,
             Some(_) if message.get("id").is_some() => Notice::Interaction,
             Some("account/updated") => Notice::AccountChanged,
             Some("turn/started") => {
@@ -592,6 +605,7 @@ impl Controller {
             }
             RunCommand::QueueEnabled(enabled, launch) => {
                 self.save_queue(|queue| queue.enabled = enabled)?;
+                self.launch.access_mode.clone_from(&launch.access_mode);
                 if !enabled {
                     self.cancel_recovery();
                 }
@@ -1362,6 +1376,9 @@ impl Controller {
 
     async fn attach(&mut self) -> Result<(), AttachError> {
         let run = self.run().map_err(AttachError::Blocked)?.clone();
+        if self.launch.access_mode == "read-only" {
+            return Err(AttachError::Blocked("The controller is set to read only in Settings → Codex.".into()));
+        }
         if run.pending.as_deref() == Some("createWorktree") {
             let record = run.clone();
             tokio::task::spawn_blocking(move || controller_repo::create(&record))
@@ -1391,9 +1408,10 @@ impl Controller {
         };
         self.connection = self.connection.wrapping_add(1);
         let server = launch
-            .spawn(
+            .spawn_with_access(
                 entry,
                 ControllerEvents(self.events.clone(), self.connection),
+                launch.full_access(),
             )
             .await
             .map_err(AttachError::Retry)?;
@@ -1426,7 +1444,7 @@ impl Controller {
             self.wait_for_usage(usage.as_ref()).await.map_err(AttachError::Blocked)?;
             return Ok(());
         }
-        let mut params = thread_params(&run);
+        let mut params = thread_params(&run, launch.full_access());
         let config = rpc(
             &server,
             "config/read",
@@ -1445,14 +1463,16 @@ impl Controller {
                 "The selected Codex profile is configured for read-only access.".into(),
             ));
         }
-        let disabled_servers: serde_json::Map<String, Value> = config
-            .pointer("/config/mcp_servers")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flat_map(|servers| servers.keys())
-            .map(|name| (name.clone(), json!({"enabled": false})))
-            .collect();
-        params["config"] = json!({"mcp_servers": disabled_servers});
+        if !launch.full_access() {
+            let disabled_servers: serde_json::Map<String, Value> = config
+                .pointer("/config/mcp_servers")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|servers| servers.keys())
+                .map(|name| (name.clone(), json!({"enabled": false})))
+                .collect();
+            params["config"] = json!({"mcp_servers": disabled_servers});
+        }
         let current = launch.identity(&server, &home).await?;
         if current.owner != scope.owner {
             return Err(AttachError::ScopeChanged);
@@ -1509,11 +1529,11 @@ impl Controller {
             let resumed = rpc(&server, "thread/resume", params)
                 .await
                 .map_err(saved_thread_error)?;
-            assert_scope(&run.worktree, &resumed).map_err(AttachError::Blocked)?;
+            assert_execution_scope(&run.worktree, &resumed, launch.full_access()).map_err(AttachError::Blocked)?;
             confirm_model(&resumed, &model).map_err(AttachError::Blocked)?;
-            confirm_mcp_scope(&server, thread)
-                .await
-                .map_err(AttachError::Blocked)?;
+            if !launch.full_access() {
+                confirm_mcp_scope(&server, thread).await.map_err(AttachError::Blocked)?;
+            }
             if status != Some("complete") {
                 goal_status(&server, thread, "active", "user")
                     .await
@@ -1537,16 +1557,16 @@ impl Controller {
             let result = rpc(&server, "thread/start", params)
                 .await
                 .map_err(AttachError::Blocked)?;
-            assert_scope(&run.worktree, &result).map_err(AttachError::Blocked)?;
+            assert_execution_scope(&run.worktree, &result, launch.full_access()).map_err(AttachError::Blocked)?;
             confirm_model(&result, &model).map_err(AttachError::Blocked)?;
             let thread = result
                 .pointer("/thread/id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AttachError::Blocked("Codex did not return a thread ID.".into()))?
                 .to_owned();
-            confirm_mcp_scope(&server, &thread)
-                .await
-                .map_err(AttachError::Blocked)?;
+            if !launch.full_access() {
+                confirm_mcp_scope(&server, &thread).await.map_err(AttachError::Blocked)?;
+            }
             self.save(|run| {
                 run.thread_id = Some(thread.clone());
                 run.pending = Some("createGoal".into());
@@ -1821,12 +1841,16 @@ impl Controller {
             return Err(AttachError::WriterBusy);
         }
 
-        // The shared desktop session keeps its existing policy. A separate
-        // process must positively confirm the controller's repository sandbox.
+        // Full access is an explicit desktop preference for approved execution.
+        // Probe and discovery processes never receive this override.
         let mut params = json!({"threadId":thread,"excludeTurns":true});
+        if original.is_some() || launch.full_access() {
+            params.as_object_mut().unwrap().extend(thread_params(run, launch.full_access()).as_object().unwrap().clone());
+        } else if launch.access_mode == "current" {
+            params["approvalPolicy"] = json!("on-request");
+        }
         let desktop_config;
         let config = if let Some((_, config)) = original {
-            params.as_object_mut().unwrap().extend(thread_params(run).as_object().unwrap().clone());
             config
         } else {
             desktop_config = rpc(server, "config/read", json!({
@@ -1837,15 +1861,42 @@ impl Controller {
         let preferred = preferred_model(launch, &scope, false)?;
         let rejected = if switched { &[][..] } else { &run.rejected_models[..] };
         let model = apply_eligible_model(server, config, preferred.as_deref(), rejected, &mut params).await?;
-        let response = timeout(Duration::from_secs(120), server.send_request_for_workspace(&run.workspace_id,"thread/resume",params))
+        let response = timeout(Duration::from_secs(120), server.send_request_for_workspace(&run.workspace_id,"thread/resume",params.clone()))
             .await.map_err(|_| AttachError::Retry("The original conversation is still loading.".into()))?
             .map_err(AttachError::Retry)?;
-        let resumed = native_resume_result(response)?;
+        let mut resumed = native_resume_result(response)?;
         validate_adopted_thread(&run.repo, thread, &resumed).map_err(AttachError::Blocked)?;
         assert_cwd(&run.repo, &resumed["cwd"]).map_err(AttachError::Blocked)?;
         if let Some((source, _)) = original {
             assert_cwd(Path::new(source), &resumed["thread"]["path"]).map_err(|_| AttachError::ScopeChanged)?;
-            assert_scope(&run.repo, &resumed).map_err(AttachError::Blocked)?;
+        }
+        // Codex can return an already-loaded thread with the previous settings.
+        // Update the idle thread in place and verify before activating its goal.
+        if launch.full_access() && !matches_execution_settings(&params, &resumed) {
+            if resumed.pointer("/thread/status/type").and_then(Value::as_str) == Some("active") {
+                return Err(AttachError::WriterBusy);
+            }
+            if launch.identity(server, home).await?.owner != scope.owner {
+                return Err(AttachError::ScopeChanged);
+            }
+            check_project_context(launch, &scope, &run.repo)?;
+            let mut update = json!({"threadId":thread, "model":model, "approvalPolicy":"never",
+                "sandboxPolicy":{"type":"dangerFullAccess"}});
+            if let Some(effort) = params.pointer("/config/model_reasoning_effort") {
+                update["effort"] = effort.clone();
+            }
+            adopted_thread_request(server, "thread/settings/update", update).await?;
+            resumed = adopted_thread_request(server, "thread/resume", params.clone()).await?;
+            validate_adopted_thread(&run.repo, thread, &resumed).map_err(AttachError::Blocked)?;
+            if let Some((source, _)) = original {
+                assert_cwd(Path::new(source), &resumed["thread"]["path"]).map_err(|_| AttachError::ScopeChanged)?;
+            }
+            if !matches_execution_settings(&params, &resumed) {
+                return Err(AttachError::Blocked("Codex did not confirm the requested model, effort or access mode.".into()));
+            }
+        }
+        if original.is_some() || launch.full_access() {
+            assert_execution_scope(&run.repo, &resumed, launch.full_access()).map_err(AttachError::Blocked)?;
         }
         let actual_model = resumed["model"].as_str().ok_or_else(|| AttachError::Blocked("Codex did not report the resumed model.".into()))?;
         if actual_model != model {
@@ -2047,7 +2098,10 @@ impl Controller {
                     _ => self.wait_for_context("Waiting for the original authorized Codex profile and workspace.").await,
                 }
             }
-            Notice::Interaction => self.block("Execution blocked. Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
+            Notice::ToolApproval if self.borrowed_events.is_some() => {
+                self.save(|record| record.detail = "Waiting for a tool decision in the controller. The turn is still open.".into())?;
+            }
+            Notice::Interaction | Notice::ToolApproval => self.block("Execution blocked. Codex requested an approval or input. Review the thread and worktree before continuing.".into()).await,
             Notice::Verification(generation, evidence) if run.generation == generation => {
                 self.verification.take();
                 match evidence {
@@ -2237,6 +2291,17 @@ impl Controller {
         self.adopted_goal_attached = false;
         self.connection = self.connection.wrapping_add(1);
     }
+}
+
+fn is_tool_approval(message: &Value) -> bool {
+    let params = &message["params"];
+    let meta = &params["_meta"];
+    let schema = &params["requestedSchema"];
+    (message["id"].is_number() || message["id"].is_string())
+        && params["mode"] == "form" && params["serverName"].is_string() && params["threadId"].is_string()
+        && meta["codex_approval_kind"] == "mcp_tool_call" && meta["tool_name"].is_string()
+        && meta["codex_requires_user_input"] != true
+        && schema["type"] == "object" && schema["properties"].as_object().is_some_and(|fields| fields.is_empty())
 }
 
 enum AdoptedProfile {
@@ -2727,6 +2792,10 @@ async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &
 }
 
 pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
+    launch_arguments(launch, false)
+}
+
+fn launch_arguments(launch: &Launch, full_access: bool) -> Result<String, String> {
     let mut args = parse_codex_args(launch.args.as_deref())?;
     let standalone = crate::backend::app_server::standalone_app_server(launch.bin.as_deref());
     let safe_profile = |value: &str| {
@@ -2742,6 +2811,12 @@ pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
         }
         [flag, name] if (flag == "-p" || flag == "--profile") && safe_profile(name) => {}
         _ => return Err("Autonomous runs accept only a named profile in Codex arguments.".into()),
+    }
+    if launch.auth_profile.is_some() {
+        args.extend(["-c".into(), "cli_auth_credentials_store=\"keyring\"".into()]);
+    }
+    if full_access {
+        return Ok(shell_words::join(args));
     }
     for feature in ["apps", "plugins", "hooks"] {
         if standalone {
@@ -2766,9 +2841,6 @@ pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
         .into_iter()
         .map(str::to_owned),
     );
-    if launch.auth_profile.is_some() {
-        args.extend(["-c".into(), "cli_auth_credentials_store=\"keyring\"".into()]);
-    }
     Ok(shell_words::join(args))
 }
 
@@ -2786,7 +2858,7 @@ fn adopted_profile_arguments(
     {
         return Err(AttachError::ContextDisabled("Cannot confirm the original project's execution policy for another profile."));
     }
-    let base = scoped_arguments(launch).map_err(AttachError::Blocked)?;
+    let base = launch_arguments(launch, launch.full_access()).map_err(AttachError::Blocked)?;
     let mut args = parse_codex_args(Some(&base)).map_err(AttachError::Blocked)?;
     let index = source["sqlite_home"].as_str().map(Path::new).unwrap_or(shared);
     if !index.is_absolute() { return Err(AttachError::ScopeChanged); }
@@ -2803,14 +2875,14 @@ fn adopted_profile_arguments(
     Ok(shell_words::join(args))
 }
 
-fn thread_params(run: &RunRecord) -> Value {
+fn thread_params(run: &RunRecord, full_access: bool) -> Value {
     let cwd = crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy());
     json!({
         "cwd": cwd,
         "runtimeWorkspaceRoots": [cwd],
         "modelProvider": "openai",
-        "sandbox": "workspace-write",
-        "approvalPolicy": "on-request",
+        "sandbox": if full_access { "danger-full-access" } else { "workspace-write" },
+        "approvalPolicy": if full_access { "never" } else { "on-request" },
         "approvalsReviewer": "user",
     })
 }
@@ -2821,6 +2893,25 @@ fn assert_cwd(expected: &Path, value: &Value) -> Result<(), String> {
         .and_then(|value| Path::new(value).canonicalize().ok());
     if cwd.is_none() || cwd != expected.canonicalize().ok() {
         return Err("Codex resolved a different worktree.".into());
+    }
+    Ok(())
+}
+
+fn matches_execution_settings(params: &Value, result: &Value) -> bool {
+    result["approvalPolicy"] == "never" && result["sandbox"]["type"] == "dangerFullAccess"
+        && result["model"] == params["model"]
+        && params.pointer("/config/model_reasoning_effort").is_none_or(|effort| &result["reasoningEffort"] == effort)
+}
+
+fn assert_execution_scope(cwd: &Path, result: &Value, full_access: bool) -> Result<(), String> {
+    if !full_access {
+        return assert_scope(cwd, result);
+    }
+    assert_cwd(cwd, &result["cwd"])?;
+    if result["modelProvider"] != "openai" || result["approvalPolicy"] != "never"
+        || result["sandbox"]["type"] != "dangerFullAccess"
+    {
+        return Err("Codex did not confirm Full access for this project.".into());
     }
     Ok(())
 }
@@ -2967,6 +3058,7 @@ mod tests {
                 publish_queue,
                 store,
                 launch: Launch {
+                    access_mode: "current".into(),
                     bin: None,
                     args: None,
                     preferences: None,
@@ -3051,6 +3143,25 @@ mod tests {
         controller.notice(notice).await.unwrap();
         assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
         let approved_owner = controller.run().unwrap().owner.clone();
+        let params = thread_params(controller.run().unwrap(), true);
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "danger-full-access");
+        let mut full = controller.launch.clone();
+        full.access_mode = "full-access".into();
+        assert!(launch_arguments(&full, full.full_access()).unwrap().is_empty());
+        assert!(scoped_arguments(&full).unwrap().contains("--disable"));
+        let prompt = json!({"method":"mcpServer/elicitation/request","id":9,"params":{
+            "mode":"form","serverName":"Studio","threadId":original_id,
+            "requestedSchema":{"type":"object","properties":{}},
+            "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"run_script"}
+        }});
+        assert!(is_tool_approval(&prompt));
+        controller.notice(Notice::ToolApproval).await.unwrap();
+        assert_eq!(controller.run().unwrap().intent, RunIntent::Running);
+        assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
+        let mut challenge = prompt;
+        challenge["params"]["mode"] = json!("openai/userVerification");
+        assert!(!is_tool_approval(&challenge));
         rpc(&server, "fixture/exhaust", json!({})).await.unwrap();
         controller.refresh_usage_wait().await.unwrap();
         let checkpoint = controller.store.load().unwrap().unwrap();
@@ -3523,8 +3634,24 @@ mod tests {
     }
 
     #[test]
+    fn full_access_must_be_confirmed_and_cannot_pass_as_sandboxed() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let expected = json!({"model":"model", "config":{"model_reasoning_effort":"high"}});
+        let mut actual = json!({"modelProvider":"openai","model":"model","reasoningEffort":"medium",
+            "cwd":cwd,"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}});
+        assert!(assert_execution_scope(&cwd, &actual, true).is_ok());
+        assert!(assert_execution_scope(&cwd, &actual, false).is_err());
+        assert!(!matches_execution_settings(&expected, &actual));
+        actual["reasoningEffort"] = json!("high");
+        assert!(matches_execution_settings(&expected, &actual));
+        actual["approvalPolicy"] = json!("on-request");
+        assert!(assert_execution_scope(&cwd, &actual, true).is_err());
+    }
+
+    #[test]
     fn a_profile_argument_cannot_widen_run_permissions() {
         let launch = |args: &str| Launch {
+            access_mode: "current".into(),
             bin: None,
             args: Some(args.to_owned()),
             preferences: None,
