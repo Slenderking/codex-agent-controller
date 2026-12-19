@@ -1,6 +1,8 @@
 import { createInterface } from "node:readline";
 
 const adopt = process.argv.includes("--adopt-fixture");
+let account = "fixture-account";
+let exhausted = false;
 const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let goal = adopt ? null : "complete";
@@ -19,7 +21,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/read":
       respond(id, { thread: adopt ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
       break;
+    case "thread/loaded/list":
+      respond(id, { data: [], nextCursor: null });
+      break;
     case "thread/resume":
+      if (exhausted && account !== "business") throw new Error("Resume attempted in an exhausted workspace");
       if (!adopt || params.threadId !== originalThread || params.excludeTurns !== true || params.sandbox !== undefined) throw new Error("Incorrect native adoption");
       respond(id, { thread: original, cwd: original.cwd, model: "fixture-model", modelProvider: "openai" });
       break;
@@ -27,10 +33,25 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { account: { type: "chatgpt" } });
       break;
     case "accountSession/list":
-      respond(id, { activeSessionId: "fixture-login", sessions: [{ sessionId: "fixture-login", userId: "fixture-user", selectedWorkspaceAccountId: "fixture-account", workspaces: [{ accountId: "fixture-account", name: "Fixture" }] }] });
+      respond(id, { activeSessionId: "fixture-login", sessions: [{ sessionId: "fixture-login", userId: "fixture-user", selectedWorkspaceAccountId: account, workspaces: [
+        { accountId: "fixture-account", name: "Fixture", canAccessWithSession: true },
+        { accountId: "browser-required", name: "Reauthentication only", canAccessWithSession: false },
+        { accountId: "business", name: "Business", canAccessWithSession: true },
+      ] }] });
+      break;
+    case "accountSession/switch":
+      if (params.allowBrowserLogin !== false || params.sessionId !== "fixture-login" || params.accountId !== "business") throw new Error("Invalid workspace handoff");
+      account = params.accountId;
+      respond(id, {});
+      break;
+    case "fixture/exhaust":
+      exhausted = true;
+      respond(id, {});
       break;
     case "account/rateLimits/read":
-      respond(id, { accountId: "fixture-account", ordinaryUsageAllowed: true });
+      respond(id, { accountId: account, ordinaryUsageAllowed: !exhausted || account === "business",
+        rateLimits: { primary: { usedPercent: exhausted && account !== "business" ? 100 : 0, resetsAt: Math.floor(Date.now()/1000) + 600 } }
+      });
       break;
     case "config/read":
       respond(id, { config: { model: "fixture-model" } });

@@ -401,6 +401,7 @@ fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, _at: i64) {
         run.model = None;
         run.rejected_models.clear();
         run.owner = owner;
+        run.execution_owner = None;
     }
     run.turn_id = None;
     run.intent = RunIntent::Running;
@@ -1001,6 +1002,8 @@ impl Controller {
             evidence: None,
             pending: (!adopted).then(|| "createWorktree".into()),
             owner: job.context,
+            execution_owner: None,
+            usage_workspaces_checked: false,
             auth_profile: job.auth_profile,
         };
         self.store.save(&run)?;
@@ -1073,7 +1076,7 @@ impl Controller {
         }
         let at = now();
         let job = if let Some(waiting) = self.waiting_job() {
-            if waiting.next_retry_at.is_some_and(|retry| retry <= at) {
+            if waiting.workspace_check_due() || waiting.next_retry_at.is_some_and(|retry| retry <= at) {
                 return Ok(());
             }
             let next = self
@@ -1289,7 +1292,7 @@ impl Controller {
         let Ok(run) = self.run() else { return };
         if run.intent != RunIntent::Running
             || run.terminal()
-            || run.next_retry_at.is_some_and(|time| now() < time)
+            || (!run.workspace_check_due() && run.next_retry_at.is_some_and(|time| now() < time))
         {
             return;
         }
@@ -1571,26 +1574,106 @@ impl Controller {
         let mut launch = self.launch.clone();
         launch.auth_profile = None;
         let home = launch.home().map_err(AttachError::Blocked)?;
-        let scope = launch.identity(&server, &home).await?;
-        if run.owner.as_ref() != Some(&scope.owner) {
+        let initial = launch.identity(&server, &home).await?;
+        let list = rpc(&server, "accountSession/list", json!({"refreshWorkspaceMetadata":true}))
+            .await.map_err(AttachError::Retry)?;
+        let candidates = adopted_workspace_candidates(run, &launch, &home, &initial, &list)?;
+        let mut next_retry = None;
+        let mut last_error = None;
+        let mut selected = initial.workspace.clone();
+        let mut switch_failed = false;
+        for workspace in candidates {
+            if workspace != selected {
+                if let Err(error) = switch_idle_workspace(&server, &initial.login, thread, &workspace).await {
+                    let actual = launch.identity(&server, &home).await?;
+                    if actual.login != initial.login || actual.user != initial.user || actual.workspace != selected {
+                        return Err(AttachError::ScopeChanged);
+                    }
+                    if matches!(error, AttachError::WriterBusy) {
+                        switch_failed = true;
+                        last_error = Some(error);
+                        break;
+                    }
+                    // Codex can reject a reported membership due to a current policy or login requirement.
+                    switch_failed = true;
+                    last_error = Some(error);
+                    continue;
+                }
+                selected = workspace.clone();
+            }
+            let scope = launch.identity(&server, &home).await?;
+            if scope.login != initial.login || scope.user != initial.user || scope.workspace != workspace {
+                return Err(AttachError::ScopeChanged);
+            }
+            check_project_context(&launch, &scope, &run.repo)?;
+            let usage = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?;
+            if !usage.as_ref().is_some_and(usage_allowed) {
+                let retry = next_usage_check(usage.as_ref(), now());
+                next_retry = Some(next_retry.map_or(retry, |earliest: i64| earliest.min(retry)));
+                continue;
+            }
+            match self.resume_adopted_goal(run, &launch, &home, &server, thread, scope).await {
+                Ok(()) => return Ok(()),
+                Err(AttachError::ScopeChanged) => last_error = Some(AttachError::ScopeChanged),
+                Err(error) => return Err(error),
+            }
+        }
+        // Keep the starting context when no candidate could continue. Codex
+        // controls credential changes and verifies the restored workspace too.
+        let current = launch.identity(&server, &home).await?;
+        if current.login != initial.login || current.user != initial.user {
             return Err(AttachError::ScopeChanged);
         }
-        check_project_context(&launch, &scope, &run.repo)?;
-        let usage = scoped_usage(&server, &scope).await.map_err(AttachError::Retry)?;
-        if !usage.as_ref().is_some_and(usage_allowed) {
-            self.wait_for_usage(usage.as_ref()).await.map_err(AttachError::Blocked)?;
+        if current.workspace != initial.workspace {
+            switch_idle_workspace(&server, &initial.login, thread, &initial.workspace).await?;
+        }
+        if switch_failed {
+            let retry = now() + UNKNOWN_USAGE_RECHECK_SECONDS;
+            next_retry = Some(next_retry.map_or(retry, |earliest: i64| earliest.min(retry)));
+        }
+        if let Some(retry) = next_retry {
+            self.save(|record| {
+                record.phase = RunPhase::WaitingForUsage;
+                record.next_retry_at = Some(retry);
+                record.usage_workspaces_checked = true;
+                record.detail = if switch_failed {
+                    "Waiting to safely switch Codex workspaces and resume the original conversation."
+                } else {
+                    "Waiting for an eligible Codex workspace to regain usage for the original conversation."
+                }.into();
+            }).map_err(AttachError::Blocked)?;
+            self.disconnect().await;
             return Ok(());
         }
-        let info = rpc(&server, "thread/read", json!({"threadId": thread,"includeTurns":false}))
-            .await.map_err(saved_thread_error)?;
+        Err(last_error.unwrap_or(AttachError::ScopeChanged))
+    }
+
+    async fn resume_adopted_goal(
+        &mut self,
+        run: &RunRecord,
+        launch: &Launch,
+        home: &Path,
+        server: &Arc<WorkspaceSession>,
+        thread: &str,
+        scope: WorkspaceIdentity,
+    ) -> Result<(), AttachError> {
+        let switched = run.execution_owner() != Some(scope.owner.as_str());
+        let info = adopted_thread_request(server, "thread/read", json!({"threadId": thread,"includeTurns":false})).await?;
         validate_adopted_thread(&run.repo, thread, &info).map_err(AttachError::Blocked)?;
-        let earlier = rpc(&server, "thread/goal/get", json!({"threadId":thread}))
-            .await.map_err(saved_thread_error)?;
+        let earlier = adopted_thread_request(server, "thread/goal/get", json!({"threadId":thread})).await?;
         let objective = adopted_goal(run);
         let existing = &earlier["goal"];
         let same_goal = existing["objective"].as_str() == Some(objective.as_str());
         if !existing.is_null() && !same_goal && existing["status"] != "complete" {
             return Err(AttachError::Blocked("This conversation has a different unfinished native goal. Review it before assigning another objective.".into()));
+        }
+        if switched {
+            if !same_goal {
+                return Err(AttachError::ScopeChanged);
+            }
+            if existing["status"] == "active" {
+                return Err(AttachError::WriterBusy);
+            }
         }
         if info.pointer("/thread/status/type").and_then(Value::as_str) == Some("active")
             && !same_goal
@@ -1603,8 +1686,9 @@ impl Controller {
         let config = rpc(&server, "config/read", json!({
             "cwd":crate::utils::normalize_windows_namespace_path(&run.repo.to_string_lossy()), "includeLayers":false
         })).await.map_err(AttachError::Retry)?;
-        let preferred = preferred_model(&launch, &scope, false)?;
-        let model = apply_eligible_model(&server, &config, preferred.as_deref(), &run.rejected_models, &mut params).await?;
+        let preferred = preferred_model(launch, &scope, false)?;
+        let rejected = if switched { &[][..] } else { &run.rejected_models[..] };
+        let model = apply_eligible_model(server, &config, preferred.as_deref(), rejected, &mut params).await?;
         let response = timeout(Duration::from_secs(120), server.send_request_for_workspace(&run.workspace_id,"thread/resume",params))
             .await.map_err(|_| AttachError::Retry("The original conversation is still loading.".into()))?
             .map_err(AttachError::Retry)?;
@@ -1617,31 +1701,38 @@ impl Controller {
             let catalog = model_catalog(&server).await.map_err(AttachError::Retry)?;
             if !catalog["data"].as_array().is_some_and(|models| models.iter().any(|row| {
                 row["model"].as_str() == Some(actual_model) && row["hidden"].as_bool() != Some(true)
-                    && !run.rejected_models.iter().any(|name| name == actual_model)
+                    && !rejected.iter().any(|name| name == actual_model)
             })) {
                 return Err(AttachError::Blocked("The loaded conversation's model is unavailable in this workspace.".into()));
             }
         }
-        if launch.identity(&server, &home).await?.owner != scope.owner {
+        if launch.identity(server, home).await?.owner != scope.owner {
             return Err(AttachError::ScopeChanged);
         }
-        self.publish_usage_session.send_replace(Some(UsageSession {server:server.clone(),login:scope.login,workspace:scope.workspace}));
-        self.save(|record| {
-            record.model = Some(actual_model.into());
-            record.phase = RunPhase::Running;
-            record.turn_id = None;
-            record.next_retry_at = None;
-            record.detail = "Resumed the original Codex conversation. Activating its persistent goal.".into();
-        }).map_err(AttachError::Blocked)?;
         // The native goal is durable and compared by exact objective on restart. A lost
         // acknowledgement can be reconciled by reading it instead of creating another thread.
         let current = rpc(&server, "thread/goal/get", json!({"threadId":thread}))
             .await.map_err(saved_thread_error)?;
         let goal = &current["goal"];
         let same = goal["objective"].as_str() == Some(objective.as_str());
+        if switched && !same {
+            return Err(AttachError::ScopeChanged);
+        }
+        check_project_context(launch, &scope, &run.repo)?;
         if !same && !goal.is_null() && goal["status"] != "complete" {
             return Err(AttachError::Blocked("The conversation's native goal changed during adoption.".into()));
         }
+        self.publish_usage_session.send_replace(Some(UsageSession {server:server.clone(),login:scope.login,workspace:scope.workspace}));
+        self.save(|record| {
+            record.execution_owner = (record.owner.as_ref() != Some(&scope.owner)).then_some(scope.owner);
+            if switched { record.rejected_models.clear(); }
+            record.model = Some(actual_model.into());
+            record.phase = RunPhase::Running;
+            record.turn_id = None;
+            record.next_retry_at = None;
+            record.usage_workspaces_checked = false;
+            record.detail = "Resumed the original Codex conversation. Activating its persistent goal.".into();
+        }).map_err(AttachError::Blocked)?;
         if !same {
             let budget = (run.spec.token_budget != 0).then_some(run.spec.token_budget);
             let result = rpc(&server, "thread/goal/set", json!({
@@ -1675,7 +1766,7 @@ impl Controller {
             launch.auth_profile = run.auth_profile;
             let home = launch.home()?;
             let scope = launch.identity(&server, &home).await.map_err(AttachError::message)?;
-            if run.owner.as_ref() != Some(&scope.owner) {
+            if run.execution_owner() != Some(scope.owner.as_str()) {
                 self.wait_for_context("Waiting for the original authorized Codex workspace.").await;
                 return Ok(());
             }
@@ -1779,7 +1870,7 @@ impl Controller {
                 self.publish.send_replace(Some(status));
             }
             Notice::AccountChanged => {
-                let owner = run.owner.clone();
+                let owner = run.execution_owner().map(str::to_owned);
                 let mut launch = self.launch.clone();
                 launch.auth_profile = run.auth_profile;
                 let home = launch.home()?;
@@ -1889,7 +1980,7 @@ impl Controller {
             launch.auth_profile = run.auth_profile;
             if let Ok(home) = launch.home() {
                 if let Ok(scope) = launch.identity(server, &home).await {
-                    if run.owner.as_ref() == Some(&scope.owner) {
+                    if run.execution_owner() == Some(scope.owner.as_str()) {
                         scoped_usage(server, &scope).await.ok().flatten()
                     } else { None }
                 } else { None }
@@ -1903,7 +1994,12 @@ impl Controller {
         self.save(|run| {
             run.phase = RunPhase::WaitingForUsage;
             run.next_retry_at = Some(retry);
-            run.detail = "Waiting for confirmed usage capacity in the same Codex workspace.".into();
+            run.usage_workspaces_checked = false;
+            run.detail = if run.spec.existing_thread_id.is_some() {
+                "Checking authorized Codex workspaces for the original conversation."
+            } else {
+                "Waiting for confirmed usage capacity in the same Codex workspace."
+            }.into();
         })?;
         self.quiesce().await;
         Ok(())
@@ -2029,6 +2125,13 @@ fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<()
         return Err("Codex did not resolve the selected persistent OpenAI conversation.".into());
     }
     assert_cwd(repo, &thread["cwd"])
+}
+
+async fn adopted_thread_request(server: &WorkspaceSession, method: &str, params: Value) -> Result<Value, AttachError> {
+    let response = timeout(RPC_TIMEOUT, server.send_request(method, params)).await
+        .map_err(|_| AttachError::Retry(format!("{method} did not respond.")))?
+        .map_err(AttachError::Retry)?;
+    native_resume_result(response)
 }
 
 fn native_resume_result(response: Value) -> Result<Value, AttachError> {
@@ -2331,20 +2434,7 @@ async fn read_identity(
     } else {
         active
     };
-    let owner = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&json!([
-                owner_login,
-                session["userId"],
-                workspace,
-                home,
-                profile,
-                "openai"
-            ]))
-            .map_err(|error| AttachError::Blocked(error.to_string()))?
-        )
-    );
+    let owner = workspace_owner(owner_login, &session["userId"], workspace, home, profile);
     let user = user.unwrap_or(active);
     let workspace_name = session["workspaces"]
         .as_array()
@@ -2367,6 +2457,100 @@ async fn read_identity(
         user: user.into(),
         workspace: workspace.into(),
     })
+}
+
+fn workspace_owner(login: &str, user: &Value, workspace: &str, home: &Path, profile: Option<&str>) -> String {
+    format!("{:x}", Sha256::digest(json!([login, user, workspace, home, profile, "openai"]).to_string().as_bytes()))
+}
+
+pub(crate) fn workspace_eligible(workspace: &Value) -> bool {
+    workspace["canAccessWithSession"].as_bool() == Some(true)
+        && workspace["isDeactivated"].as_bool() != Some(true)
+}
+
+fn adopted_workspace_candidates(
+    run: &RunRecord,
+    launch: &Launch,
+    home: &Path,
+    active: &WorkspaceIdentity,
+    list: &Value,
+) -> Result<Vec<String>, AttachError> {
+    if list["activeSessionId"].as_str() != Some(active.login.as_str()) {
+        return Err(AttachError::ScopeChanged);
+    }
+    let row = list["sessions"].as_array().into_iter().flatten()
+        .find(|row| row["sessionId"].as_str() == Some(active.login.as_str())
+            && row["selectedWorkspaceAccountId"].as_str() == Some(active.workspace.as_str()))
+        .ok_or(AttachError::ScopeChanged)?;
+    let memberships = row["workspaces"].as_array().into_iter().flatten();
+    let same_login = run.execution_owner() == Some(active.owner.as_str())
+        || (row["userId"].as_str() == Some(active.user.as_str()) && memberships.clone()
+            .filter_map(|workspace| workspace["accountId"].as_str())
+            .any(|id| {
+                let owner = workspace_owner(&active.login, &row["userId"], id, home, launch.args.as_deref());
+                run.owner.as_deref() == Some(owner.as_str())
+                    || run.execution_owner() == Some(owner.as_str())
+            }));
+    if !same_login {
+        return Err(AttachError::ScopeChanged);
+    }
+    let preferences = launch.preferences.as_deref()
+        .map(super::controller_store::read_preferences).transpose().map_err(AttachError::Blocked)?;
+    let permitted = |id: &str| preferences.as_ref().is_none_or(|prefs|
+        prefs.check_access(&active.user, id, &run.repo).is_ok());
+    let mut candidates = Vec::new();
+    if permitted(&active.workspace) {
+        candidates.push(active.workspace.clone());
+    }
+    if row["userId"].as_str() == Some(active.user.as_str()) {
+        for workspace in memberships.filter(|workspace| workspace_eligible(workspace)) {
+            if let Some(id) = workspace["accountId"].as_str() {
+                if id != active.workspace && permitted(id) && !candidates.iter().any(|candidate| candidate == id) {
+                    candidates.push(id.into());
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(AttachError::ContextDisabled("No workspace for this Codex login is enabled for the project."));
+    }
+    Ok(candidates)
+}
+
+pub(crate) async fn switch_verified_workspace(server: &WorkspaceSession, login: &str, workspace: &str) -> Result<(), String> {
+    let result = timeout(Duration::from_secs(30), server.request_result("accountSession/switch", json!({
+        "sessionId": login, "accountId": workspace, "allowBrowserLogin": false
+    }))).await.map_err(|_| "Codex workspace switching did not respond.")??;
+    if result["authUrl"].is_string() {
+        return Err("Codex requires browser sign-in for this session.".into());
+    }
+    let after = rpc(server, "accountSession/list", json!({})).await?;
+    if after["activeSessionId"].as_str() != Some(login)
+        || !after["sessions"].as_array().into_iter().flatten().any(|session|
+            session["sessionId"].as_str() == Some(login)
+                && session["selectedWorkspaceAccountId"].as_str() == Some(workspace))
+    {
+        return Err("Codex did not confirm the requested session and workspace.".into());
+    }
+    Ok(())
+}
+
+async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &str, workspace: &str) -> Result<(), AttachError> {
+    let loaded = rpc(server, "thread/loaded/list", json!({"limit":100})).await.map_err(AttachError::Retry)?;
+    let threads = loaded["data"].as_array().filter(|_| loaded["nextCursor"].is_null())
+        .ok_or_else(|| AttachError::Retry("Could not verify that the Codex session is idle.".into()))?;
+    for id in threads {
+        let info = rpc(server, "thread/read", json!({"threadId":id,"includeTurns":false})).await.map_err(AttachError::Retry)?;
+        if !matches!(info.pointer("/thread/status/type").and_then(Value::as_str), Some("idle" | "notLoaded" | "systemError")) {
+            return Err(AttachError::WriterBusy);
+        }
+    }
+    match adopted_thread_request(server, "thread/goal/get", json!({"threadId":thread})).await {
+        Ok(value) if value["goal"]["status"] == "active" => return Err(AttachError::WriterBusy),
+        Ok(_) | Err(AttachError::ScopeChanged) => {}
+        Err(error) => return Err(error),
+    }
+    switch_verified_workspace(server, login, workspace).await.map_err(AttachError::Retry)
 }
 
 pub(crate) fn scoped_arguments(launch: &Launch) -> Result<String, String> {
@@ -2661,6 +2845,22 @@ mod tests {
         }).await.unwrap();
         controller.notice(notice).await.unwrap();
         assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
+        let approved_owner = controller.run().unwrap().owner.clone();
+        rpc(&server, "fixture/exhaust", json!({})).await.unwrap();
+        controller.refresh_usage_wait().await.unwrap();
+        let checkpoint = controller.store.load().unwrap().unwrap();
+        assert!(checkpoint.workspace_check_due());
+        assert!(checkpoint.next_retry_at.unwrap() > now());
+        controller.tick().await;
+        let switched = controller.run().unwrap();
+        assert_eq!(switched.phase, RunPhase::Running);
+        assert_eq!(switched.thread_id.as_deref(), Some(original_id));
+        assert_eq!(switched.owner, approved_owner);
+        assert!(switched.execution_owner.is_some());
+        assert_eq!(controller.queue.items[0].context, approved_owner);
+        assert_eq!(controller.publish_usage_session.borrow().as_ref().unwrap().workspace, "business");
+        assert_eq!(controller.store.load().unwrap().unwrap().execution_owner, switched.execution_owner);
+        assert_eq!(switched.spec, spec);
         controller.apply(RunCommand::Quit).await.unwrap();
         assert_eq!(controller.store.load().unwrap().unwrap().intent, RunIntent::Running);
         assert!(matches!(server.child.lock().await.try_wait(), Ok(None)));

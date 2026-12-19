@@ -57,6 +57,8 @@ fn project_view(record: Option<RunRecord>) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
     if let Some(record) = value.as_object_mut() {
         record.remove("owner");
+        record.remove("executionOwner");
+        record.remove("usageWorkspacesChecked");
         record.remove("priorThreads");
         if let Some(path) = record.get("worktree").and_then(Value::as_str) {
             let path = crate::utils::normalize_windows_namespace_path(path);

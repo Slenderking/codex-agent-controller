@@ -12,7 +12,8 @@ use super::{
 };
 use crate::backend::app_server::WorkspaceSession;
 use crate::shared::controller_core::{
-    model_catalog, queue_identity, rpc, scoped_usage, Launch, WorkspaceIdentity,
+    model_catalog, queue_identity, rpc, scoped_usage, switch_verified_workspace, workspace_eligible as eligible,
+    Launch, WorkspaceIdentity,
 };
 use crate::shared::controller_store::{
     account_page_preferences_path, read_account_page_preferences, read_preferences, ControllerPreferences,
@@ -638,11 +639,6 @@ async fn observe_profile(
     Some(ProfileObservation { launch, sign_in, verified: observed })
 }
 
-fn eligible(workspace: &Value) -> bool {
-    workspace["canAccessWithSession"].as_bool() == Some(true)
-        && workspace["isDeactivated"].as_bool() != Some(true)
-}
-
 fn remember_sessions(prefs: &mut ControllerPreferences, live: &Value, active_user: &str) {
     let supports_saved = live["supportsChatgptAccountSwitching"].as_bool() == Some(true);
     for session in sessions(live) {
@@ -707,7 +703,7 @@ pub(super) async fn switch_scope(
             .as_str()
             .ok_or("Codex did not report the saved account's selected workspace.")?;
         if selected != account_id {
-            switch_verified(server, session_id, selected).await?;
+            switch_verified_workspace(server, session_id, selected).await?;
             let refreshed = listed_sessions(server).await?;
             if !sessions(&refreshed).any(|session| {
                 session["sessionId"].as_str() == Some(session_id)
@@ -719,35 +715,7 @@ pub(super) async fn switch_scope(
             }
         }
     }
-    switch_verified(server, session_id, account_id).await
-}
-
-async fn switch_verified(
-    server: &WorkspaceSession,
-    session_id: &str,
-    account_id: &str,
-) -> Result<(), String> {
-    let response = rpc(
-        server,
-        "accountSession/switch",
-        json!({
-            "sessionId":session_id,"accountId":account_id,"allowBrowserLogin":false
-        }),
-    )
-    .await?;
-    if response["authUrl"].is_string() {
-        return Err("Codex requires browser sign-in for this session.".into());
-    }
-    let after = rpc(server, "accountSession/list", json!({})).await?;
-    if after["activeSessionId"].as_str() != Some(session_id)
-        || !sessions(&after).any(|row| {
-            row["sessionId"].as_str() == Some(session_id)
-                && row["selectedWorkspaceAccountId"].as_str() == Some(account_id)
-        })
-    {
-        return Err("Codex did not confirm the requested session and workspace.".into());
-    }
-    Ok(())
+    switch_verified_workspace(server, session_id, account_id).await
 }
 
 #[cfg(test)]
