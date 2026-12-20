@@ -245,7 +245,7 @@ pub(crate) struct RunSpec {
     pub objective: String,
     pub criteria: String,
     pub verification_command: Vec<String>,
-    pub token_budget: u32,
+    pub token_budget: u64,
     /// Explicitly adopt a native conversation in its original checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_thread_id: Option<String>,
@@ -264,9 +264,9 @@ impl RunSpec {
         if let Some(thread) = &self.existing_thread_id {
             uuid::Uuid::parse_str(thread).map_err(|_| "Enter a valid native Codex conversation ID.")?;
         }
-        if !(1_000..=5_000_000).contains(&self.token_budget)
+        if !(1_000..=1_000_000_000_000).contains(&self.token_budget)
             && !(self.existing_thread_id.is_some() && self.token_budget == 0) {
-            return Err("Choose a budget between 1,000 and 5,000,000 tokens.".into());
+            return Err("Choose a budget between 1,000 and 1,000,000,000,000 tokens.".into());
         }
         if self.verification_command.is_empty()
             || self.verification_command.len() > 64
@@ -677,6 +677,31 @@ mod tests {
         assert!(spec
             .goal()
             .contains(r#"["node.exe","scripts/check file.mjs"]"#));
+    }
+
+    #[test]
+    fn large_goal_budgets_are_validated_and_round_trip_without_truncation() {
+        let mut spec = RunSpec {
+            objective: "Finish the goal".into(),
+            criteria: "The test succeeds".into(),
+            verification_command: vec!["check".into()],
+            token_budget: 1_000,
+            existing_thread_id: None,
+        };
+        for budget in [1_000, 5_000_000, 10_000_000_000, 1_000_000_000_000] {
+            spec.token_budget = budget;
+            assert!(spec.validate().is_ok());
+            let json = serde_json::to_string(&spec).unwrap();
+            assert_eq!(serde_json::from_str::<RunSpec>(&json).unwrap(), spec);
+            assert_eq!(serde_json::to_value(&spec).unwrap()["tokenBudget"].as_u64(), Some(budget));
+        }
+        for budget in [0, 999, 1_000_000_000_001] {
+            spec.token_budget = budget;
+            assert!(spec.validate().is_err());
+        }
+        spec.existing_thread_id = Some(uuid::Uuid::new_v4().to_string());
+        spec.token_budget = 0;
+        assert!(spec.validate().is_ok());
     }
 
     #[test]
