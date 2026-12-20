@@ -471,7 +471,7 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
                 );
             }
         }
-        if !exact_adopted_thread && run.tokens_used >= u64::from(run.spec.token_budget) {
+        if !exact_adopted_thread && run.tokens_used >= run.spec.token_budget {
             return Err("The saved run has used its token budget.".into());
         }
     }
@@ -1590,7 +1590,7 @@ impl Controller {
                         .into(),
                 ));
             }
-            let remaining = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
+            let remaining = run.spec.token_budget.saturating_sub(run.tokens_used);
             if remaining == 0 {
                 return Err(AttachError::Blocked(
                     "The saved run has used its token budget.".into(),
@@ -2269,7 +2269,7 @@ impl Controller {
             return Ok(());
         }
         let exit = evidence.exit_code;
-        let budget = u64::from(run.spec.token_budget).saturating_sub(run.tokens_used);
+        let budget = run.spec.token_budget.saturating_sub(run.tokens_used);
         let adopted = run.spec.existing_thread_id.is_some();
         let same_failure = run.evidence.as_ref().is_some_and(|previous| {
             previous.exit_code == evidence.exit_code && previous.fingerprint == evidence.fingerprint
