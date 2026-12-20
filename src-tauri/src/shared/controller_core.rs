@@ -1681,7 +1681,7 @@ impl Controller {
             Ok(AdoptedProfile::Attached) => return Ok(()),
             Ok(AdoptedProfile::Wait(at)) => Some(at),
             Ok(AdoptedProfile::Selected(_)) => return Err(AttachError::ScopeChanged),
-            Err(error @ (AttachError::ContextDisabled(_) | AttachError::AuthenticationRequired | AttachError::ScopeChanged)) => {
+            Err(error) if can_continue_adopted_profile_failover(&error) => {
                 unavailable = error;
                 None
             }
@@ -1723,7 +1723,12 @@ impl Controller {
                         Ok(AdoptedProfile::Selected(selected)) => {
                             match self.attach_private_writer(run, &other, entry, selected, source, &config).await {
                                 Ok(()) => return Ok(()),
-                                Err(AttachError::ScopeChanged | AttachError::AuthenticationRequired | AttachError::ContextDisabled(_)) => self.disconnect().await,
+                                Err(error) if can_continue_adopted_profile_failover(&error) => {
+                                    if matches!(&error, AttachError::WriterBusy) {
+                                        unavailable = error;
+                                    }
+                                    self.disconnect().await;
+                                }
                                 Err(error) => return Err(error),
                             }
                         }
@@ -2426,6 +2431,16 @@ impl AttachError {
             Self::AuthenticationRequired => "Sign in to the authorized Codex workspace.".into(),
         }
     }
+}
+
+fn can_continue_adopted_profile_failover(error: &AttachError) -> bool {
+    matches!(
+        error,
+        AttachError::ContextDisabled(_)
+            | AttachError::AuthenticationRequired
+            | AttachError::ScopeChanged
+            | AttachError::WriterBusy
+    )
 }
 
 fn repair_goal(run: &RunRecord, exit: i64) -> String {
@@ -3157,6 +3172,16 @@ mod tests {
         assert_eq!(next_usage_check(Some(&report(100, 100)), at), at + 10000);
         assert_eq!(next_usage_check(Some(&report(100, 100)), at + 10001), at + 10001 + UNKNOWN_USAGE_RECHECK_SECONDS);
         assert!(matches!(native_resume_result(json!({"error":{"code":-32600,"message":"thread x already has an active writer"}})), Err(AttachError::WriterBusy)));
+    }
+
+    #[test]
+    fn active_writer_conflict_allows_authorized_profile_failover() {
+        assert!(can_continue_adopted_profile_failover(&AttachError::WriterBusy));
+        assert!(can_continue_adopted_profile_failover(&AttachError::ScopeChanged));
+        assert!(can_continue_adopted_profile_failover(&AttachError::AuthenticationRequired));
+        assert!(can_continue_adopted_profile_failover(&AttachError::ContextDisabled("disabled")));
+        assert!(!can_continue_adopted_profile_failover(&AttachError::Blocked("unsafe".into())));
+        assert!(!can_continue_adopted_profile_failover(&AttachError::Retry("offline".into())));
     }
 
     #[test]
