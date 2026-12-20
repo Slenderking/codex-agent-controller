@@ -687,7 +687,7 @@ mod tests {
         let store = RunStore::open(root.clone()).unwrap();
         let profile = uuid::Uuid::new_v4();
         let run_id = uuid::Uuid::new_v4().to_string();
-        let thread_id = "original-eggventure-thread".to_string();
+        let thread_id = uuid::Uuid::new_v4().to_string();
         let run = RunRecord {
             version: 1,
             id: run_id.clone(),
@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(history[0].email.as_deref(), Some("eggventure@example.invalid"));
         assert_eq!(history[0].workspace_name.as_deref(), Some("Business"));
         assert_eq!(history[0].project_name, "Eggventure");
-        assert_eq!(history[0].thread_id.as_deref(), Some("original-eggventure-thread"));
+        assert_eq!(history[0].thread_id.as_deref(), Some(thread_id.as_str()));
         assert!(history[0].switched);
         fs::remove_dir_all(root).unwrap();
     }
