@@ -2110,12 +2110,26 @@ impl Controller {
                 self.block("The native goal reached this project's token budget.".into())
                     .await
             }
+            Some("paused") => self.recover_paused_goal(&run).await,
             _ => {
                 self.block("The native goal paused, blocked or exhausted its run budget.".into())
                     .await
             }
         }
         Ok(())
+    }
+
+    async fn recover_paused_goal(&mut self, run: &RunRecord) {
+        // The native goal may become paused before turn/completed delivers its
+        // structured quota error. Keep controller intent authoritative and
+        // reconnect through the normal attach path. Adopted threads check all
+        // approved profiles/workspaces there and retain the original thread ID.
+        let detail = if run.spec.existing_thread_id.is_some() {
+            "Codex paused the original conversation. Rechecking authorized accounts and workspaces before resuming the same thread."
+        } else {
+            "Codex paused the goal. Reconnecting to the saved thread before continuing."
+        };
+        self.retry(detail.into()).await;
     }
 
     async fn notice(&mut self, notice: Notice) -> Result<(), String> {
@@ -3727,6 +3741,104 @@ mod tests {
             rx.try_recv().unwrap(),
             (7, Notice::TurnEnded { quota: true, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn observed_paused_goal_keeps_controller_running_and_schedules_same_thread_recovery() {
+        // A usage-limited turn can leave the native goal paused before the
+        // quota notification is observed. This must not become a controller
+        // pause, or account/workspace failover will never run.
+        let root = std::env::temp_dir().join(format!(
+            "controller-paused-goal-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = root.join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let entry = WorkspaceEntry {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            path: repo.to_string_lossy().into_owned(),
+            kind: WorkspaceKind::Main,
+            parent_id: None,
+            settings: Default::default(),
+            worktree: None,
+        };
+        let (mut controller, _) = fixture_controller(root.clone());
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/fixtures/controller-app-server.mjs");
+        let args = shell_words::join([
+            script.to_string_lossy().into_owned(),
+            "--adopt-fixture".into(),
+        ]);
+        let server = spawn_workspace_session(
+            entry,
+            Some("node".into()),
+            Some(args),
+            None,
+            "fixture".into(),
+            ControllerEvents(controller.events.clone(), 0),
+        ).await.unwrap();
+        let thread_id = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
+        rpc(&server, "thread/goal/set", json!({
+            "threadId": thread_id,
+            "objective": "Continue the project",
+            "status": "paused"
+        })).await.unwrap();
+        let home = controller.launch.home().unwrap();
+        let scope = match controller.launch.identity(&server, &home).await {
+            Ok(scope) => scope,
+            Err(_) => panic!("the fixture app-server should report its active identity"),
+        };
+        let run = RunRecord {
+            version: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: "fixture".into(),
+            repo: repo.clone(),
+            worktree: repo,
+            base: String::new(),
+            spec: RunSpec {
+                objective: "Continue the project".into(),
+                criteria: "Finish its remaining work".into(),
+                verification_command: vec!["check".into()],
+                token_budget: 0,
+                existing_thread_id: Some(thread_id.into()),
+            },
+            intent: RunIntent::Running,
+            phase: RunPhase::Running,
+            generation: 1,
+            thread_id: Some(thread_id.into()),
+            prior_threads: Vec::new(),
+            turn_id: None,
+            model: Some("fixture-model".into()),
+            rejected_models: Vec::new(),
+            tokens_used: 0,
+            tokens_before_thread: 0,
+            next_retry_at: None,
+            retries: 0,
+            repairs: 0,
+            detail: "Running".into(),
+            evidence: None,
+            pending: None,
+            owner: Some(scope.owner.clone()),
+            execution_owner: Some(scope.owner),
+            execution_profile: None,
+            usage_workspaces_checked: false,
+            auth_profile: None,
+            context_history: Vec::new(),
+        };
+        controller.store.save(&run).unwrap();
+        controller.run = Some(run.clone());
+        controller.server = Some(server);
+        controller.adopted_goal_attached = true;
+        controller.observe().await.unwrap();
+        let recovered = controller.store.load().unwrap().unwrap();
+        assert_eq!(recovered.intent, RunIntent::Running);
+        assert_eq!(recovered.phase, RunPhase::Reconnecting);
+        assert_eq!(recovered.thread_id.as_deref(), Some(thread_id));
+        assert!(recovered.next_retry_at.is_some_and(|at| at > now()));
+        assert!(recovered.detail.contains("authorized accounts and workspaces"));
+        drop(controller);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

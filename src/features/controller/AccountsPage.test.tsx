@@ -156,6 +156,29 @@ it("lists three accounts and activates a Business workspace from another profile
   await waitFor(() => expect(within(third).getByRole<HTMLButtonElement>("button", { name: "Switch to Business" }).disabled).toBe(false));
 });
 
+it("shows the most recent Controller account use and its full per-account history", async () => {
+  const view: AccountsView = {
+    status: "Signed in", supportsSavedSwitch: true, membershipVerified: true, models: [],
+    executionProfile: null, profileLoginPending: false, usage: null, projects: [], profiles: [],
+    accounts: [{ id: "used-account", email: "used@example.invalid", active: false, enabled: true,
+      sessionId: "saved-session", preferredWorkspace: null, workspaces: [{ id: "business-id",
+        name: "Meme testing's Workspace", kind: "workspace", enabled: true, access: true, model: null, active: false }] }],
+    executionHistory: [{ usedAt: 1_800_000_000, accountId: "used-account", email: "used@example.invalid",
+      profileId: null, workspaceId: "business-id", workspaceName: "business-id", projectName: "Eggventure",
+      runId: "run-1", threadId: "thread-1", model: "gpt-6.3-astra", switched: true, legacy: false }],
+  };
+  vi.mocked(getControllerAccounts).mockResolvedValue(view);
+  render(<AccountsPage />);
+
+  const account = await screen.findByRole("region", { name: "used@example.invalid" });
+  expect(within(account).getByText(/Last used .*Eggventure · Meme testing's Workspace/)).toBeTruthy();
+  const history = within(account).getByText(/Controller execution history/);
+  expect(history.textContent).toContain("1");
+  fireEvent.click(history);
+  expect(await within(account).findByText("Eggventure")).toBeTruthy();
+  expect(within(account).getByText(/Meme testing's Workspace · gpt-6.3-astra · Switched execution context/)).toBeTruthy();
+});
+
 it("names the shared home when an isolated profile is selected and counts each account once", async () => {
   const account = { id: "shared", email: "shared@example.invalid", active: true, enabled: true,
     sessionId: "session", profile: "duplicate", inSharedHome: true, inIsolatedHome: true,
