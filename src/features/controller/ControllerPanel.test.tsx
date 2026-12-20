@@ -16,6 +16,7 @@ vi.mock("@services/tauri", () => ({
 vi.mock("@services/events", () => ({ subscribeControllerRun: () => () => {} }));
 
 const workspace = { id: "fixture", connected: true } as WorkspaceInfo;
+const otherWorkspace = { ...workspace, id: "other-project" };
 const run: ControllerRun = {
   id: "run", workspaceId: workspace.id, threadId: "thread", worktree: "C:/isolated/checkout",
   spec: { objective: "Fix the check", criteria: "The test passes", verificationCommand: ["node", "check.cjs"], tokenBudget: 50000 },
@@ -80,5 +81,37 @@ describe("ControllerPanel", () => {
     await waitFor(() => expect(stop.disabled).toBe(false));
     fireEvent.click(stop);
     expect(controlObjective).toHaveBeenCalledWith("stop");
+  });
+
+  it("shows a blank form in another project after the previous objective stops", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue({ ...run, intent: "stopped", phase: "stopped" });
+    render(<ControllerPanel workspace={otherWorkspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    expect(screen.queryByText(run.spec.objective)).toBeNull();
+    expect(screen.queryByText(run.worktree)).toBeNull();
+    expect((screen.getByLabelText("Objective") as HTMLTextAreaElement).value).toBe("");
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Fix the programmer" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "The new check passes" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\nverify.cjs" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(start);
+    expect(startObjective).toHaveBeenCalledWith(otherWorkspace.id, {
+      objective: "Fix the programmer", criteria: "The new check passes",
+      verificationCommand: ["node", "verify.cjs"], tokenBudget: 50000,
+    });
+  });
+
+  it("lets a different project draft a goal without controlling the active objective", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(run);
+    render(<ControllerPanel workspace={otherWorkspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    expect(await screen.findByText(/Another project has an unfinished objective/)).toBeTruthy();
+    expect(screen.queryByText(run.spec.objective)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(screen.getByLabelText("Objective")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

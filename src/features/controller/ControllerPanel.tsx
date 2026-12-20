@@ -25,7 +25,7 @@ const phaseLabels: Record<RunPhase, string> = {
 };
 
 export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
-  const [run, setRun] = useState<ControllerRun | null>(null);
+  const [currentRun, setCurrentRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [adopt, setAdopt] = useState(false);
@@ -39,12 +39,12 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
     const unsubscribe = subscribeControllerRun((next) => {
       receivedEvent = true;
       setReady(true);
-      setRun(next);
+      setCurrentRun(next);
     });
     void getControllerRun().then((next) => {
       if (active && !receivedEvent) {
         setReady(true);
-        setRun(next);
+        setCurrentRun(next);
       }
     }).catch((failure) => {
       if (active) setError(String(failure));
@@ -54,8 +54,13 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
 
   useEffect(() => setEnvironment(null), [workspace.id]);
 
-  const live = run?.intent === "running";
-  const terminal = !run || run.phase === "completed" || run.phase === "stopped";
+  const run = currentRun?.workspaceId === workspace.id ? currentRun : null;
+  const live = currentRun?.intent === "running";
+  const currentRunFinished = !currentRun || currentRun.phase === "completed" || currentRun.phase === "stopped";
+  const terminal = !run || currentRunFinished;
+  const otherRun = !run && !currentRunFinished ? currentRun : null;
+  const newObjectiveUnavailable = otherRun != null && otherRun.phase !== "blocked";
+  const submitDisabled = !ready || busy || (adopt ? live : newObjectiveUnavailable);
   const session = environment?.accounts?.sessions.find(
     (candidate) => candidate.sessionId === environment.accounts?.activeSessionId,
   );
@@ -77,6 +82,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   };
   const start = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submitDisabled) return;
     const values = new FormData(event.currentTarget);
     const command = String(values.get("command") ?? "").split(/\r?\n/);
     while (command.length > 1 && command[command.length - 1] === "") command.pop();
@@ -99,6 +105,12 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
         {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
       </summary>
       <div className="controller-panel-body">
+        {otherRun && (
+          <div role="status">
+            Another project has an unfinished objective. Open that project to manage it.
+            {newObjectiveUnavailable && " Finish or stop it before starting a new objective here."}
+          </div>
+        )}
         {run && (
           <div className="controller-status" aria-live="polite">
             <strong>{run.spec.objective}</strong>
@@ -122,7 +134,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
           </div>
         )}
         {(terminal || !live) && (
-          <button type="button" className="ghost" disabled={busy || !ready} onClick={() => setAdopt(value => !value)}>
+          <button type="button" className="ghost" disabled={busy || !ready || (live && !adopt)} onClick={() => setAdopt(value => !value)}>
             {adopt ? "Cancel conversation adoption" : "Adopt existing conversation"}
           </button>
         )}
@@ -143,7 +155,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
                 : "Authorize the objective in an isolated worktree and run its verification command."}
               {" "}Settings → Codex controls access. Full access allows commands outside the project without prompts.
             </label>
-            <button type="submit" className="primary" disabled={!ready || busy}>{adopt ? "Queue and resume conversation" : "Start objective"}</button>
+            <button type="submit" className="primary" disabled={submitDisabled}>{adopt ? "Queue and resume conversation" : "Start objective"}</button>
           </form>
         )}
         <div className="controller-environment">
