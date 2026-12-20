@@ -246,7 +246,7 @@ pub(crate) async fn controller_recover_groups(
     workspace_id: String,
     projects: Vec<String>,
     verification_command: Vec<String>,
-    token_budget: u32,
+    token_budget: u64,
     controller: State<'_, ControllerState>,
     state: State<'_, AppState>,
 ) -> Result<Vec<GroupOutcome>, String> {
