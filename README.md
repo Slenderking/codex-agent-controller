@@ -21,6 +21,8 @@ The [implementation plan](docs/implementation-plan.md) describes the acceptance 
 3. Enter a verification executable on the first line and each argument on its own line. For a Node project, for example, use the local executable and the path to its test script. Use checks that can run with existing dependencies inside the isolated worktree.
 4. Grant worktree access and select **Start objective**. The panel shows progress, the separate worktree path and the verification exit code. Use **Pause**, **Resume** or **Stop** to manage the run.
 
+In the objective form, choose a preferred model and reasoning effort from the connected workspace's catalog, or leave either at its workspace/configured default. The choices and fallback behavior are saved with the objective. An eligible fallback may use the approved workspace's model or a supported reasoning effort; select **Pause if selection is unavailable** to require your explicit selection and resume when it becomes available. The status shows the last confirmed model and reasoning effort (when reported). Model choices do not change provider usage or project execution permissions.
+
 The controller keeps checkpoints in the current user's local application data. It creates `.codex-agent-worktrees` alongside the selected repository so the Windows sandbox can traverse the path when running project tools. Restarting after a crash reconciles the saved thread and permissions before any new work. A normal app exit pauses the run. The controller keeps source changes in the worktree for review and uses a repository-only execution policy. The interactive Codex views use the original profile and its authorized integrations.
 
 ## Optional Windows restart
