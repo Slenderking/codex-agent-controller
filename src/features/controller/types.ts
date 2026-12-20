@@ -2,11 +2,25 @@ export type RunPhase =
   | "preparing" | "running" | "waitingForUsage" | "waitingForAuthentication" | "reconnecting" | "verifying"
   | "paused" | "stopped" | "completed" | "blocked";
 
+export type ObjectiveModelSettings = {
+  model?: string;
+  reasoningEffort?: string;
+  fallback: "eligibleAlternative" | "requireSelection";
+};
+
+export type ObjectiveModelOption = {
+  model: string;
+  displayName: string;
+  reasoningEfforts: string[];
+  defaultReasoningEffort: string | null;
+};
+
 export type RunSpec = {
   objective: string;
   criteria: string;
   verificationCommand: string[];
   tokenBudget: number;
+  modelSettings?: ObjectiveModelSettings;
   existingThreadId?: string;
 };
 
@@ -20,6 +34,7 @@ export type ControllerRun = {
   detail: string;
   threadId: string | null;
   model?: string;
+  reasoningEffort?: string;
   nextRetryAt: number | null;
   tokensUsed: number;
   pending?: string;
@@ -27,6 +42,7 @@ export type ControllerRun = {
 };
 
 export type ControllerEnvironment = {
+  executionProfile?: boolean;
   accounts: {
     activeSessionId: string | null;
     sessions: Array<{
@@ -44,6 +60,7 @@ export type ControllerEnvironment = {
     }> | null;
   } | null;
   installedPlugins: string[] | null;
+  models?: ObjectiveModelOption[] | null;
 };
 
 export type ExecutionContext = { user: string; workspace: string };

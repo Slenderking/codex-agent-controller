@@ -498,6 +498,7 @@ async fn analysis_turns(
             &config,
             preferred.as_deref(),
             &[],
+            None,
             &mut thread_params,
         )
         .await

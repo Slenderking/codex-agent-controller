@@ -91,6 +91,9 @@ const appServerHub = createEventHub<AppServerEvent>("app-server-event");
 const controllerHub = createEventHub<ControllerRun | null>("controller-run");
 const projectQueueHub = createEventHub<ProjectQueue>("controller-queue");
 const profileLoginHub = createEventHub<string | null>("controller-profile-login");
+const controllerContextHub = createEventHub<void>("controller-context-changed");
+
+export const subscribeControllerContext = controllerContextHub.subscribe;
 
 export function subscribeControllerProfileLogin(listener: Listener<string | null>) {
   return profileLoginHub.subscribe(listener);

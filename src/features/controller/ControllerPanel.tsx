@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { subscribeControllerRun } from "@services/events";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { subscribeAppServerEvents, subscribeControllerContext, subscribeControllerProfileLogin, subscribeControllerRun } from "@services/events";
 import {
   controlObjective,
   getControllerEnvironment,
@@ -8,7 +8,7 @@ import {
   switchControllerWorkspace,
 } from "@services/tauri";
 import type { WorkspaceInfo } from "@/types";
-import type { ControllerEnvironment, ControllerRun, RunPhase } from "./types";
+import type { ControllerEnvironment, ControllerRun, ObjectiveModelOption, ObjectiveModelSettings, RunPhase } from "./types";
 import "./controller.css";
 
 const phaseLabels: Record<RunPhase, string> = {
@@ -24,14 +24,55 @@ const phaseLabels: Record<RunPhase, string> = {
   blocked: "Needs attention",
 };
 
+const effortLabel = (effort: string) => effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
+
+function ObjectiveModelFields({ models }: { models: ObjectiveModelOption[] }) {
+  const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
+  const selected = models.find((option) => option.model === model);
+  const efforts = model ? selected?.reasoningEfforts ?? []
+    : Array.from(new Set(models.flatMap((option) => option.reasoningEfforts)));
+  return <>
+    <label>Preferred model
+      <select name="objectiveModel" value={model} onChange={(event) => {
+        const next = event.target.value;
+        setModel(next);
+        if (next && !models.find((option) => option.model === next)?.reasoningEfforts.includes(effort)) setEffort("");
+      }}>
+        <option value="">Use workspace preference</option>
+        {model && !selected && <option value={model}>{model} (unavailable)</option>}
+        {models.map((option) => <option key={option.model} value={option.model}>
+          {option.displayName === option.model ? option.model : `${option.displayName} · ${option.model}`}
+        </option>)}
+      </select>
+    </label>
+    {!models.length && <div className="settings-help">Connect the project and refresh account and usage to load models.</div>}
+    <label>Reasoning effort
+      <select name="objectiveEffort" value={effort} onChange={(event) => setEffort(event.target.value)}>
+        <option value="">Use configured/model default</option>
+        {effort && !efforts.includes(effort) && <option value={effort}>{effortLabel(effort)} (unavailable)</option>}
+        {efforts.map((value) => <option key={value} value={value}>{effortLabel(value)}</option>)}
+      </select>
+    </label>
+    <label>Model fallback
+      <select name="modelFallback" disabled={!model && !effort} defaultValue="eligibleAlternative">
+        <option value="eligibleAlternative">Use an eligible alternative</option>
+        <option value="requireSelection">Pause if selection is unavailable</option>
+      </select>
+    </label>
+  </>;
+}
+
 export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   const [currentRun, setCurrentRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [adopt, setAdopt] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
   const workspaceId = useRef(workspace.id);
+  const environmentRequest = useRef(0);
   workspaceId.current = workspace.id;
   useEffect(() => {
     let active = true;
@@ -52,12 +93,11 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
     return () => { active = false; unsubscribe(); };
   }, []);
 
-  useEffect(() => setEnvironment(null), [workspace.id]);
-
   const run = currentRun?.workspaceId === workspace.id ? currentRun : null;
   const live = currentRun?.intent === "running";
   const currentRunFinished = !currentRun || currentRun.phase === "completed" || currentRun.phase === "stopped";
   const terminal = !run || currentRunFinished;
+  const newObjective = terminal && !adopt;
   const otherRun = !run && !currentRunFinished ? currentRun : null;
   const newObjectiveUnavailable = otherRun != null && otherRun.phase !== "blocked";
   const submitDisabled = !ready || busy || (adopt ? live : newObjectiveUnavailable);
@@ -75,23 +115,46 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
       setBusy(false);
     }
   };
-  const refreshEnvironment = async () => {
+  const refreshEnvironment = useCallback(async () => {
     const id = workspace.id;
-    const current = await getControllerEnvironment(id);
-    if (workspaceId.current === id) setEnvironment(current);
-  };
+    const request = ++environmentRequest.current;
+    setEnvironment(null);
+    const current = await getControllerEnvironment(id, newObjective);
+    if (workspaceId.current === id && environmentRequest.current === request) setEnvironment(current ?? null);
+  }, [workspace.id, newObjective]);
+  useEffect(() => {
+    environmentRequest.current++;
+    setEnvironment(null);
+    if (!expanded || !ready || (!workspace.connected && !newObjective)) return;
+    const reload = () => { void refreshEnvironment().catch(() => {}); };
+    reload();
+    const stopContext = subscribeControllerContext(reload);
+    const stopLogin = subscribeControllerProfileLogin(reload);
+    const stopEvents = subscribeAppServerEvents(({ message }) => {
+      if (message.method === "account/updated" || message.method === "account/login/completed") reload();
+    });
+    return () => { stopContext(); stopLogin(); stopEvents(); };
+  }, [workspace.connected, expanded, ready, newObjective, refreshEnvironment]);
   const start = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (submitDisabled) return;
     const values = new FormData(event.currentTarget);
     const command = String(values.get("command") ?? "").split(/\r?\n/);
     while (command.length > 1 && command[command.length - 1] === "") command.pop();
+    const preferredModel = String(values.get("objectiveModel") ?? "");
+    const reasoningEffort = String(values.get("objectiveEffort") ?? "");
+    const fallback = values.get("modelFallback") === "requireSelection" ? "requireSelection" : "eligibleAlternative";
+    const modelSettings: ObjectiveModelSettings | undefined = preferredModel || reasoningEffort || fallback === "requireSelection"
+      ? { ...(preferredModel ? { model: preferredModel } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}), fallback }
+      : undefined;
     void execute(async () => {
       await startObjective(workspace.id, {
         objective: String(values.get("objective") ?? ""),
         criteria: String(values.get("criteria") ?? ""),
         verificationCommand: command,
         tokenBudget: adopt && !String(values.get("budget") ?? "").trim() ? 0 : Number(values.get("budget")),
+        ...(modelSettings ? { modelSettings } : {}),
         ...(adopt ? { existingThreadId: String(values.get("threadId") ?? "").trim() } : {}),
       });
       setAdopt(false);
@@ -99,7 +162,8 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   };
 
   return (
-    <details className="controller-panel" open={run != null && !terminal ? true : undefined}>
+    <details className="controller-panel" open={run != null && !terminal ? true : undefined}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         <span>Autonomous objective</span>
         {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
@@ -116,7 +180,10 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <strong>{run.spec.objective}</strong>
             <div>{run.detail}</div>
             <div className="controller-path">{run.worktree}</div>
-            {run.model && <div>Model · {run.model}</div>}
+            {run.model && <div>Model · {run.model}{run.reasoningEffort && ` · ${effortLabel(run.reasoningEffort)} reasoning`}</div>}
+            {run.spec.modelSettings && <div>Requested · {run.spec.modelSettings.model ?? "Workspace preference"}
+              {run.spec.modelSettings.reasoningEffort && ` · ${effortLabel(run.spec.modelSettings.reasoningEffort)} reasoning`}
+              {" · "}{run.spec.modelSettings.fallback === "requireSelection" ? "Pause if unavailable" : "Eligible fallback allowed"}</div>}
             <div>{run.tokensUsed.toLocaleString()}{run.spec.tokenBudget > 0 ? ` of ${run.spec.tokenBudget.toLocaleString()}` : ""} tokens used</div>
             {run.spec.existingThreadId && <div className="controller-path">Original conversation · {run.spec.existingThreadId}</div>}
             {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleString()}</div>}
@@ -139,7 +206,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
           </button>
         )}
         {(terminal || (adopt && !live)) && (
-          <form key={adopt ? "existing" : "new"} className="controller-form" onSubmit={start}>
+          <form key={`${workspace.id}:${adopt ? "existing" : "new"}`} className="controller-form" onSubmit={start}>
             {adopt && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID" required /></label>}
 
             <label>Objective<textarea name="objective" rows={2} maxLength={2400} required /></label>
@@ -147,9 +214,14 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <label>Verification command
               <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
             </label>
-            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={5000000} required={!adopt} /></label>
+            {session && <div className="settings-help">
+              {session.email ?? "ChatGPT"} · {session.workspaces.find((item) =>
+                item.accountId === session.selectedWorkspaceAccountId)?.name || "Selected workspace"}
+            </div>}
+            <ObjectiveModelFields models={environment?.models ?? []} />
+            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={1_000_000_000_000} required={!adopt} /></label>
             <label className="controller-consent">
-              <input type="checkbox" required />
+              <input type="checkbox" required key={session ? JSON.stringify([session.sessionId, session.selectedWorkspaceAccountId]) : "pending"} />
               {adopt
                 ? "Authorize the original conversation and checkout."
                 : "Authorize the objective in an isolated worktree and run its verification command."}
@@ -159,7 +231,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
           </form>
         )}
         <div className="controller-environment">
-          <button className="ghost" disabled={busy || !workspace.connected} onClick={() => void execute(refreshEnvironment)}>
+          <button className="ghost" disabled={busy || (!workspace.connected && !newObjective)} onClick={() => void execute(refreshEnvironment)}>
             Refresh Codex account and usage
           </button>
           {environment && (
@@ -177,8 +249,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
                     onChange={(event) => {
                       const destination = event.target.value;
                       if (destination) void execute(async () => {
-                        await switchControllerWorkspace(workspace.id, session.sessionId, destination);
-                        await refreshEnvironment();
+                        await switchControllerWorkspace(environment.executionProfile ? null : workspace.id, session.sessionId, destination);
                       });
                     }}
                   >

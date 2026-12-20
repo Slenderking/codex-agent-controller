@@ -266,7 +266,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               <label>Verification command for selected projects
                 <textarea name="batchVerify" rows={3} required placeholder={"Executable on the first line\nOne argument per line"} />
               </label>
-              <label>Token budget per goal <input name="batchBudget" type="number" defaultValue={50000} min={1000} max={5000000} required /></label>
+              <label>Token budget per goal <input name="batchBudget" type="number" defaultValue={50000} min={1000} max={1_000_000_000_000} required /></label>
               <label className="controller-consent"><input type="checkbox" required />
                 Allow Codex to analyze related history and run these projects sequentially with the sandboxed verification command.
               </label>
@@ -368,7 +368,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
           </label>
           <label>Acceptance criteria <textarea name="criteria" rows={3} maxLength={1100} required /></label>
           <label>Verification command <textarea name="verification" rows={3} required placeholder={"Executable on the first line\nOne argument per line"} /></label>
-          <label>Token budget <input name="budget" type="number" defaultValue={50000} min={1000} max={5000000} required /></label>
+          <label>Token budget <input name="budget" type="number" defaultValue={50000} min={1000} max={1_000_000_000_000} required /></label>
           <label className="controller-consent"><input type="checkbox" required />
             Approve this project, context and sandboxed verification command for the current Codex workspace.
           </label>

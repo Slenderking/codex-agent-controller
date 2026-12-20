@@ -239,13 +239,53 @@ pub(crate) enum RunPhase {
     Blocked,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ModelFallback {
+    #[default]
+    EligibleAlternative,
+    RequireSelection,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObjectiveModelSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub fallback: ModelFallback,
+}
+
+impl ObjectiveModelSettings {
+    pub(crate) fn require_selection(&self) -> bool {
+        self.fallback == ModelFallback::RequireSelection
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.model.iter().chain(self.reasoning_effort.iter()).any(|name| {
+            name.trim().is_empty() || name.trim() != name.as_str() || name.len() > 128 ||
+                name.chars().any(char::is_control)
+        }) {
+            return Err("Choose a valid model and reasoning effort.".into());
+        }
+        if self.require_selection() && self.model.is_none() && self.reasoning_effort.is_none() {
+            return Err("Select a model or reasoning effort before requiring that selection.".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunSpec {
     pub objective: String,
     pub criteria: String,
     pub verification_command: Vec<String>,
-    pub token_budget: u32,
+    pub token_budget: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_settings: Option<ObjectiveModelSettings>,
     /// Explicitly adopt a native conversation in its original checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_thread_id: Option<String>,
@@ -264,9 +304,12 @@ impl RunSpec {
         if let Some(thread) = &self.existing_thread_id {
             uuid::Uuid::parse_str(thread).map_err(|_| "Enter a valid native Codex conversation ID.")?;
         }
-        if !(1_000..=5_000_000).contains(&self.token_budget)
+        if !(1_000..=1_000_000_000_000).contains(&self.token_budget)
             && !(self.existing_thread_id.is_some() && self.token_budget == 0) {
-            return Err("Choose a budget between 1,000 and 5,000,000 tokens.".into());
+            return Err("Choose a budget between 1,000 and 1,000,000,000,000 tokens.".into());
+        }
+        if let Some(settings) = &self.model_settings {
+            settings.validate()?;
         }
         if self.verification_command.is_empty()
             || self.verification_command.len() > 64
@@ -363,6 +406,8 @@ pub(crate) struct RunRecord {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_models: Vec<String>,
     pub tokens_used: u64,
@@ -671,12 +716,65 @@ mod tests {
             criteria: "The test succeeds".into(),
             verification_command: vec!["node.exe".into(), "scripts/check file.mjs".into()],
             token_budget: 5000,
+            model_settings: None,
             existing_thread_id: None,
         };
         assert!(spec.validate().is_ok());
         assert!(spec
             .goal()
             .contains(r#"["node.exe","scripts/check file.mjs"]"#));
+    }
+
+    #[test]
+    fn large_goal_budgets_are_validated_and_round_trip_without_truncation() {
+        let mut spec = RunSpec {
+            objective: "Finish the goal".into(),
+            criteria: "The test succeeds".into(),
+            verification_command: vec!["check".into()],
+            token_budget: 1_000,
+            model_settings: None,
+            existing_thread_id: None,
+        };
+        for budget in [1_000, 5_000_000, 10_000_000_000, 1_000_000_000_000] {
+            spec.token_budget = budget;
+            assert!(spec.validate().is_ok());
+            let json = serde_json::to_string(&spec).unwrap();
+            assert_eq!(serde_json::from_str::<RunSpec>(&json).unwrap(), spec);
+            assert_eq!(serde_json::to_value(&spec).unwrap()["tokenBudget"].as_u64(), Some(budget));
+        }
+        for budget in [0, 999, 1_000_000_000_001] {
+            spec.token_budget = budget;
+            assert!(spec.validate().is_err());
+        }
+        spec.existing_thread_id = Some(uuid::Uuid::new_v4().to_string());
+        spec.token_budget = 0;
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn objective_model_settings_are_backward_compatible_and_persisted() {
+        let legacy = serde_json::json!({
+            "objective": "Fix the check", "criteria": "Tests pass",
+            "verificationCommand": ["check"], "tokenBudget": 50000,
+        });
+        let mut spec: RunSpec = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(spec.model_settings, None);
+        assert!(spec.validate().is_ok());
+        spec.model_settings = Some(ObjectiveModelSettings {
+            model: Some("example-model".into()),
+            reasoning_effort: Some("xhigh".into()),
+            fallback: ModelFallback::RequireSelection,
+        });
+        let stored = serde_json::to_value(&spec).unwrap();
+        assert_eq!(serde_json::from_value::<RunSpec>(stored.clone()).unwrap(), spec);
+        assert_eq!(stored["modelSettings"]["reasoningEffort"], "xhigh");
+        assert_eq!(stored["modelSettings"]["fallback"], "requireSelection");
+        assert!(spec.validate().is_ok());
+        spec.model_settings = Some(ObjectiveModelSettings {
+            fallback: ModelFallback::RequireSelection,
+            ..Default::default()
+        });
+        assert!(spec.validate().is_err());
     }
 
     #[test]
@@ -700,6 +798,7 @@ mod tests {
                 criteria: "Finish the roadmap".into(),
                 verification_command: vec!["check".into()],
                 token_budget: 0,
+                model_settings: None,
                 existing_thread_id: Some(thread_id.clone()),
             },
             intent: RunIntent::Running,
@@ -709,6 +808,7 @@ mod tests {
             prior_threads: Vec::new(),
             turn_id: None,
             model: Some("gpt-6.3-astra".into()),
+            reasoning_effort: None,
             rejected_models: Vec::new(),
             tokens_used: 1500,
             tokens_before_thread: 0,

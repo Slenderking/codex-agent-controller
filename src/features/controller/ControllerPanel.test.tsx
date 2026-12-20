@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { controlObjective, getControllerRun, startObjective } from "@services/tauri";
+import { controlObjective, getControllerEnvironment, getControllerRun, startObjective } from "@services/tauri";
 import type { WorkspaceInfo } from "@/types";
 import type { ControllerRun } from "./types";
 import { ControllerPanel } from "./ControllerPanel";
@@ -13,7 +13,16 @@ vi.mock("@services/tauri", () => ({
   startObjective: vi.fn(),
   switchControllerWorkspace: vi.fn(),
 }));
-vi.mock("@services/events", () => ({ subscribeControllerRun: () => () => {} }));
+const events = vi.hoisted(() => ({ changed: () => {} }));
+vi.mock("@services/events", () => ({
+  subscribeControllerRun: () => () => {},
+  subscribeControllerProfileLogin: () => () => {},
+  subscribeAppServerEvents: () => () => {},
+  subscribeControllerContext: (callback: () => void) => {
+    events.changed = callback;
+    return () => {};
+  },
+}));
 
 const workspace = { id: "fixture", connected: true } as WorkspaceInfo;
 const otherWorkspace = { ...workspace, id: "other-project" };
@@ -28,6 +37,9 @@ describe("ControllerPanel", () => {
   afterEach(cleanup);
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getControllerEnvironment).mockResolvedValue({
+      accounts: null, usage: null, installedPlugins: null, models: [],
+    });
   });
 
   it("submits the selected repository and executable argument array", async () => {
@@ -49,6 +61,93 @@ describe("ControllerPanel", () => {
       verificationCommand: ["node", "check file.cjs"],
       tokenBudget: 50000,
     });
+  });
+
+  it("submits a trillion-token objective budget as an exact number", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(startObjective).mockResolvedValue(undefined);
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Finish the goal" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Tests pass" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    const budget = screen.getByLabelText("Token budget") as HTMLInputElement;
+    expect(budget.max).toBe("1000000000000");
+    fireEvent.change(budget, { target: { value: "1000000000000" } });
+    expect(budget.validity.valid).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(startObjective).toHaveBeenCalledWith(workspace.id, {
+      objective: "Finish the goal",
+      criteria: "Tests pass",
+      verificationCommand: ["node", "check.cjs"],
+      tokenBudget: 1_000_000_000_000,
+    }));
+  });
+
+  it("selects explicit model and supported reasoning effort for this objective", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(startObjective).mockResolvedValue(undefined);
+    vi.mocked(getControllerEnvironment).mockResolvedValue({
+      accounts: null, usage: null, installedPlugins: null,
+      models: [
+        { model: "fixture-model", displayName: "fixture-model", reasoningEfforts: ["medium", "high", "xhigh"], defaultReasoningEffort: "medium" },
+        { model: "other-model", displayName: "other-model", reasoningEfforts: ["low"], defaultReasoningEffort: "low" },
+      ],
+    });
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    await screen.findByRole("option", { name: "fixture-model" });
+    fireEvent.change(screen.getByLabelText("Preferred model"), { target: { value: "fixture-model" } });
+    expect(screen.queryByRole("option", { name: "Low" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "xhigh" } });
+    fireEvent.change(screen.getByLabelText("Model fallback"), { target: { value: "requireSelection" } });
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Finish the goal" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Tests pass" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(startObjective).toHaveBeenCalledWith(workspace.id, {
+      objective: "Finish the goal", criteria: "Tests pass", verificationCommand: ["node", "check.cjs"],
+      tokenBudget: 50000, modelSettings: { model: "fixture-model", reasoningEffort: "xhigh", fallback: "requireSelection" },
+    }));
+  });
+
+  it("reloads the execution catalog on account changes and uses the project session for adoption", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    const catalog = (model: string) => ({
+      accounts: null, usage: null, installedPlugins: null,
+      models: [{ model, displayName: model, reasoningEfforts: ["low"], defaultReasoningEffort: "low" }],
+    });
+    vi.mocked(getControllerEnvironment).mockResolvedValueOnce(catalog("private"))
+      .mockResolvedValueOnce(catalog("changed")).mockResolvedValue(catalog("original"));
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    await screen.findByRole("option", { name: "private" });
+    expect(getControllerEnvironment).toHaveBeenLastCalledWith(workspace.id, true);
+    act(() => events.changed());
+    await screen.findByRole("option", { name: "changed" });
+    expect(screen.queryByRole("option", { name: "private" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Adopt existing conversation" }));
+    await screen.findByRole("option", { name: "original" });
+    expect(getControllerEnvironment).toHaveBeenLastCalledWith(workspace.id, false);
+    fireEvent.change(screen.getByLabelText("Preferred model"), { target: { value: "original" } });
+    fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "low" } });
+    fireEvent.change(screen.getByLabelText("Token budget (optional)"), { target: { value: "1000000000000" } });
+    fireEvent.change(screen.getByLabelText("Native conversation ID"), { target: { value: "5cf834db-d7fa-4976-aea5-563bc85fdcec" } });
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Finish" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Verify" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Queue and resume conversation" }));
+    expect(startObjective).toHaveBeenCalledWith(workspace.id, expect.objectContaining({
+      tokenBudget: 1_000_000_000_000, existingThreadId: "5cf834db-d7fa-4976-aea5-563bc85fdcec",
+      modelSettings: { model: "original", reasoningEffort: "low", fallback: "eligibleAlternative" },
+    }));
   });
 
   it("adopts the explicit original thread using an unlimited goal when budget is blank", async () => {

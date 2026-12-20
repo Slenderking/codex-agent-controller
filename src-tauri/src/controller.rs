@@ -10,7 +10,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::EventSink;
 use crate::shared::controller_core::{
-    queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
+    model_catalog, queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
 };
 use crate::shared::controller_store::{
     read_preferences, replace, ProjectContext, RunIntent, RunRecord, RunSpec,
@@ -246,7 +246,7 @@ pub(crate) async fn controller_recover_groups(
     workspace_id: String,
     projects: Vec<String>,
     verification_command: Vec<String>,
-    token_budget: u32,
+    token_budget: u64,
     controller: State<'_, ControllerState>,
     state: State<'_, AppState>,
 ) -> Result<Vec<GroupOutcome>, String> {
@@ -315,7 +315,7 @@ pub(crate) async fn controller_recover_groups(
         let name = group.name.clone();
         let result = async {
             let spec = RunSpec { objective: format!("Recover {name}"), criteria: "Codex will reconstruct the acceptance criteria.".into(),
-                verification_command: verification_command.clone(), token_budget, existing_thread_id: None };
+                verification_command: verification_command.clone(), token_budget, model_settings: None, existing_thread_id: None };
             spec.validate()?;
             if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
             let mut public = HashSet::new();
@@ -1011,6 +1011,7 @@ pub(crate) async fn controller_control(
 #[tauri::command]
 pub(crate) async fn controller_environment(
     workspace_id: String,
+    new_objective: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
     let cwd = state
@@ -1020,31 +1021,77 @@ pub(crate) async fn controller_environment(
         .get(&workspace_id)
         .map(|entry| entry.path.clone())
         .ok_or("Select a repository first.")?;
-    let server = state
-        .sessions
-        .lock()
-        .await
-        .get(&workspace_id)
-        .cloned()
-        .ok_or("Connect the repository to Codex first.")?;
-    let (accounts, rate_limits, plugins) = tokio::join!(
+    // Match controller_start. An adopted thread belongs to the project session,
+    // while a new worktree runs under the selected execution profile.
+    let owned = new_objective == Some(true);
+    let launch = if owned {
+        execution_launch(&state).await?
+    } else {
+        launch(&state).await
+    };
+    let server = if owned {
+        account_server(&state, &launch).await?
+    } else {
+        state.sessions.lock().await.get(&workspace_id).cloned()
+            .ok_or("Connect the repository to Codex first.")?
+    };
+    let before = queue_owner(&server, &launch).await;
+    let (accounts, rate_limits, plugins, models) = tokio::join!(
         rpc(
             &server,
             "accountSession/list",
             json!({ "refreshWorkspaceMetadata": true }),
         ),
         rpc(&server, "account/rateLimits/read", Value::Null),
-        rpc(&server, "plugin/installed", json!({ "cwds": [cwd] }))
+        async {
+            if launch.auth_profile.is_some() { return None; }
+            rpc(&server, "plugin/installed", json!({ "cwds": [cwd] })).await.ok()
+        },
+        model_catalog(&server),
     );
+    let after = queue_owner(&server, &launch).await;
+    if owned {
+        server.close_owned().await;
+    }
+    if before? != after? {
+        return Err("The authorized workspace changed. Refresh account and usage.".into());
+    }
     Ok(json!({
+        "executionProfile": launch.auth_profile.is_some(),
         "accounts": accounts.as_ref().ok().map(account_session_view),
         "usage": rate_limits.ok().map(|usage| json!({
             "ordinaryUsageAllowed": usage["ordinaryUsageAllowed"],
             "rateLimits": usage["rateLimits"],
             "rateLimitsByLimitId": usage["rateLimitsByLimitId"]
         })),
-        "installedPlugins": plugins.ok().map(|plugins| plugin_names(&plugins)),
+        "installedPlugins": plugins.map(|plugins| plugin_names(&plugins)),
+        "models": models.ok().map(|catalog| objective_models(&catalog)),
     }))
+}
+
+fn objective_models(catalog: &Value) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    catalog["data"].as_array().into_iter().flatten().filter_map(|row| {
+        let model = row["model"].as_str().filter(|model| !model.is_empty())?;
+        if row["hidden"].as_bool() == Some(true)
+            || row["inputModalities"].as_array().is_some_and(|modes| !modes.iter().any(|mode| mode == "text"))
+            || !seen.insert(model.to_owned())
+        {
+            return None;
+        }
+        let mut efforts: Vec<_> = row["supportedReasoningEfforts"].as_array().into_iter().flatten()
+            .filter_map(|effort| effort["reasoningEffort"].as_str().filter(|value| !value.is_empty())).collect();
+        let default = row["defaultReasoningEffort"].as_str().filter(|value| !value.is_empty());
+        if let Some(default) = default {
+            if !efforts.contains(&default) { efforts.push(default); }
+        }
+        Some(json!({
+            "model": model,
+            "displayName": row["displayName"].as_str().unwrap_or(model),
+            "reasoningEfforts": efforts,
+            "defaultReasoningEffort": default
+        }))
+    }).collect()
 }
 
 fn account_session_view(value: &Value) -> Value {
@@ -1111,5 +1158,8 @@ pub(crate) async fn controller_switch_workspace(
         accounts::switch_scope(&server, &prefs, &session_id, &account_id).await
     }.await;
     server.close_owned().await;
+    if result.is_ok() {
+        let _ = app.emit("controller-context-changed", ());
+    }
     result
 }
