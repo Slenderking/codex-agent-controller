@@ -374,7 +374,7 @@ export function WorkspaceHome({
         />
       )}
 
-      {!isMobilePlatform() && !showGitInitBanner && <ControllerPanel workspace={workspace} />}
+      {!isMobilePlatform() && !showGitInitBanner && <ControllerPanel key={workspace.id} workspace={workspace} />}
       {!isMobilePlatform() && <ProjectRecoveryPanel key={workspace.id} workspace={workspace} />}
 
       <div className="workspace-home-composer">
