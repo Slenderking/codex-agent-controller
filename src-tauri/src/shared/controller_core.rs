@@ -452,14 +452,26 @@ fn check_resume(job: &ProjectJob, run: &RunRecord, owner: Option<&str>) -> Resul
             "Execution blocked by an unacknowledged operation. Review the saved run.".into(),
         );
     }
+    let exact_adopted_thread = run
+        .spec
+        .existing_thread_id
+        .as_deref()
+        .is_some_and(|thread| run.thread_id.as_deref() == Some(thread));
     if run.owner.as_deref() != owner {
         if run.thread_id.is_some() || !run.prior_threads.is_empty() {
-            return Err(
-                "The saved Codex conversation needs its original authorized profile and workspace. The checkpoint is preserved."
-                    .into(),
-            );
+            // An adopted native conversation can be re-authorized from another
+            // saved Codex home. Its live attachment path rechecks the exact
+            // thread, account, workspace, project permissions, repo path and
+            // native goal before resuming; do not make a local-home digest a
+            // prerequisite for those protocol checks.
+            if !exact_adopted_thread {
+                return Err(
+                    "The saved Codex conversation needs its original authorized profile and workspace. The checkpoint is preserved."
+                        .into(),
+                );
+            }
         }
-        if run.tokens_used >= u64::from(run.spec.token_budget) {
+        if !exact_adopted_thread && run.tokens_used >= u64::from(run.spec.token_budget) {
             return Err("The saved run has used its token budget.".into());
         }
     }
@@ -3221,6 +3233,107 @@ mod tests {
             saved_thread_error("thread/resume did not respond.".into()),
             AttachError::Retry(_)
         ));
+    }
+
+    #[test]
+    fn reapproves_exact_adopted_thread_across_saved_codex_homes_only() {
+        let root = std::env::temp_dir().join(format!(
+            "controller-adopt-reapprove-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = root.join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = git2::Repository::init(&repo).unwrap();
+        std::fs::write(repo.join("readme.txt"), "saved project").unwrap();
+        let mut index = git.index().unwrap();
+        index.add_path(Path::new("readme.txt")).unwrap();
+        index.write().unwrap();
+        let tree = git.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Fixture", "test@example.invalid").unwrap();
+        let base = git
+            .commit(Some("HEAD"), &signature, &signature, "Initial", &tree, &[])
+            .unwrap()
+            .to_string();
+        drop(tree);
+        drop(index);
+        drop(git);
+        // On Windows, the temporary directory can include a short or redirected
+        // path. Adopted runs require a canonical project path, so make the test
+        // fixture match a real saved checkpoint before calling check_resume.
+        let repo = repo.canonicalize().unwrap();
+
+        let thread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
+        let spec = RunSpec {
+            objective: "Continue the existing project".into(),
+            criteria: "Finish its remaining work".into(),
+            verification_command: vec!["check".into()],
+            token_budget: 0,
+            existing_thread_id: Some(thread.into()),
+        };
+        let run = RunRecord {
+            version: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: "fixture".into(),
+            repo: repo.clone(),
+            worktree: repo.clone(),
+            base: base.clone(),
+            spec: spec.clone(),
+            intent: RunIntent::Stopped,
+            phase: RunPhase::Stopped,
+            generation: 1,
+            thread_id: Some(thread.into()),
+            prior_threads: Vec::new(),
+            turn_id: None,
+            model: Some("fixture-model".into()),
+            rejected_models: Vec::new(),
+            tokens_used: 1234,
+            tokens_before_thread: 0,
+            next_retry_at: None,
+            retries: 0,
+            repairs: 0,
+            detail: "Stopped".into(),
+            evidence: None,
+            pending: None,
+            owner: Some("original-home-owner".into()),
+            execution_owner: None,
+            execution_profile: None,
+            usage_workspaces_checked: false,
+            auth_profile: None,
+            context_history: Vec::new(),
+        };
+        let job = ProjectJob {
+            id: run.id.clone(),
+            repo: repo.clone(),
+            base: base.clone(),
+            spec: spec.clone(),
+            workspace_id: Some("fixture".into()),
+            source_revision: None,
+            recovery_key: None,
+            recovery: None,
+            recovery_plan: None,
+            retry_at: None,
+            recovery_attempts: 0,
+            context: Some("same-account-new-home".into()),
+            auth_profile: None,
+            state: JobState::Cancelled,
+            detail: "Stopped".into(),
+        };
+
+        check_resume(&job, &run, Some("same-account-new-home"))
+            .expect("exact adopted thread should be reapproved");
+
+        let mut unrelated = run;
+        unrelated.spec.existing_thread_id = None;
+        let unrelated_job = ProjectJob {
+            spec: unrelated.spec.clone(),
+            ..job
+        };
+        assert!(check_resume(&unrelated_job, &unrelated, Some("same-account-new-home"))
+            .unwrap_err()
+            .contains("original authorized profile and workspace"));
+
+        drop(unrelated);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn fixture_controller(root: PathBuf) -> (Controller, mpsc::Receiver<(u64, Notice)>) {
