@@ -3785,7 +3785,10 @@ mod tests {
             "status": "paused"
         })).await.unwrap();
         let home = controller.launch.home().unwrap();
-        let scope = controller.launch.identity(&server, &home).await.unwrap();
+        let scope = match controller.launch.identity(&server, &home).await {
+            Ok(scope) => scope,
+            Err(_) => panic!("the fixture app-server should report its active identity"),
+        };
         let run = RunRecord {
             version: 1,
             id: uuid::Uuid::new_v4().to_string(),
