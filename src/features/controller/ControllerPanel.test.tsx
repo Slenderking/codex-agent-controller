@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { controlObjective, getControllerRun, startObjective } from "@services/tauri";
+import { controlObjective, getControllerEnvironment, getControllerRun, startObjective } from "@services/tauri";
 import type { WorkspaceInfo } from "@/types";
 import type { ControllerRun } from "./types";
 import { ControllerPanel } from "./ControllerPanel";
@@ -28,6 +28,9 @@ describe("ControllerPanel", () => {
   afterEach(cleanup);
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getControllerEnvironment).mockResolvedValue({
+      accounts: null, usage: null, installedPlugins: null, models: [],
+    });
   });
 
   it("submits the selected repository and executable argument array", async () => {
@@ -72,6 +75,36 @@ describe("ControllerPanel", () => {
       criteria: "Tests pass",
       verificationCommand: ["node", "check.cjs"],
       tokenBudget: 1_000_000_000_000,
+    }));
+  });
+
+  it("selects explicit model and supported reasoning effort for this objective", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(startObjective).mockResolvedValue(undefined);
+    vi.mocked(getControllerEnvironment).mockResolvedValue({
+      accounts: null, usage: null, installedPlugins: null,
+      models: [
+        { model: "fixture-model", displayName: "fixture-model", reasoningEfforts: ["medium", "high", "xhigh"], defaultReasoningEffort: "medium" },
+        { model: "other-model", displayName: "other-model", reasoningEfforts: ["low"], defaultReasoningEffort: "low" },
+      ],
+    });
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    await screen.findByRole("option", { name: "fixture-model" });
+    fireEvent.change(screen.getByLabelText("Preferred model"), { target: { value: "fixture-model" } });
+    expect(screen.queryByRole("option", { name: "Low" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "xhigh" } });
+    fireEvent.change(screen.getByLabelText("Model fallback"), { target: { value: "requireSelection" } });
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Finish the goal" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Tests pass" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(startObjective).toHaveBeenCalledWith(workspace.id, {
+      objective: "Finish the goal", criteria: "Tests pass", verificationCommand: ["node", "check.cjs"],
+      tokenBudget: 50000, modelSettings: { model: "fixture-model", reasoningEffort: "xhigh", fallback: "requireSelection" },
     }));
   });
 
