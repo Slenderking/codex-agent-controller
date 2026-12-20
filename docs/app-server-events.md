@@ -187,6 +187,15 @@ verification command inside the worktree sandbox. It uses no custom turn
 continuation request. The desktop account panel uses `accountSession/list`,
 `accountSession/switch` and `plugin/installed`.
 
+If the native goal reports `paused` while the persisted Controller intent is
+still running, the supervisor reconnects to the saved thread instead of
+marking the project blocked. For an adopted conversation, that reconnect
+rechecks the explicitly authorized profiles and workspaces, preserving the
+original conversation ID. A pause requested in the Controller changes its
+persisted intent and prevents this automatic continuation. `budgetLimited`
+remains a project-budget stop; other unrecognized native statuses remain
+visible as a blocked run.
+
 Before starting or resuming a goal, the supervisor requests `model/list` for
 the verified workspace and passes the selected model to `thread/start` or
 `thread/resume`. It refreshes the account and checks the owner before attaching

@@ -680,6 +680,78 @@ mod tests {
     }
 
     #[test]
+    fn account_execution_history_reads_active_runs_and_deduplicates_archives() {
+        let root = std::env::temp_dir().join(format!("controller-history-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("Eggventure");
+        fs::create_dir_all(&repo).unwrap();
+        let store = RunStore::open(root.clone()).unwrap();
+        let profile = uuid::Uuid::new_v4();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let thread_id = "original-eggventure-thread".to_string();
+        let run = RunRecord {
+            version: 1,
+            id: run_id.clone(),
+            workspace_id: "selected-workspace".into(),
+            repo: repo.clone(),
+            worktree: repo,
+            base: String::new(),
+            spec: RunSpec {
+                objective: "Continue Eggventure".into(),
+                criteria: "Finish the roadmap".into(),
+                verification_command: vec!["check".into()],
+                token_budget: 0,
+                existing_thread_id: Some(thread_id.clone()),
+            },
+            intent: RunIntent::Running,
+            phase: RunPhase::Running,
+            generation: 1,
+            thread_id: Some(thread_id.clone()),
+            prior_threads: Vec::new(),
+            turn_id: None,
+            model: Some("gpt-6.3-astra".into()),
+            rejected_models: Vec::new(),
+            tokens_used: 1500,
+            tokens_before_thread: 0,
+            next_retry_at: None,
+            retries: 0,
+            repairs: 0,
+            detail: "Running".into(),
+            evidence: None,
+            pending: None,
+            owner: Some("approved-owner".into()),
+            execution_owner: Some("active-owner".into()),
+            execution_profile: Some(profile),
+            usage_workspaces_checked: false,
+            auth_profile: Some(profile),
+            context_history: vec![RunContextUse {
+                used_at: 1_800_000_000,
+                account_id: "account-1".into(),
+                email: Some("eggventure@example.invalid".into()),
+                profile_id: Some(profile.to_string()),
+                workspace_id: "business-workspace".into(),
+                workspace_name: "Business".into(),
+                project_name: "Eggventure".into(),
+                run_id,
+                thread_id: Some(thread_id),
+                model: Some("gpt-6.3-astra".into()),
+                switched: true,
+            }],
+        };
+        store.save(&run).unwrap();
+        store.archive(&run).unwrap();
+        drop(store);
+
+        let history = read_account_execution_history(&root);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].email.as_deref(), Some("eggventure@example.invalid"));
+        assert_eq!(history[0].workspace_name.as_deref(), Some("Business"));
+        assert_eq!(history[0].project_name, "Eggventure");
+        assert_eq!(history[0].thread_id.as_deref(), Some("original-eggventure-thread"));
+        assert!(history[0].switched);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn lock_is_released_and_partial_data_is_never_loaded() {
         let root = std::env::temp_dir().join(format!("controller-test-{}", uuid::Uuid::new_v4()));
         let store = RunStore::open(root.clone()).unwrap();
