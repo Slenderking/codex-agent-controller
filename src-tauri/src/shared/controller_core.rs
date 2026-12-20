@@ -1549,7 +1549,7 @@ impl Controller {
                         .await
                         .map_err(AttachError::Retry)?;
                 }
-                Some("complete" | "usageLimited" | "paused") => {}
+                Some("complete" | "usageLimited" | "paused" | "blocked") => {}
                 _ => {
                     return Err(AttachError::Blocked(
                         "The saved goal is missing, blocked or out of budget.".into(),
@@ -1700,7 +1700,7 @@ impl Controller {
             validate_adopted_thread(&run.repo, thread, &info).map_err(AttachError::Blocked)?;
             let saved = adopted_thread_request(&server, "thread/goal/get", json!({"threadId":thread})).await?;
             if saved["goal"]["objective"].as_str() == Some(adopted_goal(run).as_str())
-                && matches!(saved["goal"]["status"].as_str(), Some("paused" | "usageLimited"))
+                && matches!(saved["goal"]["status"].as_str(), Some("paused" | "blocked" | "usageLimited"))
             {
                 let source = info["thread"]["path"].as_str().ok_or(AttachError::ScopeChanged)?;
                 let config = rpc(&server, "config/read", json!({
@@ -2023,7 +2023,7 @@ impl Controller {
             if result.pointer("/goal/objective").and_then(Value::as_str) != Some(objective.as_str()) {
                 return Err(AttachError::Blocked("Codex did not acknowledge the adopted goal.".into()));
             }
-        } else if matches!(goal["status"].as_str(), Some("paused" | "usageLimited")) {
+        } else if matches!(goal["status"].as_str(), Some("paused" | "blocked" | "usageLimited")) {
             goal_status(&server, thread, "active", "user").await.map_err(AttachError::Retry)?;
         }
         self.adopted_goal_attached = true;
@@ -2116,9 +2116,36 @@ impl Controller {
                     .await
             }
             Some("paused") => self.recover_paused_goal(&run).await,
-            _ => {
-                self.block("The native goal paused, blocked or exhausted its run budget.".into())
-                    .await
+            Some("blocked") => {
+                let still_active = if run.turn_id.is_some() {
+                    let info = rpc(
+                        &server,
+                        "thread/read",
+                        json!({"threadId": thread, "includeTurns": false}),
+                    )
+                    .await?;
+                    info.pointer("/thread/status/type").and_then(Value::as_str) == Some("active")
+                } else {
+                    false
+                };
+                if still_active {
+                    self.save(|run| {
+                        run.detail = "Codex marked the goal blocked and is still finishing its explanation. Waiting without interrupting the turn.".into();
+                    })?;
+                } else {
+                    if run.turn_id.is_some() {
+                        self.save(|run| run.turn_id = None)?;
+                    }
+                    self.block("Codex marked the native goal blocked. This was not a usage-limit event. Its complete explanation is preserved in the original conversation; review that explanation and resume the same goal when the blocker is addressed.".into()).await;
+                }
+            }
+            Some(status) => {
+                self.block(format!(
+                    "Codex returned unrecognized native goal status '{status}'. This was not classified as a usage-limit event. The original conversation and checkpoint are preserved for review."
+                )).await
+            }
+            None => {
+                self.block("Codex returned no native goal status. This was not classified as a usage-limit event. The original conversation and checkpoint are preserved for review.".into()).await
             }
         }
         Ok(())
@@ -3862,6 +3889,139 @@ mod tests {
         assert_eq!(recovered.thread_id.as_deref(), Some(thread_id));
         assert!(recovered.next_retry_at.is_some_and(|at| at > now()));
         assert!(recovered.detail.contains("authorized accounts and workspaces"));
+        drop(controller);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_goal_waits_for_the_turn_explanation_before_pausing() {
+        let root = std::env::temp_dir().join(format!(
+            "controller-blocked-goal-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = root.join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let entry = WorkspaceEntry {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            path: repo.to_string_lossy().into_owned(),
+            kind: WorkspaceKind::Main,
+            parent_id: None,
+            settings: Default::default(),
+            worktree: None,
+        };
+        let (mut controller, _) = fixture_controller(root.clone());
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/fixtures/controller-app-server.mjs");
+        let args = shell_words::join([
+            script.to_string_lossy().into_owned(),
+            "--adopt-fixture".into(),
+        ]);
+        let server = spawn_workspace_session(
+            entry,
+            Some("node".into()),
+            Some(args),
+            None,
+            "fixture".into(),
+            ControllerEvents(controller.events.clone(), 0),
+        )
+        .await
+        .unwrap();
+        let thread_id = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
+        rpc(
+            &server,
+            "thread/goal/set",
+            json!({
+                "threadId": thread_id,
+                "objective": "Continue the project",
+                "status": "blocked"
+            }),
+        )
+        .await
+        .unwrap();
+        rpc(&server, "fixture/thread-active", json!({"active": true}))
+            .await
+            .unwrap();
+        let home = controller.launch.home().unwrap();
+        let scope = controller
+            .launch
+            .identity(&server, &home)
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let run = RunRecord {
+            version: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: "fixture".into(),
+            repo: repo.clone(),
+            worktree: repo,
+            base: String::new(),
+            spec: RunSpec {
+                objective: "Continue the project".into(),
+                criteria: "Finish its remaining work".into(),
+                verification_command: vec!["check".into()],
+                token_budget: 0,
+                existing_thread_id: Some(thread_id.into()),
+            },
+            intent: RunIntent::Running,
+            phase: RunPhase::Running,
+            generation: 1,
+            thread_id: Some(thread_id.into()),
+            prior_threads: Vec::new(),
+            turn_id: Some("blocked-explanation-turn".into()),
+            model: Some("fixture-model".into()),
+            rejected_models: Vec::new(),
+            tokens_used: 0,
+            tokens_before_thread: 0,
+            next_retry_at: None,
+            retries: 0,
+            repairs: 0,
+            detail: "Running".into(),
+            evidence: None,
+            pending: None,
+            owner: Some(scope.owner.clone()),
+            execution_owner: Some(scope.owner),
+            execution_profile: None,
+            usage_workspaces_checked: false,
+            auth_profile: None,
+            context_history: Vec::new(),
+        };
+        controller.store.save(&run).unwrap();
+        controller.run = Some(run.clone());
+        controller.server = Some(server.clone());
+        controller.adopted_goal_attached = true;
+
+        controller.observe().await.unwrap();
+        let waiting = controller.store.load().unwrap().unwrap();
+        assert_eq!(waiting.intent, RunIntent::Running);
+        assert_eq!(waiting.phase, RunPhase::Running);
+        assert_eq!(waiting.turn_id.as_deref(), Some("blocked-explanation-turn"));
+        assert!(waiting.detail.contains("without interrupting"));
+        let goal = rpc(&server, "thread/goal/get", json!({"threadId": thread_id}))
+            .await
+            .unwrap();
+        assert_eq!(goal.pointer("/goal/status").and_then(Value::as_str), Some("blocked"));
+
+        rpc(&server, "fixture/thread-active", json!({"active": false}))
+            .await
+            .unwrap();
+        controller
+            .notice(Notice::TurnEnded {
+                thread: thread_id.into(),
+                id: "blocked-explanation-turn".into(),
+                status: "completed".into(),
+                quota: false,
+                model_unavailable: false,
+            })
+            .await
+            .unwrap();
+        controller.observe().await.unwrap();
+
+        let blocked = controller.store.load().unwrap().unwrap();
+        assert_eq!(blocked.intent, RunIntent::Paused);
+        assert_eq!(blocked.phase, RunPhase::Blocked);
+        assert_eq!(blocked.thread_id.as_deref(), Some(thread_id));
+        assert!(blocked.detail.contains("not a usage-limit event"));
+        assert!(blocked.detail.contains("complete explanation"));
         drop(controller);
         std::fs::remove_dir_all(root).unwrap();
     }
