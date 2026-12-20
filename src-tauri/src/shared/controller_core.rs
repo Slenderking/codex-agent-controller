@@ -3257,6 +3257,10 @@ mod tests {
         drop(tree);
         drop(index);
         drop(git);
+        // On Windows, the temporary directory can include a short or redirected
+        // path. Adopted runs require a canonical project path, so make the test
+        // fixture match a real saved checkpoint before calling check_resume.
+        let repo = repo.canonicalize().unwrap();
 
         let thread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
         let spec = RunSpec {
@@ -3315,7 +3319,8 @@ mod tests {
             detail: "Stopped".into(),
         };
 
-        assert!(check_resume(&job, &run, Some("same-account-new-home")).is_ok());
+        check_resume(&job, &run, Some("same-account-new-home"))
+            .expect("exact adopted thread should be reapproved");
 
         let mut unrelated = run;
         unrelated.spec.existing_thread_id = None;
