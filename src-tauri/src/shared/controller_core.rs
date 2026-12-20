@@ -18,7 +18,7 @@ use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 use super::controller_repo;
 use super::controller_store::{
-    CheckEvidence, RunContextUse, RunIntent, RunPhase, RunRecord, RunSpec, RunStore,
+    CheckEvidence, ObjectiveModelSettings, RunContextUse, RunIntent, RunPhase, RunRecord, RunSpec, RunStore,
 };
 use super::project_queue::{JobState, ProjectJob, ProjectQueue};
 use super::recovery_codex::RecoveryPlan;
@@ -486,6 +486,7 @@ fn resume_saved_run(run: &mut RunRecord, owner: Option<String>, _at: i64) {
     if run.owner != owner {
         run.tokens_before_thread = run.tokens_used;
         run.model = None;
+        run.reasoning_effort = None;
         run.rejected_models.clear();
         run.owner = owner;
         run.execution_owner = None;
@@ -1080,6 +1081,7 @@ impl Controller {
             prior_threads: Vec::new(),
             turn_id: None,
             model: None,
+            reasoning_effort: None,
             rejected_models: Vec::new(),
             tokens_used: 0,
             tokens_before_thread: 0,
@@ -1526,6 +1528,7 @@ impl Controller {
             &config,
             preferred.as_deref(),
             &run.rejected_models,
+            run.spec.model_settings.as_ref(),
             &mut params,
         )
         .await?;
@@ -1540,8 +1543,12 @@ impl Controller {
             login: confirmed.login.clone(),
             workspace: confirmed.workspace.clone(),
         }));
-        self.save(|run| run.model = Some(model.clone()))
-            .map_err(AttachError::Blocked)?;
+        // Persist only confirmed execution settings. Keep the requested settings in RunSpec.
+        let expected_effort = requested_effective_effort(&run.spec, &params);
+        self.save(|run| {
+            run.model = None;
+            run.reasoning_effort = None;
+        }).map_err(AttachError::Blocked)?;
         if let Some(thread) = run.thread_id.as_deref() {
             let previous = rpc(
                 &server,
@@ -1575,6 +1582,11 @@ impl Controller {
                 .map_err(saved_thread_error)?;
             assert_execution_scope(&run.worktree, &resumed, launch.full_access()).map_err(AttachError::Blocked)?;
             confirm_model(&resumed, &model).map_err(AttachError::Blocked)?;
+            confirm_requested_effort(&resumed, expected_effort.as_deref()).map_err(AttachError::Blocked)?;
+            self.save(|run| {
+                run.model = Some(model.clone());
+                run.reasoning_effort = resumed["reasoningEffort"].as_str().map(str::to_owned);
+            }).map_err(AttachError::Blocked)?;
             if !launch.full_access() {
                 confirm_mcp_scope(&server, thread).await.map_err(AttachError::Blocked)?;
             }
@@ -1603,6 +1615,11 @@ impl Controller {
                 .map_err(AttachError::Blocked)?;
             assert_execution_scope(&run.worktree, &result, launch.full_access()).map_err(AttachError::Blocked)?;
             confirm_model(&result, &model).map_err(AttachError::Blocked)?;
+            confirm_requested_effort(&result, expected_effort.as_deref()).map_err(AttachError::Blocked)?;
+            self.save(|run| {
+                run.model = Some(model.clone());
+                run.reasoning_effort = result["reasoningEffort"].as_str().map(str::to_owned);
+            }).map_err(AttachError::Blocked)?;
             let thread = result
                 .pointer("/thread/id")
                 .and_then(Value::as_str)
@@ -1944,7 +1961,8 @@ impl Controller {
         };
         let preferred = preferred_model(launch, &scope, false)?;
         let rejected = if switched { &[][..] } else { &run.rejected_models[..] };
-        let model = apply_eligible_model(server, config, preferred.as_deref(), rejected, &mut params).await?;
+        let model = apply_eligible_model(server, config, preferred.as_deref(), rejected, run.spec.model_settings.as_ref(), &mut params).await?;
+        let expected_effort = requested_effective_effort(&run.spec, &params);
         let response = timeout(Duration::from_secs(120), server.send_request_for_workspace(&run.workspace_id,"thread/resume",params.clone()))
             .await.map_err(|_| AttachError::Retry("The original conversation is still loading.".into()))?
             .map_err(AttachError::Retry)?;
@@ -1979,8 +1997,38 @@ impl Controller {
                 return Err(AttachError::Blocked("Codex did not confirm the requested model, effort or access mode.".into()));
             }
         }
+        // With an explicit objective preference, never activate an already-loaded
+        // thread until the model and requested effective effort are acknowledged.
+        // On current access, do not modify approval or sandbox settings to set a model.
+        if run.spec.model_settings.is_some()
+            && (resumed["model"].as_str() != Some(model.as_str())
+                || confirm_requested_effort(&resumed, expected_effort.as_deref()).is_err())
+        {
+            if resumed.pointer("/thread/status/type").and_then(Value::as_str) == Some("active") {
+                return Err(AttachError::WriterBusy);
+            }
+            if launch.identity(server, home).await?.owner != scope.owner {
+                return Err(AttachError::ScopeChanged);
+            }
+            check_project_context(launch, &scope, &run.repo)?;
+            let mut update = json!({"threadId":thread, "model":model});
+            if let Some(effort) = params.pointer("/config/model_reasoning_effort") {
+                update["effort"] = effort.clone();
+            }
+            adopted_thread_request(server, "thread/settings/update", update).await?;
+            resumed = adopted_thread_request(server, "thread/resume", params.clone()).await?;
+            validate_adopted_thread(&run.repo, thread, &resumed).map_err(AttachError::Blocked)?;
+            assert_cwd(&run.repo, &resumed["cwd"]).map_err(AttachError::Blocked)?;
+            if let Some((source, _)) = original {
+                assert_cwd(Path::new(source), &resumed["thread"]["path"]).map_err(|_| AttachError::ScopeChanged)?;
+            }
+        }
         if original.is_some() || launch.full_access() {
             assert_execution_scope(&run.repo, &resumed, launch.full_access()).map_err(AttachError::Blocked)?;
+        }
+        if run.spec.model_settings.is_some() {
+            confirm_model(&resumed, &model).map_err(AttachError::Blocked)?;
+            confirm_requested_effort(&resumed, expected_effort.as_deref()).map_err(AttachError::Blocked)?;
         }
         let actual_model = resumed["model"].as_str().ok_or_else(|| AttachError::Blocked("Codex did not report the resumed model.".into()))?;
         if actual_model != model {
@@ -2020,6 +2068,7 @@ impl Controller {
             record.execution_profile = launch.auth_profile;
             if switched { record.rejected_models.clear(); }
             record.model = Some(actual_model.into());
+            record.reasoning_effort = resumed["reasoningEffort"].as_str().map(str::to_owned);
             record.phase = RunPhase::Running;
             record.turn_id = None;
             record.next_retry_at = None;
@@ -2197,7 +2246,9 @@ impl Controller {
                 if quota {
                     self.refresh_usage_wait().await?;
                 } else if model_unavailable {
-                    if let Some(model) = self.run()?.model.clone() {
+                    if self.run()?.spec.model_settings.as_ref().is_some_and(ObjectiveModelSettings::require_selection) {
+                        self.block("The workspace rejected the required model. Resume when that selection is available.".into()).await;
+                    } else if let Some(model) = self.run()?.model.clone() {
                         self.save(|run| run.rejected_models.push(model))?;
                         self.retry("The workspace rejected the selected model. Checking for an eligible alternative.".into()).await;
                     } else {
@@ -2580,28 +2631,76 @@ pub(super) async fn apply_eligible_model(
     config: &Value,
     preferred: Option<&str>,
     rejected: &[String],
+    settings: Option<&ObjectiveModelSettings>,
     params: &mut Value,
 ) -> Result<String, AttachError> {
     let catalog = model_catalog(server).await.map_err(AttachError::Retry)?;
-    let model = eligible_model(&catalog, preferred, config.pointer("/config/model").and_then(Value::as_str), rejected)
-        .ok_or_else(|| AttachError::Blocked("Codex did not list an eligible model for this workspace. Check the workspace and model configuration.".into()))?;
-    let name = model["model"]
-        .as_str()
-        .expect("model selection requires a name");
+    let (name, effort) = resolve_model_settings(&catalog, config, preferred, rejected, settings)
+        .map_err(AttachError::Blocked)?;
     params["model"] = json!(name);
-    if let Some(effort) = model["defaultReasoningEffort"].as_str() {
-        let configured = config
-            .pointer("/config/model_reasoning_effort")
-            .and_then(Value::as_str);
-        let supported = model["supportedReasoningEfforts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|option| option["reasoningEffort"].as_str() == configured);
-        params["config"]["model_reasoning_effort"] =
-            json!(configured.filter(|_| supported).unwrap_or(effort));
+    if let Some(effort) = effort {
+        params["config"]["model_reasoning_effort"] = json!(effort);
     }
-    Ok(name.to_owned())
+    Ok(name)
+}
+
+fn effort_supported(model: &Value, effort: &str) -> bool {
+    model["defaultReasoningEffort"].as_str() == Some(effort)
+        || model["supportedReasoningEfforts"].as_array().into_iter().flatten()
+            .any(|option| option["reasoningEffort"].as_str() == Some(effort))
+}
+
+fn resolve_model_settings(
+    catalog: &Value,
+    config: &Value,
+    preferred: Option<&str>,
+    rejected: &[String],
+    settings: Option<&ObjectiveModelSettings>,
+) -> Result<(String, Option<String>), String> {
+    let strict = settings.is_some_and(ObjectiveModelSettings::require_selection);
+    let requested = settings.and_then(|settings| settings.model.as_deref());
+    let configured = config.pointer("/config/model").and_then(Value::as_str);
+    // Prefer the project's explicit eligible model, otherwise retain the existing
+    // account/workspace -> config -> catalog default ordering.
+    let requested_row = requested.and_then(|name| {
+        eligible_model(catalog, Some(name), None, rejected)
+            .filter(|row| row["model"].as_str() == Some(name))
+    });
+    if strict && requested.is_some() && requested_row.is_none() {
+        return Err("The required model is unavailable in this workspace. Resume when it is available.".into());
+    }
+    let model = requested_row.or_else(|| eligible_model(catalog, preferred, configured, rejected))
+        .ok_or("Codex did not list an eligible model for this workspace. Check the workspace and model configuration.")?;
+    let name = model["model"].as_str().expect("eligible model requires a name");
+    let requested_effort = settings.and_then(|settings| settings.reasoning_effort.as_deref());
+    if let Some(effort) = requested_effort {
+        if effort_supported(model, effort) {
+            return Ok((name.into(), Some(effort.into())));
+        }
+        if strict {
+            return Err("The required reasoning effort is unavailable for the selected model. Resume when it is available.".into());
+        }
+    }
+    let configured_effort = config.pointer("/config/model_reasoning_effort").and_then(Value::as_str);
+    let effort = configured_effort.filter(|effort| effort_supported(model, effort))
+        .or_else(|| model["defaultReasoningEffort"].as_str()).map(str::to_owned);
+    if requested_effort.is_some() && effort.is_none() {
+        return Err("Codex did not report a supported alternative reasoning effort for this model.".into());
+    }
+    Ok((name.into(), effort))
+}
+
+fn requested_effective_effort(spec: &RunSpec, params: &Value) -> Option<String> {
+    spec.model_settings.as_ref().and_then(|settings| settings.reasoning_effort.as_ref())
+        .and_then(|_| params.pointer("/config/model_reasoning_effort").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+fn confirm_requested_effort(result: &Value, expected: Option<&str>) -> Result<(), String> {
+    if expected.is_some_and(|effort| result["reasoningEffort"].as_str() != Some(effort)) {
+        return Err("Codex did not confirm the requested effective reasoning effort.".into());
+    }
+    Ok(())
 }
 
 fn eligible_model<'a>(
@@ -3268,6 +3367,7 @@ mod tests {
             criteria: "Finish its remaining work".into(),
             verification_command: vec!["check".into()],
             token_budget: 0,
+            model_settings: None,
             existing_thread_id: Some(thread.into()),
         };
         let run = RunRecord {
@@ -3285,6 +3385,7 @@ mod tests {
             prior_threads: Vec::new(),
             turn_id: None,
             model: Some("fixture-model".into()),
+            reasoning_effort: None,
             rejected_models: Vec::new(),
             tokens_used: 1234,
             tokens_before_thread: 0,
@@ -3412,6 +3513,7 @@ mod tests {
             criteria: "Verify the existing project".into(),
             verification_command: vec!["check-fixture".into()],
             token_budget: 0,
+            model_settings: None,
             existing_thread_id: Some(original_id.into()),
         };
         controller.apply(RunCommand::Adopt(entry, spec.clone(), launch, server.clone())).await.unwrap();
@@ -3596,6 +3698,7 @@ mod tests {
                             criteria: "The fixture check succeeds".into(),
                             verification_command: vec!["check-fixture".into()],
                             token_budget: 5000,
+                            model_settings: None,
                             existing_thread_id: None,
                         },
                         source_revision: None,
@@ -3806,6 +3909,7 @@ mod tests {
                         criteria: "The fixture check succeeds".into(),
                         verification_command: vec!["check-fixture".into()],
                         token_budget: 5000,
+                        model_settings: None,
                         existing_thread_id: None,
                     },
                     launch,
@@ -3966,6 +4070,7 @@ mod tests {
                 criteria: "Finish its remaining work".into(),
                 verification_command: vec!["check".into()],
                 token_budget: 0,
+                model_settings: None,
                 existing_thread_id: Some(thread_id.into()),
             },
             intent: RunIntent::Running,
@@ -3975,6 +4080,7 @@ mod tests {
             prior_threads: Vec::new(),
             turn_id: None,
             model: Some("fixture-model".into()),
+            reasoning_effort: None,
             rejected_models: Vec::new(),
             tokens_used: 0,
             tokens_before_thread: 0,
@@ -4073,6 +4179,7 @@ mod tests {
                 criteria: "Finish its remaining work".into(),
                 verification_command: vec!["check".into()],
                 token_budget: 0,
+                model_settings: None,
                 existing_thread_id: Some(thread_id.into()),
             },
             intent: RunIntent::Running,
@@ -4082,6 +4189,7 @@ mod tests {
             prior_threads: Vec::new(),
             turn_id: Some("blocked-explanation-turn".into()),
             model: Some("fixture-model".into()),
+            reasoning_effort: None,
             rejected_models: Vec::new(),
             tokens_used: 0,
             tokens_before_thread: 0,
@@ -4179,6 +4287,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn objective_model_and_effort_take_precedence_and_obey_fallback() {
+        use super::super::controller_store::ModelFallback;
+        let catalog = json!({"data":[
+            {"model":"workspace-model","isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]},
+            {"model":"project-model","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},
+            {"model":"hidden","hidden":true,"defaultReasoningEffort":"xhigh"}
+        ]});
+        let config = json!({"config":{"model":"workspace-model","model_reasoning_effort":"medium"}});
+        let mut settings = ObjectiveModelSettings {
+            model: Some("project-model".into()), reasoning_effort: Some("xhigh".into()),
+            fallback: ModelFallback::RequireSelection,
+        };
+        let resolve = |settings: &ObjectiveModelSettings, rejected: &[String]| {
+            resolve_model_settings(&catalog, &config, Some("workspace-model"), rejected, Some(settings))
+        };
+        assert_eq!(resolve(&settings, &[]).unwrap(), ("project-model".into(), Some("xhigh".into())));
+        assert!(resolve(&settings, &["project-model".into()]).is_err());
+        settings.fallback = ModelFallback::EligibleAlternative;
+        assert_eq!(resolve(&settings, &["project-model".into()]).unwrap(), ("workspace-model".into(), Some("medium".into())));
+        settings.model = Some("hidden".into());
+        assert_eq!(resolve(&settings, &[]).unwrap(), ("workspace-model".into(), Some("medium".into())));
+        settings.model = Some("workspace-model".into());
+        settings.fallback = ModelFallback::RequireSelection;
+        assert!(resolve(&settings, &[]).is_err());
+        assert!(confirm_requested_effort(&json!({"reasoningEffort":"high"}), Some("xhigh")).is_err());
+        assert!(confirm_requested_effort(&json!({"reasoningEffort":"xhigh"}), Some("xhigh")).is_ok());
     }
 
     #[test]
