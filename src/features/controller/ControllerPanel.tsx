@@ -147,7 +147,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <label>Verification command
               <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
             </label>
-            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={5000000} required={!adopt} /></label>
+            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={1_000_000_000_000} required={!adopt} /></label>
             <label className="controller-consent">
               <input type="checkbox" required />
               {adopt
