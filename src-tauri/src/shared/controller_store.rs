@@ -732,7 +732,7 @@ mod tests {
                 workspace_name: "Business".into(),
                 project_name: "Eggventure".into(),
                 run_id,
-                thread_id: Some(thread_id),
+                thread_id: Some(thread_id.clone()),
                 model: Some("gpt-6.3-astra".into()),
                 switched: true,
             }],
