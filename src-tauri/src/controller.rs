@@ -10,7 +10,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::EventSink;
 use crate::shared::controller_core::{
-    queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
+    model_catalog, queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
 };
 use crate::shared::controller_store::{
     read_preferences, replace, ProjectContext, RunIntent, RunRecord, RunSpec,
@@ -315,7 +315,7 @@ pub(crate) async fn controller_recover_groups(
         let name = group.name.clone();
         let result = async {
             let spec = RunSpec { objective: format!("Recover {name}"), criteria: "Codex will reconstruct the acceptance criteria.".into(),
-                verification_command: verification_command.clone(), token_budget, existing_thread_id: None };
+                verification_command: verification_command.clone(), token_budget, model_settings: None, existing_thread_id: None };
             spec.validate()?;
             if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
             let mut public = HashSet::new();
@@ -1027,14 +1027,15 @@ pub(crate) async fn controller_environment(
         .get(&workspace_id)
         .cloned()
         .ok_or("Connect the repository to Codex first.")?;
-    let (accounts, rate_limits, plugins) = tokio::join!(
+    let (accounts, rate_limits, plugins, models) = tokio::join!(
         rpc(
             &server,
             "accountSession/list",
             json!({ "refreshWorkspaceMetadata": true }),
         ),
         rpc(&server, "account/rateLimits/read", Value::Null),
-        rpc(&server, "plugin/installed", json!({ "cwds": [cwd] }))
+        rpc(&server, "plugin/installed", json!({ "cwds": [cwd] })),
+        model_catalog(&server),
     );
     Ok(json!({
         "accounts": accounts.as_ref().ok().map(account_session_view),
@@ -1044,7 +1045,33 @@ pub(crate) async fn controller_environment(
             "rateLimitsByLimitId": usage["rateLimitsByLimitId"]
         })),
         "installedPlugins": plugins.ok().map(|plugins| plugin_names(&plugins)),
+        "models": models.ok().map(|catalog| objective_models(&catalog)),
     }))
+}
+
+fn objective_models(catalog: &Value) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    catalog["data"].as_array().into_iter().flatten().filter_map(|row| {
+        let model = row["model"].as_str().filter(|model| !model.is_empty())?;
+        if row["hidden"].as_bool() == Some(true)
+            || row["inputModalities"].as_array().is_some_and(|modes| !modes.iter().any(|mode| mode == "text"))
+            || !seen.insert(model.to_owned())
+        {
+            return None;
+        }
+        let mut efforts: Vec<_> = row["supportedReasoningEfforts"].as_array().into_iter().flatten()
+            .filter_map(|effort| effort["reasoningEffort"].as_str().filter(|value| !value.is_empty())).collect();
+        let default = row["defaultReasoningEffort"].as_str().filter(|value| !value.is_empty());
+        if let Some(default) = default {
+            if !efforts.contains(&default) { efforts.push(default); }
+        }
+        Some(json!({
+            "model": model,
+            "displayName": row["displayName"].as_str().unwrap_or(model),
+            "reasoningEfforts": efforts,
+            "defaultReasoningEffort": default
+        }))
+    }).collect()
 }
 
 fn account_session_view(value: &Value) -> Value {
