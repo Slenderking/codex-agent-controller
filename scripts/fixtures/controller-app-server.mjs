@@ -10,6 +10,7 @@ let login = "fixture-login";
 let user = "fixture-user";
 const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
+let originalThreadActive = false;
 let goal = adopt ? null : "complete";
 let goalObjective = null;
 let verifications = 0;
@@ -24,6 +25,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { userAgent: "controller fixture" });
       break;
     case "thread/read":
+      original.status.type = originalThreadActive ? "active" : "idle";
       respond(id, { thread: adopt ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
       break;
     case "thread/loaded/list":
@@ -78,6 +80,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "fixture/renewals":
       respond(id, { renewals });
+      break;
+    case "fixture/thread-active":
+      originalThreadActive = params.active === true;
+      respond(id, {});
       break;
     case "fixture/change-login":
       login = "another-login";
