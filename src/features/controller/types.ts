@@ -42,6 +42,7 @@ export type ControllerRun = {
 };
 
 export type ControllerEnvironment = {
+  executionProfile?: boolean;
   accounts: {
     activeSessionId: string | null;
     sessions: Array<{

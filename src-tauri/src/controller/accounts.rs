@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use super::{
     account_server, check_shared_account, execution_launch, preferences_path,
@@ -271,6 +271,7 @@ pub(crate) async fn controller_accounts(
             launch.home()?;
             prefs.execution_profile = profile;
             save_account_preferences(&path, &prefs)?;
+            let _ = app.emit("controller-context-changed", ());
             return Ok(Value::Null);
         }
         Some(AccountEdit::ArchiveProfile { profile, archived }) => {
@@ -291,6 +292,7 @@ pub(crate) async fn controller_accounts(
                 if prefs.execution_profile == Some(profile) {
                     prefs.execution_profile = None;
                     save_account_preferences(&path, &prefs)?;
+                    let _ = app.emit("controller-context-changed", ());
                 }
             } else {
                 page_prefs.archived_profiles.remove(&profile);
@@ -365,6 +367,7 @@ pub(crate) async fn controller_accounts(
         }
         edit => edit,
     };
+    let activating = matches!(&edit, Some(AccountEdit::ActivateProfileWorkspace { .. }));
     if let Some(AccountEdit::ActivateProfileWorkspace {
         profile,
         session_id,
@@ -548,6 +551,9 @@ pub(crate) async fn controller_accounts(
         }
     }
     save_account_preferences(&path, &prefs)?;
+    if activating {
+        let _ = app.emit("controller-context-changed", ());
+    }
     let saved_switch = live["supportsChatgptAccountSwitching"].as_bool();
     let accounts: Vec<_> = prefs
         .accounts

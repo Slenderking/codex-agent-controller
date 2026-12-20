@@ -37,7 +37,10 @@
 
 .controller-form input:not([type="checkbox"]),
 .controller-form textarea,
+.controller-form select,
 .controller-environment select {
+  min-width: 0;
+  max-width: 100%;
   padding: 6px 8px;
   color: inherit;
   font: inherit;

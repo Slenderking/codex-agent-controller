@@ -11,6 +11,8 @@ let user = "fixture-user";
 const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let originalThreadActive = false;
+let loadedModel = "fixture-model";
+let loadedEffort = "low";
 let goal = adopt ? null : "complete";
 let goalObjective = null;
 let verifications = 0;
@@ -26,21 +28,31 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "thread/read":
       original.status.type = originalThreadActive ? "active" : "idle";
+      original.model = loadedModel;
+      original.reasoningEffort = loadedEffort;
       respond(id, { thread: adopt ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
       break;
     case "thread/loaded/list":
       respond(id, { data: [], nextCursor: null });
       break;
+    case "thread/settings/update":
+      if (!adopt || params.threadId !== originalThread || params.sandboxPolicy || params.approvalPolicy || originalThreadActive) {
+        throw new Error("Changed an active thread or modified the original permissions");
+      }
+      loadedModel = params.model;
+      loadedEffort = params.effort;
+      respond(id, {});
+      break;
     case "thread/resume":
       if (exhausted && account !== "business") throw new Error("Resume attempted in an exhausted workspace");
       if (params.sandbox === "workspace-write" && user === "another-user" && params.threadId === originalThread) {
-        respond(id, { thread: original, cwd: original.cwd, model: "fixture-model", modelProvider: "openai",
+        respond(id, { thread: original, cwd: original.cwd, model: loadedModel, reasoningEffort: loadedEffort, modelProvider: "openai",
           approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
           sandbox: { type: "workspaceWrite", networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: true, excludeSlashTmp: true } });
         break;
       }
       if (!adopt || params.threadId !== originalThread || params.excludeTurns !== true || params.sandbox !== undefined) throw new Error("Incorrect native adoption");
-      respond(id, { thread: original, cwd: original.cwd, model: "fixture-model", modelProvider: "openai" });
+      respond(id, { thread: original, cwd: original.cwd, model: loadedModel, reasoningEffort: loadedEffort, modelProvider: "openai" });
       break;
     case "account/read":
       if (params.refreshToken) {
@@ -99,7 +111,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { config: { model: "fixture-model" } });
       break;
     case "model/list":
-      respond(id, { data: [{ model: "fixture-model", isDefault: true }], nextCursor: null });
+      if (params.cursor === "more") {
+        respond(id, { data: [{ model: "project-model", defaultReasoningEffort: "high" }], nextCursor: null });
+      } else {
+        respond(id, { data: [{ model: "fixture-model", isDefault: true, defaultReasoningEffort: "low" }],
+          nextCursor: adopt && account !== "business" ? "more" : null });
+      }
       break;
     case "thread/start":
       if (adopt) throw new Error("Adoption attempted to create a conversation");

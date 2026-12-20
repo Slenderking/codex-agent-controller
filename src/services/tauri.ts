@@ -19,8 +19,8 @@ export function controlObjective(action: "pause" | "stop" | "resume") {
   return invoke<void>("controller_control", { action });
 }
 
-export function getControllerEnvironment(workspaceId: string) {
-  return invoke<ControllerEnvironment>("controller_environment", { workspaceId });
+export function getControllerEnvironment(workspaceId: string, newObjective = false) {
+  return invoke<ControllerEnvironment>("controller_environment", { workspaceId, newObjective });
 }
 
 export function switchControllerWorkspace(workspaceId: string | null, sessionId: string, accountId: string) {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { subscribeControllerRun } from "@services/events";
+import { subscribeAppServerEvents, subscribeControllerContext, subscribeControllerProfileLogin, subscribeControllerRun } from "@services/events";
 import {
   controlObjective,
   getControllerEnvironment,
@@ -55,7 +55,7 @@ function ObjectiveModelFields({ models }: { models: ObjectiveModelOption[] }) {
       </select>
     </label>
     <label>Model fallback
-      <select name="modelFallback" defaultValue="eligibleAlternative">
+      <select name="modelFallback" disabled={!model && !effort} defaultValue="eligibleAlternative">
         <option value="eligibleAlternative">Use an eligible alternative</option>
         <option value="requireSelection">Pause if selection is unavailable</option>
       </select>
@@ -68,6 +68,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [adopt, setAdopt] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
   const workspaceId = useRef(workspace.id);
@@ -92,12 +93,11 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
     return () => { active = false; unsubscribe(); };
   }, []);
 
-  useEffect(() => setEnvironment(null), [workspace.id]);
-
   const run = currentRun?.workspaceId === workspace.id ? currentRun : null;
   const live = currentRun?.intent === "running";
   const currentRunFinished = !currentRun || currentRun.phase === "completed" || currentRun.phase === "stopped";
   const terminal = !run || currentRunFinished;
+  const newObjective = terminal && !adopt;
   const otherRun = !run && !currentRunFinished ? currentRun : null;
   const newObjectiveUnavailable = otherRun != null && otherRun.phase !== "blocked";
   const submitDisabled = !ready || busy || (adopt ? live : newObjectiveUnavailable);
@@ -118,13 +118,23 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   const refreshEnvironment = useCallback(async () => {
     const id = workspace.id;
     const request = ++environmentRequest.current;
-    const current = await getControllerEnvironment(id);
+    setEnvironment(null);
+    const current = await getControllerEnvironment(id, newObjective);
     if (workspaceId.current === id && environmentRequest.current === request) setEnvironment(current ?? null);
-  }, [workspace.id]);
+  }, [workspace.id, newObjective]);
   useEffect(() => {
-    if (workspace.connected) void refreshEnvironment().catch(() => {});
-    return () => { environmentRequest.current++; };
-  }, [workspace.connected, refreshEnvironment]);
+    environmentRequest.current++;
+    setEnvironment(null);
+    if (!expanded || !ready || (!workspace.connected && !newObjective)) return;
+    const reload = () => { void refreshEnvironment().catch(() => {}); };
+    reload();
+    const stopContext = subscribeControllerContext(reload);
+    const stopLogin = subscribeControllerProfileLogin(reload);
+    const stopEvents = subscribeAppServerEvents(({ message }) => {
+      if (message.method === "account/updated" || message.method === "account/login/completed") reload();
+    });
+    return () => { stopContext(); stopLogin(); stopEvents(); };
+  }, [workspace.connected, expanded, ready, newObjective, refreshEnvironment]);
   const start = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (submitDisabled) return;
@@ -152,7 +162,8 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
   };
 
   return (
-    <details className="controller-panel" open={run != null && !terminal ? true : undefined}>
+    <details className="controller-panel" open={run != null && !terminal ? true : undefined}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         <span>Autonomous objective</span>
         {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
@@ -203,10 +214,14 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             <label>Verification command
               <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
             </label>
+            {session && <div className="settings-help">
+              {session.email ?? "ChatGPT"} · {session.workspaces.find((item) =>
+                item.accountId === session.selectedWorkspaceAccountId)?.name || "Selected workspace"}
+            </div>}
             <ObjectiveModelFields models={environment?.models ?? []} />
             <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={1_000_000_000_000} required={!adopt} /></label>
             <label className="controller-consent">
-              <input type="checkbox" required />
+              <input type="checkbox" required key={session ? JSON.stringify([session.sessionId, session.selectedWorkspaceAccountId]) : "pending"} />
               {adopt
                 ? "Authorize the original conversation and checkout."
                 : "Authorize the objective in an isolated worktree and run its verification command."}
@@ -216,7 +231,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
           </form>
         )}
         <div className="controller-environment">
-          <button className="ghost" disabled={busy || !workspace.connected} onClick={() => void execute(refreshEnvironment)}>
+          <button className="ghost" disabled={busy || (!workspace.connected && !newObjective)} onClick={() => void execute(refreshEnvironment)}>
             Refresh Codex account and usage
           </button>
           {environment && (
@@ -234,8 +249,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
                     onChange={(event) => {
                       const destination = event.target.value;
                       if (destination) void execute(async () => {
-                        await switchControllerWorkspace(workspace.id, session.sessionId, destination);
-                        await refreshEnvironment();
+                        await switchControllerWorkspace(environment.executionProfile ? null : workspace.id, session.sessionId, destination);
                       });
                     }}
                   >

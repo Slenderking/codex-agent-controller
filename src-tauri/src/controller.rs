@@ -1011,6 +1011,7 @@ pub(crate) async fn controller_control(
 #[tauri::command]
 pub(crate) async fn controller_environment(
     workspace_id: String,
+    new_objective: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
     let cwd = state
@@ -1020,13 +1021,21 @@ pub(crate) async fn controller_environment(
         .get(&workspace_id)
         .map(|entry| entry.path.clone())
         .ok_or("Select a repository first.")?;
-    let server = state
-        .sessions
-        .lock()
-        .await
-        .get(&workspace_id)
-        .cloned()
-        .ok_or("Connect the repository to Codex first.")?;
+    // Match controller_start. An adopted thread belongs to the project session,
+    // while a new worktree runs under the selected execution profile.
+    let owned = new_objective == Some(true);
+    let launch = if owned {
+        execution_launch(&state).await?
+    } else {
+        launch(&state).await
+    };
+    let server = if owned {
+        account_server(&state, &launch).await?
+    } else {
+        state.sessions.lock().await.get(&workspace_id).cloned()
+            .ok_or("Connect the repository to Codex first.")?
+    };
+    let before = queue_owner(&server, &launch).await;
     let (accounts, rate_limits, plugins, models) = tokio::join!(
         rpc(
             &server,
@@ -1034,17 +1043,28 @@ pub(crate) async fn controller_environment(
             json!({ "refreshWorkspaceMetadata": true }),
         ),
         rpc(&server, "account/rateLimits/read", Value::Null),
-        rpc(&server, "plugin/installed", json!({ "cwds": [cwd] })),
+        async {
+            if launch.auth_profile.is_some() { return None; }
+            rpc(&server, "plugin/installed", json!({ "cwds": [cwd] })).await.ok()
+        },
         model_catalog(&server),
     );
+    let after = queue_owner(&server, &launch).await;
+    if owned {
+        server.close_owned().await;
+    }
+    if before? != after? {
+        return Err("The authorized workspace changed. Refresh account and usage.".into());
+    }
     Ok(json!({
+        "executionProfile": launch.auth_profile.is_some(),
         "accounts": accounts.as_ref().ok().map(account_session_view),
         "usage": rate_limits.ok().map(|usage| json!({
             "ordinaryUsageAllowed": usage["ordinaryUsageAllowed"],
             "rateLimits": usage["rateLimits"],
             "rateLimitsByLimitId": usage["rateLimitsByLimitId"]
         })),
-        "installedPlugins": plugins.ok().map(|plugins| plugin_names(&plugins)),
+        "installedPlugins": plugins.map(|plugins| plugin_names(&plugins)),
         "models": models.ok().map(|catalog| objective_models(&catalog)),
     }))
 }
@@ -1138,5 +1158,8 @@ pub(crate) async fn controller_switch_workspace(
         accounts::switch_scope(&server, &prefs, &session_id, &account_id).await
     }.await;
     server.close_owned().await;
+    if result.is_ok() {
+        let _ = app.emit("controller-context-changed", ());
+    }
     result
 }
