@@ -51,6 +51,30 @@ describe("ControllerPanel", () => {
     });
   });
 
+  it("submits a trillion-token objective budget as an exact number", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(startObjective).mockResolvedValue(undefined);
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Finish the goal" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Tests pass" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    const budget = screen.getByLabelText("Token budget") as HTMLInputElement;
+    expect(budget.max).toBe("1000000000000");
+    fireEvent.change(budget, { target: { value: "1000000000000" } });
+    expect(budget.validity.valid).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(startObjective).toHaveBeenCalledWith(workspace.id, {
+      objective: "Finish the goal",
+      criteria: "Tests pass",
+      verificationCommand: ["node", "check.cjs"],
+      tokenBudget: 1_000_000_000_000,
+    }));
+  });
+
   it("adopts the explicit original thread using an unlimited goal when budget is blank", async () => {
     vi.mocked(getControllerRun).mockResolvedValue(null);
     vi.mocked(startObjective).mockResolvedValue(undefined);
