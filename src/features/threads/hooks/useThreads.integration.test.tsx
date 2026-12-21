@@ -137,6 +137,44 @@ describe("useThreads UX integration", () => {
     }
   });
 
+  it("retries resuming the original thread after a rejected resume", async () => {
+    vi.mocked(resumeThread)
+      .mockResolvedValueOnce({
+        error: { code: -32600, message: "thread thread-2 already has an active writer" },
+      })
+      .mockResolvedValue({
+        result: { thread: { id: "thread-2", turns: [] } },
+      });
+    vi.mocked(sendUserMessageService).mockResolvedValueOnce({
+      result: { turn: { id: "turn-1" } },
+    });
+    const onDebug = vi.fn();
+    const { result } = renderHook(() => useThreads({
+      activeWorkspace: workspace,
+      onWorkspaceConnected: vi.fn(),
+      onDebug,
+    }));
+
+    act(() => result.current.setActiveThreadId("thread-2"));
+    await waitFor(() => {
+      expect(onDebug).toHaveBeenCalledWith(
+        expect.objectContaining({ label: "thread/resume error" }),
+      );
+    });
+    await act(async () => {
+      expect(await result.current.sendUserMessage("Continue")).toEqual({ status: "sent" });
+    });
+
+    expect(vi.mocked(resumeThread).mock.calls).toEqual([
+      ["ws-1", "thread-2"],
+      ["ws-1", "thread-2"],
+    ]);
+    expect(vi.mocked(resumeThread).mock.invocationCallOrder[1])
+      .toBeLessThan(vi.mocked(sendUserMessageService).mock.invocationCallOrder[0]);
+    expect(sendUserMessageService).toHaveBeenCalledWith("ws-1", "thread-2", "Continue", expect.anything());
+    expect(startThread).not.toHaveBeenCalled();
+  });
+
   it("applies runtime codex args before start and selection resume", async () => {
     const ensureWorkspaceRuntimeCodexArgs = vi.fn(async () => undefined);
     vi.mocked(startThread).mockResolvedValue({

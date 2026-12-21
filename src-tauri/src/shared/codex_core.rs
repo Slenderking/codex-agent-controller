@@ -593,7 +593,49 @@ pub(crate) async fn send_user_message_core(
     let workspace_path = resolve_workspace_path_core(workspaces, &workspace_id).await?;
     let params = turn_start_params(thread_id, workspace_path, text, model, effort, service_tier,
         access_mode, images, app_mentions, collaboration_mode)?;
-    session.send_request_for_workspace(&workspace_id, "turn/start", params).await
+    start_chat_turn(&session, &workspace_id, params).await
+}
+
+fn matches_invalid_request(response: &Value, message: &str) -> bool {
+    response.pointer("/error/code").and_then(Value::as_i64) == Some(-32600)
+        && response.pointer("/error/message").and_then(Value::as_str) == Some(message)
+}
+
+pub(crate) async fn start_chat_turn(
+    session: &WorkspaceSession,
+    workspace_id: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let thread_id = params["threadId"].as_str().ok_or("Missing chat thread ID.")?;
+    let response = session
+        .send_request_for_workspace(workspace_id, "turn/start", params.clone())
+        .await?;
+    // This rejection happens before Codex accepts the input. A timeout or any
+    // other error is not safe to retry.
+    if !matches_invalid_request(&response, &format!("thread not found: {thread_id}")) {
+        return Ok(response);
+    }
+
+    let resumed = session
+        .send_request_for_workspace(
+            workspace_id,
+            "thread/resume",
+            json!({"threadId": thread_id, "excludeTurns": true}),
+        )
+        .await?;
+    if matches_invalid_request(
+        &resumed,
+        &format!("thread {thread_id} already has an active writer"),
+    ) {
+        return Err("Another Codex session has this conversation open for writing. Close it in that session and retry here to continue the same conversation.".into());
+    }
+    if resumed.get("error").is_some() {
+        return Ok(resumed);
+    }
+    if resumed.pointer("/result/thread/id").and_then(Value::as_str) != Some(thread_id) {
+        return Err("Codex did not resume the requested conversation.".into());
+    }
+    session.send_request_for_workspace(workspace_id, "turn/start", params).await
 }
 
 pub(crate) fn turn_start_params(
@@ -1028,6 +1070,15 @@ pub(crate) async fn get_config_model_core(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn chat_resume_retry_requires_exact_invalid_request() {
+        let response = json!({"error":{"code":-32600,"message":"thread not found: original"}});
+        assert!(matches_invalid_request(&response, "thread not found: original"));
+        assert!(!matches_invalid_request(&response, "thread not found: different"));
+        let other_error = json!({"error":{"code":-32603,"message":"thread not found: original"}});
+        assert!(!matches_invalid_request(&other_error, "thread not found: original"));
+    }
 
     #[test]
     fn normalize_strips_file_uri_prefix() {

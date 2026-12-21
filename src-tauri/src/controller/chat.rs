@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast::Receiver;
 
 use crate::backend::{app_server::WorkspaceSession, events::AppServerEvent};
+use crate::shared::codex_core::start_chat_turn;
 use crate::shared::controller_core::{
     ensure_idle_for_workspace_switch, model_catalog, queue_identity, rpc, scoped_usage,
     switch_verified_workspace, usage_allowed, validate_adopted_thread, workspace_eligible,
@@ -24,7 +25,7 @@ type Started = (Value, Receiver<Value>);
 
 async fn start(server: &WorkspaceSession, workspace_id: &str, params: Value) -> Result<Started, String> {
     let events = server.controller_events.subscribe();
-    let response = server.send_request_for_workspace(workspace_id, "turn/start", params).await?;
+    let response = start_chat_turn(server, workspace_id, params).await?;
     Ok((response, events))
 }
 
