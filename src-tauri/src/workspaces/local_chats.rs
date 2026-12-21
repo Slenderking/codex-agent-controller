@@ -6,6 +6,25 @@ use tauri::{Manager, State};
 use crate::{remote_backend, state::AppState};
 use crate::shared::codex_core::get_session_clone;
 
+pub(crate) async fn copy_attachments(app: &tauri::AppHandle, sources: Vec<String>) -> Result<String, String> {
+    let root = app.path().app_local_data_dir().map_err(|error| error.to_string())?.join("attachments");
+    let directory = tokio::task::spawn_blocking(move || crate::shared::local_attachments::stage(&root, sources))
+        .await.map_err(|_| "File attachment was interrupted.")??;
+    Ok(crate::utils::normalize_windows_namespace_path(&directory.to_string_lossy()))
+}
+
+#[tauri::command]
+pub(crate) async fn stage_chat_attachments(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    sources: Vec<String>,
+) -> Result<String, String> {
+    if remote_backend::is_remote_mode(&*state).await {
+        return Err("Attach local files in local mode.".into());
+    }
+    copy_attachments(&app, sources).await
+}
+
 #[tauri::command]
 pub(crate) async fn local_chat_context(
     app: tauri::AppHandle,

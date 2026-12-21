@@ -17,6 +17,15 @@
   background: var(--surface-messages);
 }
 
+.app.is-projectless-chat {
+  --right-panel-width: 0px !important;
+}
+
+.app.is-projectless-chat .right-panel,
+.app.is-projectless-chat .right-panel-resizer {
+  display: none;
+}
+
 .main-header {
   width: 100%;
   display: flex;

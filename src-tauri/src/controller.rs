@@ -316,7 +316,7 @@ pub(crate) async fn controller_recover_groups(
         let name = group.name.clone();
         let result = async {
             let spec = RunSpec { objective: format!("Recover {name}"), criteria: "Codex will reconstruct the acceptance criteria.".into(),
-                verification_command: verification_command.clone(), token_budget, model_settings: None, existing_thread_id: None };
+                verification_command: verification_command.clone(), token_budget, attachment_folder: None, model_settings: None, existing_thread_id: None };
             spec.validate()?;
             if queue_owner(&server, &launch).await? != owner { return Err("The Codex workspace changed. Review source permissions.".into()); }
             let mut public = HashSet::new();
@@ -1047,8 +1047,10 @@ pub(crate) fn controller_state(controller: State<'_, ControllerState>) -> Result
 #[tauri::command]
 pub(crate) async fn controller_start(
     workspace_id: String,
-    spec: RunSpec,
+    mut spec: RunSpec,
     expected_access_mode: Option<String>,
+    attachment_sources: Option<Vec<String>>,
+    app: AppHandle,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
@@ -1064,6 +1066,14 @@ pub(crate) async fn controller_start(
         .cloned()
         .ok_or("Select a repository first.")?;
     let handle = controller.handle.as_ref().map_err(Clone::clone)?;
+    if spec.attachment_folder.is_some() {
+        return Err("Choose objective attachments through the file picker.".into());
+    }
+    spec.validate()?;
+    if let Some(sources) = attachment_sources.filter(|paths| !paths.is_empty()) {
+        spec.attachment_folder = Some(crate::workspaces::copy_attachments(&app, sources).await?);
+        spec.validate()?;
+    }
     if spec.existing_thread_id.is_some() {
         let launch = launch(&state).await;
         if expected_access_mode.is_some_and(|mode| mode != launch.access_mode) {

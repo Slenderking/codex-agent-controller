@@ -48,7 +48,13 @@ async fn run_gh_command(repo_root: &Path, args: &[&str]) -> Result<(String, Stri
         .current_dir(repo_root)
         .output()
         .await
-        .map_err(|e| format!("Failed to run gh: {e}"))?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "GitHub CLI (gh) was not found on PATH. You can initialize Git locally without creating a GitHub repository.".into()
+            } else {
+                format!("Failed to run GitHub CLI: {error}")
+            }
+        })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();

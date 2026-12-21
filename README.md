@@ -16,7 +16,7 @@ The [implementation plan](docs/implementation-plan.md) describes the acceptance 
 
 ## Chat with Codex
 
-Open **Chats** in local mode. Choose **New chat** for a chat without a project, or choose a project folder before sending. The composer uses the installed Codex runtime and its model, reasoning, access, skills and connected app controls. **Attach files** sends images as image inputs and adds local paths for other files, which Codex reads with the selected access.
+Open **Chats** in local mode. Choose **New chat** for a chat without a project, or choose a project folder before sending. The composer uses the installed Codex runtime and its model, reasoning, access, skills and connected app controls. The paperclip attaches local files before sending. In Chats and conversation views, images selected with the picker are passed to Codex as image inputs. The objective form accepts attachments next to the verification command. The controller copies selected documents and objective files into local app storage and gives Codex access through its existing file tools. These copies remain available for saved conversations and objectives.
 
 The chat library checks read access with Codex before listing conversations, including older local threads that lack workspace ownership metadata. It uses Codex's native project list when available and reads older local project metadata as a fallback. It keeps the original conversation IDs. Use **Refresh local chats** after changing projects in the official app. Importing the list does not start a conversation or an objective.
 

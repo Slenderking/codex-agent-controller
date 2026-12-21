@@ -49,6 +49,11 @@ export function buildHomeUsageViewModel({
   const last7Days = usageDays.slice(-7);
   const last7Tokens = last7Days.reduce((total, day) => total + day.totalTokens, 0);
   const last7Input = last7Days.reduce((total, day) => total + day.inputTokens, 0);
+  const last7Output = last7Days.reduce((total, day) => total + day.outputTokens, 0);
+  const last30Input = usageDays.reduce((total, day) => total + day.inputTokens, 0);
+  const last30Output = usageDays.reduce((total, day) => total + day.outputTokens, 0);
+  const tokenCaption = (input: number, output: number) =>
+    `${formatCount(input)} input · ${formatCount(output)} output`;
   const last7Cached = last7Days.reduce(
     (total, day) => total + day.cachedInputTokens,
     0,
@@ -112,22 +117,20 @@ export function buildHomeUsageViewModel({
             value: formatCompactNumber(latestUsageDay?.totalTokens ?? 0),
             suffix: "tokens",
             caption: latestUsageDay
-              ? `${formatDayLabel(latestUsageDay.day)} · ${formatCount(
-                  latestUsageDay.inputTokens,
-                )} in / ${formatCount(latestUsageDay.outputTokens)} out`
+              ? tokenCaption(latestUsageDay.inputTokens, latestUsageDay.outputTokens)
               : "Latest available day",
           },
           {
             label: "Last 7 days",
             value: formatCompactNumber(usageTotals?.last7DaysTokens ?? last7Tokens),
             suffix: "tokens",
-            caption: `Avg ${formatCompactNumber(usageTotals?.averageDailyTokens)} / day`,
+            caption: tokenCaption(last7Input, last7Output),
           },
           {
             label: "Last 30 days",
             value: formatCompactNumber(usageTotals?.last30DaysTokens ?? last7Tokens),
             suffix: "tokens",
-            caption: `Total ${formatCount(usageTotals?.last30DaysTokens ?? last7Tokens)}`,
+            caption: tokenCaption(last30Input, last30Output),
           },
           {
             label: "Cache hit rate",

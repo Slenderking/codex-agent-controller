@@ -80,7 +80,8 @@ import {
 import { useAppShellOrchestration } from "@app/orchestration/useLayoutOrchestration";
 import { normalizeCodexArgsInput } from "@/utils/codexArgsInput";
 import { subscribeTrayOpenThread } from "@services/events";
-import { pickChatFiles } from "@services/tauri";
+import { pickChatFiles, stageChatAttachments } from "@services/tauri";
+import { withLocalAttachments } from "@/features/composer/utils/localAttachments";
 import { ChatLibrary } from "@/features/chats/ChatLibrary";
 import { objectiveRequest } from "@/features/chats/chatCatalog";
 import { useLocalChats } from "@/features/chats/useLocalChats";
@@ -571,9 +572,12 @@ export default function MainApp() {
     successSoundUrl,
     errorSoundUrl,
   });
+  const isChatScratch = Boolean(activeWorkspace && /\/io\.github\.slenderking\.codex-agent-controller(?:-preview)?\/chat-files$/i
+    .test(normalizeRootPath(activeWorkspace.path)));
+  const gitWorkspace = isChatScratch ? null : activeWorkspace;
   const gitState = useMainAppGitState({
-    activeWorkspace,
-    activeWorkspaceId,
+    activeWorkspace: gitWorkspace,
+    activeWorkspaceId: gitWorkspace?.id ?? null,
     activeItems,
     activeThreadId,
     activeTab,
@@ -1380,6 +1384,13 @@ export default function MainApp() {
     (normalizeRootPath(activeWorkspace.path) === normalizeRootPath(localChats.context.scratch) ||
       (activeThreadId && localChats.context.projectless.includes(activeThreadId))));
   const chatScopeKey = JSON.stringify([activeWorkspaceId, activeThreadId]);
+  const [composerFilesByScope, setComposerFilesByScope] = useState<Record<string, string[]>>({});
+  const composerFiles = composerFilesByScope[chatScopeKey] ?? [];
+  const setComposerFiles = (update: (files: string[]) => string[]) => {
+    setComposerFilesByScope((previous) => ({
+      ...previous, [chatScopeKey]: update(previous[chatScopeKey] ?? []),
+    }));
+  };
   const currentChatScope = useRef(chatScopeKey);
   currentChatScope.current = chatScopeKey;
   const draftChatObjective = async (text = "") => {
@@ -1413,11 +1424,21 @@ export default function MainApp() {
       setOpeningChatObjective(false);
     }
   };
-  const sendFromChat: typeof handleComposerSendWithDraftStart = (text, images, mentions, intent) => {
-    const request = showChats && !images.length && !mentions?.length ? objectiveRequest(text) : null;
-    return request === null
-      ? handleComposerSendWithDraftStart(text, images, mentions, intent)
-      : draftChatObjective(request);
+  const sendFromComposer: typeof handleComposerSendWithDraftStart = async (text, images, mentions, intent) => {
+    const request = showChats && !images.length && !composerFiles.length && !mentions?.length ? objectiveRequest(text) : null;
+    if (request !== null) return draftChatObjective(request);
+    if (!composerFiles.length) return handleComposerSendWithDraftStart(text, images, mentions, intent);
+    try {
+      const directory = await stageChatAttachments(composerFiles);
+      if (currentChatScope.current !== chatScopeKey) return;
+      await handleComposerSendWithDraftStart(withLocalAttachments(text, directory), images, mentions, intent);
+      setComposerFiles((current) => current.filter((file) => !composerFiles.includes(file)));
+    } catch (failure) {
+      alertError(String(failure));
+      if (currentChatScope.current === chatScopeKey && text) {
+        composerWorkspaceState.setComposerInsert({ id: crypto.randomUUID(), text, createdAt: Date.now() });
+      }
+    }
   };
   const attachChatFiles = async () => {
     setChatActionError("");
@@ -1428,12 +1449,10 @@ export default function MainApp() {
       composerWorkspaceState.attachImages(paths.filter(isImage));
       const documents = paths.filter((path) => !isImage(path));
       if (documents.length) {
-        const references = documents.map((path) => `- ${JSON.stringify(path)}`).join("\n");
-        composerWorkspaceState.handleDraftChange([composerWorkspaceState.activeDraft, `Local attachments\n${references}`]
-          .filter(Boolean).join("\n\n"));
+        setComposerFiles((current) => [...new Set([...current, ...documents])]);
       }
     } catch (failure) {
-      setChatActionError(String(failure));
+      alertError(String(failure));
     }
   };
 
@@ -1577,7 +1596,7 @@ export default function MainApp() {
   const hasGitRootOverride =
     typeof gitRootOverride === "string" && gitRootOverride.trim().length > 0;
   const showGitInitBanner =
-    Boolean(activeWorkspace) && !hasGitRootOverride && isMissingRepo(gitStatus.error);
+    Boolean(gitWorkspace) && !hasGitRootOverride && isMissingRepo(gitStatus.error);
   const displayNodes = useMainAppDisplayNodes({
     showCompactCodexThreadActions,
     handleMobileThreadRefresh,
@@ -1588,9 +1607,10 @@ export default function MainApp() {
     isCompact,
     rightPanelCollapsed,
     sidebarToggleProps,
-    workspaceHomeProps: activeWorkspace
+    workspaceHomeProps: gitWorkspace
       ? {
-          workspace: activeWorkspace,
+          workspace: gitWorkspace,
+          localFileAttachments: localChatsAvailable,
           showGitInitBanner,
           initGitRepoLoading,
           onInitGitRepo: modalActions.openInitGitRepoPrompt,
@@ -1835,7 +1855,7 @@ export default function MainApp() {
     confirmCommit,
     updateCustomInstructions,
     confirmCustom,
-    handleComposerSendWithDraftStart: showChats ? sendFromChat : handleComposerSendWithDraftStart,
+    handleComposerSendWithDraftStart: sendFromComposer,
     interruptTurn,
     terminalOpen,
     debugOpen,
@@ -1894,6 +1914,12 @@ export default function MainApp() {
     ...layoutSurfaces,
     primary: {
       ...layoutSurfaces.primary,
+      composerProps: localChatsAvailable && layoutSurfaces.primary.composerProps ? {
+        ...layoutSurfaces.primary.composerProps,
+        selectedFiles: composerFiles,
+        onPickFiles: () => void attachChatFiles(),
+        onRemoveFile: (path) => setComposerFiles((current) => current.filter((file) => file !== path)),
+      } : layoutSurfaces.primary.composerProps,
       messagesProps: chatHistory ? {
         ...layoutSurfaces.primary.messagesProps,
         threadId: chatHistory.id,
@@ -1944,7 +1970,6 @@ export default function MainApp() {
         <button type="button" className="ghost" onClick={() => void localChats.chooseFolder()}>
           {activeThreadId ? "New chat in folder" : "Choose folder"}
         </button>
-        {showComposer && <button type="button" className="ghost" onClick={() => void attachChatFiles()}>Attach files</button>}
         <button type="button" className="ghost" disabled={openingChatObjective}
           aria-expanded={Boolean(showChatObjective)} onClick={() => {
             if (showChatObjective) setChatObjective(null);
@@ -1977,7 +2002,8 @@ export default function MainApp() {
       : remoteThreadConnectionState;
   const mainAppShellProps = useMainAppShellProps({
     shell: {
-      appClassName,
+      appClassName: isChatScratch || chatHistory?.viewOnly || (showChats && !activeWorkspace)
+        ? `${appClassName} is-projectless-chat` : appClassName,
       isResizing,
       appStyle,
       appRef,
@@ -1988,7 +2014,7 @@ export default function MainApp() {
       mobileSetupWizardProps,
     },
     gitHubPanelDataProps: {
-      activeWorkspace,
+      activeWorkspace: gitWorkspace,
       gitPanelMode,
       shouldLoadDiffs,
       diffSource,
@@ -2017,10 +2043,10 @@ export default function MainApp() {
       updateToastNode,
       errorToastsNode,
       homeNode,
-      mainHeaderNode,
+      mainHeaderNode: isChatScratch ? null : mainHeaderNode,
       tabletNavNode,
       tabBarNode,
-      gitDiffPanelNode,
+      gitDiffPanelNode: isChatScratch || chatHistory?.viewOnly ? null : gitDiffPanelNode,
       gitDiffViewerNode,
       planPanelNode,
       debugPanelNode,

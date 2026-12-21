@@ -6,6 +6,7 @@ import type {
   WorkspaceInfo,
 } from "../../../types";
 import { generateRunMetadata } from "../../../services/tauri";
+import { withLocalAttachments } from "@/features/composer/utils/localAttachments";
 
 export type WorkspaceRunMode = "local" | "worktree";
 
@@ -388,15 +389,16 @@ export function useWorkspaceHome({
     [],
   );
 
-  const startRun = useCallback(async (images: string[] = []) => {
+  const startRun = useCallback(async (images: string[] = [], attachmentFolder?: string) => {
     if (!activeWorkspaceId || !activeWorkspace) {
       return false;
     }
     const prompt = draft.trim();
     const hasImages = images.length > 0;
-    if ((!prompt && !hasImages) || isSubmitting) {
+    if ((!prompt && !hasImages && !attachmentFolder) || isSubmitting) {
       return false;
     }
+    const sentPrompt = attachmentFolder ? withLocalAttachments(prompt, attachmentFolder) : prompt;
 
     const selectedModels = Object.entries(modelSelections)
       .filter(([modelId, count]) => count > 0 && modelLookup.has(modelId))
@@ -498,7 +500,7 @@ export function useWorkspaceHome({
           const localModel = selectedModelId
             ? modelLookup.get(selectedModelId)?.model ?? null
             : null;
-          await sendUserMessageToThread(activeWorkspace, threadId, prompt, images, {
+          await sendUserMessageToThread(activeWorkspace, threadId, sentPrompt, images, {
             model: localModel,
             effort,
             serviceTier,
@@ -565,7 +567,7 @@ export function useWorkspaceHome({
               await sendUserMessageToThread(
                 worktreeWorkspace,
                 threadId,
-                prompt,
+                sentPrompt,
                 images,
                 {
                   model: selection.model?.model ?? selection.modelId,

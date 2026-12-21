@@ -181,6 +181,19 @@ details.controller-account-history {
   resize: vertical;
 }
 
+.controller-form .controller-objective-text {
+  line-height: 1.5;
+  padding: 9px 10px;
+}
+
+.controller-form .controller-verification-text {
+  font-family: var(--code-font-family);
+}
+
+.controller-attachments > button {
+  margin-bottom: 4px;
+}
+
 .controller-form .controller-budget {
   max-width: 13rem;
 }
