@@ -20,6 +20,7 @@ export type RunSpec = {
   criteria: string;
   verificationCommand: string[];
   tokenBudget: number;
+  attachmentFolder?: string;
   modelSettings?: ObjectiveModelSettings;
   existingThreadId?: string;
 };

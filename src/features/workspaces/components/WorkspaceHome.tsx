@@ -37,6 +37,7 @@ import { WorkspaceHomeGitInitBanner } from "./WorkspaceHomeGitInitBanner";
 import { buildIconPath } from "./workspaceHomeHelpers";
 import { useWorkspaceHomeSuggestionsStyle } from "../hooks/useWorkspaceHomeSuggestionsStyle";
 import type { ThreadStatusById } from "../../../utils/threadStatus";
+import { pickChatFiles, stageChatAttachments } from "@services/tauri";
 
 type WorkspaceHomeProps = {
   workspace: WorkspaceInfo;
@@ -48,7 +49,8 @@ type WorkspaceHomeProps = {
   recentThreadsUpdatedAt: number | null;
   prompt: string;
   onPromptChange: (value: string) => void;
-  onStartRun: (images?: string[]) => Promise<boolean>;
+  onStartRun: (images?: string[], attachmentFolder?: string) => Promise<boolean>;
+  localFileAttachments?: boolean;
   runMode: WorkspaceRunMode;
   onRunModeChange: (mode: WorkspaceRunMode) => void;
   models: ModelOption[];
@@ -112,6 +114,7 @@ export function WorkspaceHome({
   prompt,
   onPromptChange,
   onStartRun,
+  localFileAttachments = false,
   runMode,
   onRunModeChange,
   models,
@@ -163,6 +166,22 @@ export function WorkspaceHome({
   onAgentMdRefresh,
   onAgentMdSave,
 }: WorkspaceHomeProps) {
+  const [pickedFiles, setPickedFiles] = useState<{ workspaceId: string; paths: string[] } | null>(null);
+  const [attachmentError, setAttachmentError] = useState("");
+  const [stagingAttachments, setStagingAttachments] = useState(false);
+  const selectedFiles = pickedFiles?.workspaceId === workspace.id ? pickedFiles.paths : [];
+  const attachmentWorkspace = useRef(workspace.id);
+  attachmentWorkspace.current = workspace.id;
+  const pickLocalFiles = async () => {
+    try {
+      const paths = await pickChatFiles();
+      if (attachmentWorkspace.current !== workspace.id) return;
+      setPickedFiles({ workspaceId: workspace.id, paths: [...new Set([...selectedFiles, ...paths])] });
+      setAttachmentError("");
+    } catch (failure) {
+      setAttachmentError(String(failure));
+    }
+  };
   const [showIcon, setShowIcon] = useState(true);
   const [selectionStart, setSelectionStart] = useState<number | null>(null);
   const iconPath = useMemo(() => buildIconPath(workspace.path), [workspace.path]);
@@ -225,7 +244,7 @@ export function WorkspaceHome({
   } = usePromptHistory({
     historyKey: workspace.id,
     text: prompt,
-    hasAttachments: activeImages.length > 0,
+    hasAttachments: activeImages.length > 0 || selectedFiles.length > 0,
     disabled: isSubmitting,
     isAutocompleteOpen,
     textareaRef,
@@ -288,7 +307,7 @@ export function WorkspaceHome({
   ]);
 
   const handleRunSubmit = async () => {
-    if (!prompt.trim() && activeImages.length === 0) {
+    if (stagingAttachments || (!prompt.trim() && activeImages.length === 0 && selectedFiles.length === 0)) {
       return;
     }
     if (isDictationBusy) {
@@ -296,13 +315,30 @@ export function WorkspaceHome({
     }
 
     const trimmed = prompt.trim();
-    const didStart = await onStartRun(activeImages);
+    let didStart: boolean;
+    if (selectedFiles.length) {
+      setStagingAttachments(true);
+      setAttachmentError("");
+      try {
+        const directory = await stageChatAttachments(selectedFiles);
+        if (attachmentWorkspace.current !== workspace.id) return;
+        didStart = await onStartRun(activeImages, directory);
+      } catch (failure) {
+        setAttachmentError(String(failure));
+        return;
+      } finally {
+        setStagingAttachments(false);
+      }
+    } else {
+      didStart = await onStartRun(activeImages);
+    }
     if (didStart) {
       if (trimmed) {
         recordHistory(trimmed);
       }
       resetHistoryNavigation();
       clearActiveImages();
+      setPickedFiles(null);
     }
   };
 
@@ -384,13 +420,14 @@ export function WorkspaceHome({
       {!isMobilePlatform() && <ProjectRecoveryPanel key={workspace.id} workspace={workspace} />}
 
       <div className="workspace-home-composer">
+        {attachmentError && <p className="controller-error" role="alert">{attachmentError}</p>}
         <div className="composer">
           <ComposerInput
             text={prompt}
-            disabled={isSubmitting}
+            disabled={isSubmitting || stagingAttachments}
             sendLabel="Send"
             canStop={false}
-            canSend={prompt.trim().length > 0 || activeImages.length > 0}
+            canSend={prompt.trim().length > 0 || activeImages.length > 0 || selectedFiles.length > 0}
             isProcessing={isSubmitting}
             onStop={() => {}}
             onSend={() => {
@@ -407,6 +444,9 @@ export function WorkspaceHome({
             dictationHint={dictationHint}
             onDismissDictationHint={onDismissDictationHint}
             attachments={activeImages}
+            selectedFiles={selectedFiles}
+            onPickFiles={localFileAttachments ? () => void pickLocalFiles() : undefined}
+            onRemoveFile={(path) => setPickedFiles({ workspaceId: workspace.id, paths: selectedFiles.filter((file) => file !== path) })}
             onAddAttachment={() => {
               void pickImages();
             }}

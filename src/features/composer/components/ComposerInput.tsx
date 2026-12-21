@@ -13,6 +13,8 @@ import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
 import Mic from "lucide-react/dist/esm/icons/mic";
 import Square from "lucide-react/dist/esm/icons/square";
 import X from "lucide-react/dist/esm/icons/x";
+import Paperclip from "lucide-react/dist/esm/icons/paperclip";
+import { SelectedFiles } from "./SelectedFiles";
 import { useComposerImageDrop } from "../hooks/useComposerImageDrop";
 import { ComposerMobileActionsMenu } from "./ComposerMobileActionsMenu";
 import { ComposerSuggestionsPopover } from "./ComposerSuggestionsPopover";
@@ -44,6 +46,9 @@ type ComposerInputProps = {
   onDismissDictationHint?: () => void;
   attachments?: string[];
   onAddAttachment?: () => void;
+  selectedFiles?: string[];
+  onPickFiles?: () => void;
+  onRemoveFile?: (path: string) => void;
   onAttachImages?: (paths: string[]) => void;
   onRemoveAttachment?: (path: string) => void;
   onTextChange: (next: string, selectionStart: number | null) => void;
@@ -101,6 +106,9 @@ export function ComposerInput({
   dictationHint = null,
   onDismissDictationHint,
   attachments = [],
+  selectedFiles = [],
+  onPickFiles,
+  onRemoveFile,
   onAddAttachment,
   onAttachImages,
   onRemoveAttachment,
@@ -241,6 +249,7 @@ export function ComposerInput({
           disabled={disabled}
           onRemoveAttachment={onRemoveAttachment}
         />
+        <SelectedFiles files={selectedFiles} disabled={disabled} onRemove={onRemoveFile} />
         <div className="composer-input-row">
           <button
             type="button"
@@ -252,6 +261,10 @@ export function ComposerInput({
           >
             <ImagePlus size={14} aria-hidden />
           </button>
+          {onPickFiles && <button type="button" className="composer-attach composer-attach-files"
+            onClick={onPickFiles} disabled={disabled} aria-label="Attach files" title="Attach files">
+            <Paperclip size={14} aria-hidden />
+          </button>}
           <ComposerMobileActionsMenu
             disabled={disabled}
             handleMobileAttachClick={handleMobileAttachClick}

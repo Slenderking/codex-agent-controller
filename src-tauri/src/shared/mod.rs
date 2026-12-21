@@ -34,3 +34,4 @@ pub(crate) mod recovery_batch;
 pub(crate) mod recovery_history;
 #[cfg(desktop)]
 pub(crate) mod recovery_codex;
+pub(crate) mod local_attachments;

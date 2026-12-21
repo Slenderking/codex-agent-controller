@@ -8,10 +8,12 @@ import {
   controlObjective,
   getControllerEnvironment,
   getControllerRun,
+  pickChatFiles,
   startObjective,
   switchControllerWorkspace,
 } from "@services/tauri";
 import type { AccessMode, WorkspaceInfo } from "@/types";
+import { SelectedFiles } from "@/features/composer/components/SelectedFiles";
 import type { ControllerEnvironment, ControllerRun, ObjectiveModelOption, ObjectiveModelSettings, RunPhase } from "./types";
 import "./controller.css";
 
@@ -75,6 +77,7 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
   const [currentRun, setCurrentRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [files, setFiles] = useState<string[]>([]);
   const [adopt, setAdopt] = useState(Boolean(conversation));
   const [expanded, setExpanded] = useState(Boolean(conversation));
   const [error, setError] = useState("");
@@ -166,8 +169,10 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
         ...(modelSettings ? { modelSettings } : {}),
         ...(adopt ? { existingThreadId: conversation?.id ?? String(values.get("threadId") ?? "").trim() } : {}),
       };
-      if (conversation) await startObjective(workspace.id, spec, conversation.accessMode);
+      if (files.length) await startObjective(workspace.id, spec, conversation?.accessMode, files);
+      else if (conversation) await startObjective(workspace.id, spec, conversation.accessMode);
       else await startObjective(workspace.id, spec);
+      setFiles([]);
       if (!conversation) setAdopt(false);
     });
   };
@@ -204,6 +209,7 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
             <strong>{run.spec.objective}</strong>
             <div>{run.detail}</div>
             <div className="controller-path">{run.worktree}</div>
+            {run.spec.attachmentFolder && <div className="controller-path" title={run.spec.attachmentFolder}>Objective files · {run.spec.attachmentFolder}</div>}
             {run.model && <div>Model · {run.model}{run.reasoningEffort && ` · ${effortLabel(run.reasoningEffort)} reasoning`}</div>}
             {run.spec.modelSettings && <div>Requested · {run.spec.modelSettings.model ?? "Workspace preference"}
               {run.spec.modelSettings.reasoningEffort && ` · ${effortLabel(run.spec.modelSettings.reasoningEffort)} reasoning`}
@@ -240,11 +246,21 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
           <form key={`${workspace.id}:${adopt ? "existing" : "new"}`} className="controller-form" onSubmit={start}>
             {adopt && !conversation && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID" required /></label>}
 
-            <label>Objective<textarea name="objective" rows={2} maxLength={2400} defaultValue={conversation?.objective} required /></label>
-            <label>Acceptance criteria<textarea name="criteria" rows={2} maxLength={1100} required /></label>
+            <label>Objective<textarea className="controller-objective-text" name="objective" rows={8} maxLength={2400} defaultValue={conversation?.objective} required /></label>
+            <label>Acceptance criteria<textarea className="controller-objective-text" name="criteria" rows={7} maxLength={1100} required /></label>
             <label>Verification command
-              <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
+              <textarea className="controller-objective-text controller-verification-text" name="command" rows={6} placeholder={"Executable on the first line\nOne argument per line"} required />
             </label>
+            <div className="controller-attachments">
+              <button type="button" className="ghost" disabled={busy} onClick={() => void execute(async () => {
+                const selected = await pickChatFiles();
+                const next = [...new Set([...files, ...selected])];
+                if (next.length > 20) throw new Error("An objective can attach up to 20 files.");
+                setFiles(next);
+              })}>Attach files</button>
+              <SelectedFiles files={files} disabled={busy}
+                onRemove={(path) => setFiles((previous) => previous.filter((file) => file !== path))} />
+            </div>
             {session && <div className="settings-help">
               {session.email ?? "ChatGPT"} · {session.workspaces.find((item) =>
                 item.accountId === session.selectedWorkspaceAccountId)?.name || "Selected workspace"}

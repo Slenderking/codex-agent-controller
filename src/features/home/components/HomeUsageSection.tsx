@@ -247,21 +247,35 @@ export function HomeUsageSection({
                 const value =
                   usageMetric === "tokens" ? day.totalTokens : day.agentTimeMs ?? 0;
                 const height = Math.max(6, Math.round((value / maxUsageValue) * 100));
+                const cached = Math.min(day.inputTokens, day.cachedInputTokens);
+                const segments = [
+                  { kind: "output", count: day.outputTokens },
+                  { kind: "input", count: day.inputTokens - cached },
+                  { kind: "cached", count: cached },
+                ];
                 const tooltip =
                   usageMetric === "tokens"
-                    ? `${formatDayLabel(day.day)} · ${formatCount(day.totalTokens)} tokens`
+                    ? `${formatDayLabel(day.day)} · ${formatCount(day.totalTokens)} tokens\n${formatCount(day.inputTokens)} input (${formatCount(cached)} cached) · ${formatCount(day.outputTokens)} output`
                     : `${formatDayLabel(day.day)} · ${formatDuration(day.agentTimeMs ?? 0)} agent time`;
                 return (
-                  <div className="home-usage-bar" key={day.day} data-value={tooltip}>
-                    <span
-                      className="home-usage-bar-fill"
-                      style={{ height: `${height}%` }}
-                    />
+                  <div className="home-usage-bar" key={day.day} data-value={tooltip}
+                    tabIndex={0} role="img" aria-label={tooltip.replace("\n", " · ")}>
+                    {usageMetric === "tokens" && value > 0
+                      ? <span className="home-usage-bar-stack" style={{ height: `${height}%` }} aria-hidden>
+                        {segments.map(({ kind, count }) => count > 0 && <span key={kind}
+                          className={`home-usage-token-${kind}`} style={{ flex: count }} />)}
+                      </span>
+                      : <span className="home-usage-bar-fill" style={{ height: `${height}%` }} aria-hidden />}
                     <span className="home-usage-bar-label">{formatDayLabel(day.day)}</span>
                   </div>
                 );
               })}
             </div>
+            {usageMetric === "tokens" && <div className="home-usage-token-legend" aria-label="Token breakdown">
+              <span><i className="home-usage-token-cached" />Cached input</span>
+              <span><i className="home-usage-token-input" />Uncached input</span>
+              <span><i className="home-usage-token-output" />Output</span>
+            </div>}
           </div>
           <div className="home-usage-insights">
             {usageInsights.map((card) => (

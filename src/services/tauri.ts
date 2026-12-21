@@ -12,8 +12,8 @@ export function getControllerRun() {
   return invoke<ControllerRun | null>("controller_state");
 }
 
-export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode) {
-  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode });
+export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode, attachmentSources?: string[]) {
+  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode, attachmentSources });
 }
 
 export function controlObjective(action: "pause" | "stop" | "resume") {
@@ -186,6 +186,10 @@ export function manageLocalChat(workspaceId: string, threadId: string, action: "
 export async function pickChatFiles(): Promise<string[]> {
   const selection = await open({ multiple: true });
   return selection ? (Array.isArray(selection) ? selection : [selection]) : [];
+}
+
+export function stageChatAttachments(sources: string[]) {
+  return invoke<string>("stage_chat_attachments", { sources });
 }
 
 export async function pickWorkspacePaths(): Promise<string[]> {

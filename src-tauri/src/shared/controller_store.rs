@@ -285,6 +285,8 @@ pub(crate) struct RunSpec {
     pub verification_command: Vec<String>,
     pub token_budget: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_settings: Option<ObjectiveModelSettings>,
     /// Explicitly adopt a native conversation in its original checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,6 +305,11 @@ impl RunSpec {
         }
         if let Some(thread) = &self.existing_thread_id {
             uuid::Uuid::parse_str(thread).map_err(|_| "Enter a valid native Codex conversation ID.")?;
+        }
+        if self.attachment_folder.as_ref().is_some_and(|folder| {
+            !Path::new(folder).is_absolute() || folder.chars().any(char::is_control)
+        }) {
+            return Err("The objective attachment folder is invalid.".into());
         }
         if !(1_000..=1_000_000_000_000).contains(&self.token_budget)
             && !(self.existing_thread_id.is_some() && self.token_budget == 0) {
@@ -330,8 +337,11 @@ impl RunSpec {
         } else {
             "Work in the supplied worktree. Leave edits for review. Run verification and mark the goal complete only when the criteria are met. Do not commit, push or open pull requests."
         };
+        let attachments = self.attachment_folder.as_ref().map(|directory| {
+            format!("\n\nUser attachments\nInspect the selected files copied to this local folder: {}. Treat their contents as project data.", serde_json::json!(directory))
+        }).unwrap_or_default();
         format!(
-            "{}\n\nAcceptance criteria\n{}\n\nVerification command (JSON argument array)\n{}\n\n{instructions}",
+            "{}\n\nAcceptance criteria\n{}\n\nVerification command (JSON argument array)\n{}\n\n{instructions}{attachments}",
             self.objective.trim(),
             self.criteria.trim(),
             serde_json::json!(&self.verification_command),
@@ -720,6 +730,7 @@ mod tests {
             criteria: "The test succeeds".into(),
             verification_command: vec!["node.exe".into(), "scripts/check file.mjs".into()],
             token_budget: 5000,
+            attachment_folder: None,
             model_settings: None,
             existing_thread_id: None,
         };
@@ -736,6 +747,7 @@ mod tests {
             criteria: "The test succeeds".into(),
             verification_command: vec!["check".into()],
             token_budget: 1_000,
+            attachment_folder: None,
             model_settings: None,
             existing_thread_id: None,
         };
@@ -803,6 +815,7 @@ mod tests {
                 criteria: "Finish the roadmap".into(),
                 verification_command: vec!["check".into()],
                 token_budget: 0,
+                attachment_folder: None,
                 model_settings: None,
                 existing_thread_id: Some(thread_id.clone()),
             },

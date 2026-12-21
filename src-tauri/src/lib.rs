@@ -190,6 +190,7 @@ pub fn run() {
             workspaces::is_workspace_path_dir,
             workspaces::add_workspace,
             workspaces::local_chat_context,
+            workspaces::stage_chat_attachments,
             workspaces::local_chat_history,
             workspaces::manage_local_chat,
             workspaces::add_workspace_from_git_url,

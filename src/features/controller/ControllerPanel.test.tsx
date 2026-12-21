@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { controlObjective, getControllerEnvironment, getControllerRun, startObjective } from "@services/tauri";
+import { controlObjective, getControllerEnvironment, getControllerRun, pickChatFiles, startObjective } from "@services/tauri";
 import type { WorkspaceInfo } from "@/types";
 import type { ControllerRun } from "./types";
 import { ControllerPanel } from "./ControllerPanel";
@@ -10,6 +10,7 @@ vi.mock("@services/tauri", () => ({
   controlObjective: vi.fn(),
   getControllerEnvironment: vi.fn(),
   getControllerRun: vi.fn(),
+  pickChatFiles: vi.fn(),
   startObjective: vi.fn(),
   switchControllerWorkspace: vi.fn(),
 }));
@@ -85,6 +86,26 @@ describe("ControllerPanel", () => {
       verificationCommand: ["node", "check.cjs"],
       tokenBudget: 1_000_000_000_000,
     }));
+  });
+
+  it("submits selected files with the objective and omits removed files", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(pickChatFiles).mockResolvedValue(["C:/attachments/roadmap.md", "C:/attachments/optional.pdf"]);
+    vi.mocked(startObjective).mockResolvedValue(undefined);
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove optional.pdf" }));
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Review the roadmap" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Record the review" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(startObjective).toHaveBeenCalledWith(
+      workspace.id, expect.objectContaining({ objective: "Review the roadmap" }), undefined, ["C:/attachments/roadmap.md"],
+    ));
   });
 
   it("selects explicit model and supported reasoning effort for this objective", async () => {

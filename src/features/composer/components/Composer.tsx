@@ -91,6 +91,9 @@ type ComposerProps = {
   historyKey?: string | null;
   attachedImages?: string[];
   onPickImages?: () => void;
+  selectedFiles?: string[];
+  onPickFiles?: () => void;
+  onRemoveFile?: (path: string) => void;
   onAttachImages?: (paths: string[]) => void;
   onRemoveImage?: (path: string) => void;
   prefillDraft?: QueuedMessage | null;
@@ -200,6 +203,9 @@ export const Composer = memo(function Composer({
   historyKey = null,
   attachedImages = [],
   onPickImages,
+  selectedFiles = [],
+  onPickFiles,
+  onRemoveFile,
   onAttachImages,
   onRemoveImage,
   prefillDraft = null,
@@ -251,7 +257,7 @@ export const Composer = memo(function Composer({
   const textareaRef = externalTextareaRef ?? internalRef;
   const editorSettings = editorSettingsProp ?? DEFAULT_EDITOR_SETTINGS;
   const isDictationBusy = dictationState !== "idle";
-  const canSend = text.trim().length > 0 || attachedImages.length > 0;
+  const canSend = text.trim().length > 0 || attachedImages.length > 0 || selectedFiles.length > 0;
   const isMac = isMacPlatform();
   const followUpShortcutLabel = isMac ? "Shift+Cmd+Enter" : "Shift+Ctrl+Enter";
   const effectiveFollowUpBehavior: FollowUpMessageBehavior =
@@ -373,7 +379,7 @@ export const Composer = memo(function Composer({
   } = usePromptHistory({
     historyKey,
     text,
-    hasAttachments: attachedImages.length > 0,
+    hasAttachments: attachedImages.length > 0 || selectedFiles.length > 0,
     disabled,
     isAutocompleteOpen: suggestionsOpen,
     textareaRef,
@@ -394,7 +400,7 @@ export const Composer = memo(function Composer({
       return;
     }
     const trimmed = text.trim();
-    if (!trimmed && attachedImages.length === 0) {
+    if (!canSend) {
       return;
     }
     if (trimmed) {
@@ -412,6 +418,7 @@ export const Composer = memo(function Composer({
   }, [
     appMentionBindings,
     attachedImages,
+    canSend,
     disabled,
     onSend,
     recordHistory,
@@ -640,6 +647,9 @@ export const Composer = memo(function Composer({
         onDismissDictationHint={onDismissDictationHint}
         attachments={attachedImages}
         onAddAttachment={onPickImages}
+        selectedFiles={selectedFiles}
+        onPickFiles={onPickFiles}
+        onRemoveFile={onRemoveFile}
         onAttachImages={onAttachImages}
         onRemoveAttachment={onRemoveImage}
         onTextChange={handleTextChangeWithHistory}

@@ -1,7 +1,7 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::remote_backend;
 use crate::shared::{git_rpc, git_ui_core};
@@ -104,6 +104,7 @@ pub(crate) async fn init_git_repo(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    reject_private_chat_git(&app, &state, &workspace_id).await?;
     let request = git_rpc::InitGitRepoRequest {
         workspace_id: workspace_id.clone(),
         branch: branch.clone(),
@@ -133,6 +134,7 @@ pub(crate) async fn create_github_repo(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    reject_private_chat_git(&app, &state, &workspace_id).await?;
     let request = git_rpc::CreateGitHubRepoRequest {
         workspace_id: workspace_id.clone(),
         repo: repo.clone(),
@@ -147,6 +149,22 @@ pub(crate) async fn create_github_repo(
     );
     git_ui_core::create_github_repo_core(&state.workspaces, workspace_id, repo, visibility, branch)
         .await
+}
+
+async fn reject_private_chat_git(app: &AppHandle, state: &AppState, id: &str) -> Result<(), String> {
+    if remote_backend::is_remote_mode(state).await {
+        return Ok(());
+    }
+    let scratch = app.path().app_local_data_dir().map_err(|error| error.to_string())?.join("chat-files");
+    let workspaces = state.workspaces.lock().await;
+    if workspaces.get(id).is_some_and(|entry| {
+        let path = std::path::Path::new(&entry.path);
+        path == scratch.as_path() || path.canonicalize().ok()
+            .zip(scratch.canonicalize().ok()).is_some_and(|(path, scratch)| path.starts_with(scratch))
+    }) {
+        return Err("Choose a project folder before initializing Git or creating a GitHub repository.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]

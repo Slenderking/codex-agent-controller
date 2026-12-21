@@ -311,7 +311,9 @@ describe("Home", () => {
     const dayLabel = formatDayLabel("2026-01-20");
     expect(
       screen.getByText(dayLabel).closest(".home-usage-bar")?.getAttribute("data-value"),
-    ).toBe(`${dayLabel} · 36 tokens`);
+    ).toBe(`${dayLabel} · 36 tokens\n20 input (4 cached) · 16 output`);
+    expect(screen.getByText("Cached input")).toBeTruthy();
+    expect(screen.getByText("Uncached input")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Show previous week" }));
 
