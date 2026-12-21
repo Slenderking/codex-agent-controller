@@ -63,7 +63,10 @@ function ObjectiveModelFields({ models }: { models: ObjectiveModelOption[] }) {
   </>;
 }
 
-export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
+export function ControllerPanel({ workspace, onOpenConversation }: {
+  workspace: WorkspaceInfo;
+  onOpenConversation?: (workspaceId: string, threadId: string) => void;
+}) {
   const [currentRun, setCurrentRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -185,7 +188,12 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
               {run.spec.modelSettings.reasoningEffort && ` · ${effortLabel(run.spec.modelSettings.reasoningEffort)} reasoning`}
               {" · "}{run.spec.modelSettings.fallback === "requireSelection" ? "Pause if unavailable" : "Eligible fallback allowed"}</div>}
             <div>{run.tokensUsed.toLocaleString()}{run.spec.tokenBudget > 0 ? ` of ${run.spec.tokenBudget.toLocaleString()}` : ""} tokens used</div>
-            {run.spec.existingThreadId && <div className="controller-path">Original conversation · {run.spec.existingThreadId}</div>}
+            {run.threadId && onOpenConversation && (
+              <button type="button" className="ghost"
+                onClick={() => run.threadId && onOpenConversation(workspace.id, run.threadId)}>
+                Open conversation
+              </button>
+            )}
             {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleString()}</div>}
             {run.evidence && <div>{run.evidence.independentReview
               ? `Independent verification recorded on ${run.evidence.head.slice(0, 8)}`

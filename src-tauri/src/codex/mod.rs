@@ -98,6 +98,10 @@ pub(crate) async fn resume_thread(
     app: AppHandle,
 ) -> Result<Value, String> {
     #[cfg(desktop)]
+    if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, true).await {
+        return result;
+    }
+    #[cfg(desktop)]
     crate::controller::check_thread(&app, &thread_id)?;
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
@@ -119,6 +123,10 @@ pub(crate) async fn read_thread(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
+    #[cfg(desktop)]
+    if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, false).await {
+        return result;
+    }
     if remote_backend::is_remote_mode(&*state).await {
         return remote_backend::call_remote(
             &*state,
@@ -254,7 +262,13 @@ pub(crate) async fn list_threads(
         .await;
     }
 
-    codex_core::list_threads_core(&state.sessions, workspace_id, cursor, limit, sort_key).await
+    let first_page = cursor.is_none();
+    let mut response = codex_core::list_threads_core(&state.sessions, workspace_id, cursor, limit, sort_key).await?;
+    #[cfg(desktop)]
+    if first_page {
+        crate::controller::include_conversation_in_thread_list(&app, &mut response);
+    }
+    Ok(response)
 }
 
 #[tauri::command]
@@ -357,7 +371,12 @@ pub(crate) async fn send_user_message(
     app: AppHandle,
 ) -> Result<Value, String> {
     #[cfg(desktop)]
-    crate::controller::check_thread(&app, &thread_id)?;
+    if crate::controller::check_thread(&app, &thread_id).is_err() {
+        let input = codex_core::build_turn_input_items(text, images, app_mentions)?;
+        let result = crate::controller::steer_owned_conversation(&app, &workspace_id, &thread_id, None, input)
+            .await.unwrap_or_else(|| Err("The objective conversation changed before sending.".into()))?;
+        return Ok(json!({"result":{"turn":{"id":result["result"]["turnId"]}}}));
+    }
     if remote_backend::is_remote_mode(&*state).await {
         let images = images.map(|paths| {
             paths
@@ -418,7 +437,11 @@ pub(crate) async fn turn_steer(
     app: AppHandle,
 ) -> Result<Value, String> {
     #[cfg(desktop)]
-    crate::controller::check_thread(&app, &thread_id)?;
+    if crate::controller::check_thread(&app, &thread_id).is_err() {
+        let input = codex_core::build_turn_input_items(text, images, app_mentions)?;
+        return crate::controller::steer_owned_conversation(&app, &workspace_id, &thread_id, Some(&turn_id), input)
+            .await.unwrap_or_else(|| Err("The objective conversation changed before sending.".into()));
+    }
     if remote_backend::is_remote_mode(&*state).await {
         let images = images.map(|paths| {
             paths

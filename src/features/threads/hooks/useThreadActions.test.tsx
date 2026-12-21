@@ -1279,6 +1279,28 @@ describe("useThreadActions", () => {
     });
   });
 
+  it("lists a controller worktree conversation under its assigned project", async () => {
+    vi.mocked(listThreads).mockResolvedValue({
+      result: {
+        data: [{
+          id: "controller-chat",
+          cwd: "C:/isolated/saved-worktree",
+          controllerWorkspaceId: workspace.id,
+          preview: "Autonomous objective",
+          updated_at: 5000,
+        }],
+        nextCursor: null,
+      },
+    });
+    const { result, dispatch } = renderActions();
+    await act(async () => { await result.current.listThreadsForWorkspace(workspace); });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      type: "setThreads",
+      workspaceId: workspace.id,
+      threads: [expect.objectContaining({ id: "controller-chat", name: "Autonomous objective" })],
+    }));
+  });
+
   it("matches windows namespace-prefixed workspace threads client-side", async () => {
     const windowsWorkspace: WorkspaceInfo = {
       ...workspace,

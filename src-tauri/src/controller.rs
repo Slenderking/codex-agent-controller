@@ -949,6 +949,64 @@ pub(crate) fn check_thread(app: &AppHandle, thread: &str) -> Result<(), String> 
     Ok(())
 }
 
+pub(crate) async fn open_owned_conversation(
+    app: &AppHandle,
+    state: &AppState,
+    workspace_id: &str,
+    thread_id: &str,
+    include_turns: bool,
+) -> Option<Result<Value, String>> {
+    let controller = app.try_state::<ControllerState>()?;
+    let handle = controller.handle.as_ref().ok()?;
+    let run = handle.conversation_run(workspace_id, thread_id)?;
+    Some(handle.conversation(run, launch(state).await, include_turns).await)
+}
+
+pub(crate) async fn steer_owned_conversation(
+    app: &AppHandle,
+    workspace_id: &str,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    input: Vec<Value>,
+) -> Option<Result<Value, String>> {
+    let controller = app.try_state::<ControllerState>()?;
+    let handle = controller.handle.as_ref().ok()?;
+    if !handle.owns_thread(thread_id) {
+        return None;
+    }
+    let Some(run) = handle.conversation_run(workspace_id, thread_id) else {
+        return Some(Err("Open the conversation under its assigned project before sending.".into()));
+    };
+    let Some(turn_id) = turn_id.or(run.turn_id.as_deref()) else {
+        return Some(Err("There is no active Codex turn. Resume the objective before sending a message.".into()));
+    };
+    Some(handle.command(RunCommand::Steer {
+        run_id: run.id, turn_id: turn_id.into(), input,
+    }).await.map(|()| json!({"result":{"turnId":turn_id}})))
+}
+
+pub(crate) fn include_conversation_in_thread_list(app: &AppHandle, response: &mut Value) {
+    let Some(run) = app.try_state::<ControllerState>()
+        .and_then(|state| state.handle.as_ref().ok()?.state())
+        .filter(|run| run.spec.existing_thread_id.is_none())
+    else { return };
+    let Some(thread) = run.thread_id else { return };
+    let Some(data) = response.pointer_mut("/result/data").and_then(Value::as_array_mut) else { return };
+    if let Some(row) = data.iter_mut().find(|row| row["id"] == thread) {
+        row["controllerWorkspaceId"] = json!(run.workspace_id);
+    } else {
+        data.insert(0, json!({
+            "id": thread,
+            "cwd": crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()),
+            "controllerWorkspaceId": run.workspace_id,
+            "preview": "Autonomous objective",
+            "updatedAt": run.context_history.last().map(|entry| entry.used_at),
+            "model": run.model,
+            "reasoningEffort": run.reasoning_effort,
+        }));
+    }
+}
+
 #[tauri::command]
 pub(crate) fn controller_state(controller: State<'_, ControllerState>) -> Result<Value, String> {
     Ok(project_view(

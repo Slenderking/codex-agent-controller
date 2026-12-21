@@ -107,6 +107,18 @@ export function resolveWorkspaceIdForThreadPath(
   );
 }
 
+export function resolveWorkspaceIdForThread(
+  thread: Record<string, unknown>,
+  lookup: WorkspacePathLookup,
+  allowedWorkspaceIds: Set<string>,
+) {
+  const assignedProject = thread.controllerWorkspaceId;
+  if (typeof assignedProject === "string") {
+    return allowedWorkspaceIds.has(assignedProject) ? assignedProject : null;
+  }
+  return resolveWorkspaceIdForThreadPath(String(thread.cwd ?? ""), lookup, allowedWorkspaceIds);
+}
+
 export function getThreadListNextCursor(result: Record<string, unknown>) {
   if (typeof result.nextCursor === "string") {
     return result.nextCursor;

@@ -375,7 +375,11 @@ export function WorkspaceHome({
       )}
 
       {!isMobilePlatform() && !showGitInitBanner && (
-        <ControllerPanel key={`objective:${workspace.id}`} workspace={workspace} />
+        <ControllerPanel
+          key={`objective:${workspace.id}`}
+          workspace={workspace}
+          onOpenConversation={onSelectInstance}
+        />
       )}
       {!isMobilePlatform() && <ProjectRecoveryPanel key={workspace.id} workspace={workspace} />}
 

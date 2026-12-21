@@ -182,6 +182,14 @@ describe("ControllerPanel", () => {
     expect(controlObjective).toHaveBeenCalledWith("stop");
   });
 
+  it("opens the objective's existing thread in the normal project conversation", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(run);
+    const open = vi.fn();
+    render(<ControllerPanel workspace={workspace} onOpenConversation={open} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open conversation" }));
+    expect(open).toHaveBeenCalledWith(workspace.id, run.threadId);
+  });
+
   it("shows a blank form in another project after the previous objective stops", async () => {
     vi.mocked(getControllerRun).mockResolvedValue({ ...run, intent: "stopped", phase: "stopped" });
     render(<ControllerPanel workspace={otherWorkspace} />);

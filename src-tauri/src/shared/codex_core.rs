@@ -394,7 +394,7 @@ pub(crate) async fn set_thread_name_core(
         .await
 }
 
-fn build_turn_input_items(
+pub(crate) fn build_turn_input_items(
     text: String,
     images: Option<Vec<String>>,
     app_mentions: Option<Vec<Value>>,

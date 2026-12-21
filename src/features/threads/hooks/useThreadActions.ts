@@ -33,7 +33,7 @@ import {
   buildWorkspacePathLookup,
   buildWorkspaceThreadListState,
   getThreadListNextCursor,
-  resolveWorkspaceIdForThreadPath,
+  resolveWorkspaceIdForThread,
 } from "@threads/utils/threadActionHelpers";
 import type { ThreadAction, ThreadState } from "./useThreadsReducer";
 
@@ -543,8 +543,8 @@ export function useThreadActions({
             : [];
           const nextCursor = getThreadListNextCursor(result);
           data.forEach((thread) => {
-            const workspaceId = resolveWorkspaceIdForThreadPath(
-              String(thread?.cwd ?? ""),
+            const workspaceId = resolveWorkspaceIdForThread(
+              thread,
               workspacePathLookup,
               targetWorkspaceIds,
             );
@@ -744,8 +744,8 @@ export function useThreadActions({
           matchingThreads.push(
             ...data.filter(
               (thread) => {
-                const workspaceId = resolveWorkspaceIdForThreadPath(
-                  String(thread?.cwd ?? ""),
+                const workspaceId = resolveWorkspaceIdForThread(
+                  thread,
                   workspacePathLookup,
                   allowedWorkspaceIds,
                 );
