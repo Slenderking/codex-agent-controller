@@ -22,7 +22,7 @@ import {
   buildThreadSummaryFromThread,
   extractThreadFromResponse,
 } from "@threads/utils/threadSummary";
-import { asString } from "@threads/utils/threadNormalize";
+import { asString, extractRpcErrorMessage } from "@threads/utils/threadNormalize";
 import {
   getParentThreadIdFromThread,
   shouldHideSubagentThreadFromSidebar,
@@ -237,7 +237,11 @@ export function useThreadActions({
           payload: response,
         });
         const thread = extractThreadFromResponse(response);
-        if (thread) {
+        const rpcError = extractRpcErrorMessage(response);
+        if (rpcError) {
+          throw new Error(rpcError);
+        }
+        if (thread?.id === threadId) {
           dispatch({ type: "ensureThread", workspaceId, threadId });
           applyThreadMetadata(workspaceId, threadId, thread, {
             notifySubagent: true,
@@ -313,10 +317,12 @@ export function useThreadActions({
               hydrationPlan.lastMessageTimestamp,
             );
           }
+          loadedThreadsRef.current[threadId] = true;
+          return threadId;
         }
-        loadedThreadsRef.current[threadId] = true;
-        return threadId;
+        throw new Error("Codex did not resume the requested conversation.");
       } catch (error) {
+        delete loadedThreadsRef.current[threadId];
         onDebug?.({
           id: `${Date.now()}-client-thread-resume-error`,
           timestamp: Date.now(),
