@@ -572,7 +572,7 @@ export default function MainApp() {
     successSoundUrl,
     errorSoundUrl,
   });
-  const isChatScratch = Boolean(activeWorkspace && /\/io\.github\.slenderking\.codex-agent-controller\/chat-files$/i
+  const isChatScratch = Boolean(activeWorkspace && /\/io\.github\.slenderking\.codex-agent-controller(?:-preview)?\/chat-files$/i
     .test(normalizeRootPath(activeWorkspace.path)));
   const gitWorkspace = isChatScratch ? null : activeWorkspace;
   const gitState = useMainAppGitState({

@@ -4,6 +4,7 @@ import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
 import ImagePlus from "lucide-react/dist/esm/icons/image-plus";
 import Mic from "lucide-react/dist/esm/icons/mic";
 import Plus from "lucide-react/dist/esm/icons/plus";
+import Paperclip from "lucide-react/dist/esm/icons/paperclip";
 import Square from "lucide-react/dist/esm/icons/square";
 import X from "lucide-react/dist/esm/icons/x";
 import {
@@ -24,6 +25,7 @@ type ComposerMobileActionsMenuProps = {
   mobileActionsOpen: boolean;
   mobileActionsRef: RefObject<HTMLDivElement | null>;
   onAddAttachment?: () => void;
+  attachFilesEnabled?: boolean;
   onToggleExpand?: () => void;
   setMobileActionsOpen: Dispatch<SetStateAction<boolean>>;
   showDictationAction: boolean;
@@ -42,6 +44,7 @@ export function ComposerMobileActionsMenu({
   mobileActionsOpen,
   mobileActionsRef,
   onAddAttachment,
+  attachFilesEnabled = false,
   onToggleExpand,
   setMobileActionsOpen,
   showDictationAction,
@@ -68,9 +71,9 @@ export function ComposerMobileActionsMenu({
           <PopoverMenuItem
             onClick={handleMobileAttachClick}
             disabled={disabled || !onAddAttachment}
-            icon={<ImagePlus size={14} />}
+            icon={attachFilesEnabled ? <Paperclip size={14} /> : <ImagePlus size={14} />}
           >
-            Add image
+            {attachFilesEnabled ? "Attach files" : "Add image"}
           </PopoverMenuItem>
           {onToggleExpand && (
             <PopoverMenuItem

@@ -214,12 +214,13 @@ export function ComposerInput({
   );
 
   const handleMobileAttachClick = useCallback(() => {
-    if (disabled || !onAddAttachment) {
+    const pick = onPickFiles ?? onAddAttachment;
+    if (disabled || !pick) {
       return;
     }
     setMobileActionsOpen(false);
-    onAddAttachment();
-  }, [disabled, onAddAttachment]);
+    pick();
+  }, [disabled, onAddAttachment, onPickFiles, setMobileActionsOpen]);
 
   const handleMobileExpandClick = useCallback(() => {
     if (disabled || !onToggleExpand) {
@@ -277,7 +278,8 @@ export function ComposerInput({
             micDisabled={micDisabled}
             mobileActionsOpen={mobileActionsOpen}
             mobileActionsRef={mobileActionsRef}
-            onAddAttachment={onAddAttachment}
+            onAddAttachment={onPickFiles ?? onAddAttachment}
+            attachFilesEnabled={Boolean(onPickFiles)}
             onToggleExpand={onToggleExpand}
             setMobileActionsOpen={setMobileActionsOpen}
             showDictationAction={Boolean(
