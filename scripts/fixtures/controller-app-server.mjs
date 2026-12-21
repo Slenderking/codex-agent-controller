@@ -13,6 +13,7 @@ const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let originalThreadActive = false;
 let denyWorkspaceResume = false;
+let readOnlyWorkspace = false;
 let loadedModel = "fixture-model";
 let loadedEffort = "low";
 let goal = adopt ? null : "complete";
@@ -62,7 +63,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         loadedEffort = params.config.model_reasoning_effort;
         respond(id, { thread: original, cwd: original.cwd, model: loadedModel, reasoningEffort: loadedEffort,
           modelProvider: "openai", approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
-          sandbox: { type: "workspaceWrite", networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: true, excludeSlashTmp: true } });
+          sandbox: readOnlyWorkspace ? { type: "readOnly", networkAccess: false } :
+            { type: "workspaceWrite", networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: true, excludeSlashTmp: true } });
         break;
       }
       if (params.sandbox === "workspace-write" && user === "another-user" && params.threadId === originalThread) {
@@ -110,6 +112,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "fixture/deny-workspace-resume":
       denyWorkspaceResume = params.denied;
+      respond(id, {});
+      break;
+    case "fixture/read-only-workspace":
+      readOnlyWorkspace = params.enabled;
       respond(id, {});
       break;
     case "fixture/membership-failure":

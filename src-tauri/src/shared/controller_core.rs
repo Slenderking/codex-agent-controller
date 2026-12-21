@@ -1854,6 +1854,7 @@ impl Controller {
         let candidates = saved_workspace_candidates(run, launch, &home, &initial, &list, probe_only)?;
         let mut next_retry = None;
         let mut last_error = None;
+        let mut fatal_error = None;
         let mut selected = initial.workspace.clone();
         let mut switch_failed = false;
         for workspace in candidates {
@@ -1882,12 +1883,22 @@ impl Controller {
                 }
                 selected = workspace.clone();
             }
-            let scope = launch.identity(server, &home).await?;
-            if scope.login != initial.login || scope.user != initial.user || scope.workspace != workspace {
-                return Err(AttachError::ScopeChanged);
-            }
-            check_project_context(launch, &scope, &run.repo)?;
-            let usage = scoped_usage(server, &scope).await.map_err(AttachError::Retry)?;
+            let checked_scope = async {
+                let scope = launch.identity(server, &home).await?;
+                if scope.login != initial.login || scope.user != initial.user || scope.workspace != workspace {
+                    return Err(AttachError::ScopeChanged);
+                }
+                check_project_context(launch, &scope, &run.repo)?;
+                let usage = scoped_usage(server, &scope).await.map_err(AttachError::Retry)?;
+                Ok::<_, AttachError>((scope, usage))
+            }.await;
+            let (scope, usage) = match checked_scope {
+                Ok(result) => result,
+                Err(error) => {
+                    fatal_error = Some(error);
+                    break;
+                }
+            };
             checked.insert(key);
             if !usage.as_ref().is_some_and(usage_allowed) {
                 let retry = next_usage_check(usage.as_ref(), now());
@@ -1898,7 +1909,10 @@ impl Controller {
             match self.resume_saved_goal(run, launch, &home, server, thread, scope, None).await {
                 Ok(()) => return Ok(AdoptedProfile::Attached),
                 Err(error) if can_continue_profile_failover(&error) => last_error = Some(error),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    fatal_error = Some(error);
+                    break;
+                }
             }
         }
         // Keep the starting context when no candidate could continue. Codex
@@ -1913,6 +1927,9 @@ impl Controller {
             } else {
                 switch_idle_workspace(server, &initial.login, thread, &initial.workspace).await?;
             }
+        }
+        if let Some(error) = fatal_error {
+            return Err(error);
         }
         // Preserve the model error when eligible usage existed, but its catalog
         // could not satisfy the explicit selection.
@@ -2051,17 +2068,19 @@ impl Controller {
             }
         }
         if launch.full_access() && !matches_execution_settings(&params, &resumed) {
-            return Err(AttachError::Blocked("Codex did not confirm the requested model, effort or access mode.".into()));
+            return Err(AttachError::ContextDisabled("Codex did not confirm the requested model, effort or access mode for this workspace."));
         }
         if is_worktree || original.is_some() || launch.full_access() {
-            assert_execution_scope(&run.worktree, &resumed, launch.full_access()).map_err(AttachError::Blocked)?;
+            assert_execution_scope(&run.worktree, &resumed, launch.full_access())
+                .map_err(|_| AttachError::ContextDisabled("Codex did not confirm the required project sandbox policy for this workspace."))?;
         }
         if is_worktree && !launch.full_access() {
-            confirm_mcp_scope(server, thread).await.map_err(AttachError::Blocked)?;
+            confirm_mcp_scope(server, thread).await
+                .map_err(|_| AttachError::ContextDisabled("Codex did not confirm repository-only MCP access for this workspace."))?;
         }
         if is_worktree || run.spec.model_settings.is_some() {
-            confirm_model(&resumed, &model).map_err(AttachError::Blocked)?;
-            confirm_requested_effort(&resumed, expected_effort.as_deref()).map_err(AttachError::Blocked)?;
+            confirm_model(&resumed, &model).map_err(AttachError::ModelUnavailable)?;
+            confirm_requested_effort(&resumed, expected_effort.as_deref()).map_err(AttachError::ModelUnavailable)?;
         }
         let actual_model = resumed["model"].as_str().ok_or_else(|| AttachError::Blocked("Codex did not report the resumed model.".into()))?;
         if actual_model != model {
@@ -4028,6 +4047,14 @@ mod tests {
         assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
 
         rpc(&server, "fixture/deny-workspace-resume", json!({"denied":false})).await.unwrap();
+        rpc(&server, "fixture/read-only-workspace", json!({"enabled":true})).await.unwrap();
+        checked.clear();
+        let result = controller.try_saved_profile(&saved, &launch, &server, thread, &mut checked, false).await;
+        assert!(matches!(result, Ok(AdoptedProfile::Wait(_))));
+        assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, initial.workspace);
+        assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
+
+        rpc(&server, "fixture/read-only-workspace", json!({"enabled":false})).await.unwrap();
         controller.server = Some(server.clone());
         controller.attach_saved_conversation(&saved, &launch, &server).await.map_err(AttachError::message).unwrap();
         let after = controller.store.load().unwrap().unwrap();
