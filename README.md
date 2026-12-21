@@ -18,7 +18,7 @@ The [implementation plan](docs/implementation-plan.md) describes the acceptance 
 
 Open **Chats** in local mode. Choose **New chat** for a chat without a project, or choose a project folder before sending. The composer uses the installed Codex runtime and its model, reasoning, access, skills and connected app controls. **Attach files** sends images as image inputs and adds local paths for other files, which Codex reads with the selected access.
 
-The chat library lists the conversations Codex exposes to the active login and reads the official app's local project labels and roots when available. It keeps the original conversation IDs. Use **Refresh local chats** after changing projects in the official app. Importing the list does not start a conversation or an objective.
+The chat library checks read access with Codex before listing conversations, including older local threads that lack workspace ownership metadata. It reads the official app's local project labels and roots when available and keeps the original conversation IDs. Use **Refresh local chats** after changing projects in the official app. Importing the list does not start a conversation or an objective.
 
 In an existing chat from a Git checkout, choose **Add objective** or send a directive such as `/goal Fix the failing import tests`. Review the objective, enter criteria and a verification command, and authorize the same native thread. Use a project folder before starting a conversation that you plan to hand to the scheduler. The controller checks that the original conversation belongs to the selected checkout.
 

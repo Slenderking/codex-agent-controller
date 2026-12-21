@@ -1179,8 +1179,9 @@ export async function listThreads(
   cursor?: string | null,
   limit?: number | null,
   sortKey?: "created_at" | "updated_at" | null,
+  localLibrary?: boolean,
 ) {
-  return invoke<any>("list_threads", { workspaceId, cursor, limit, sortKey });
+  return invoke<any>("list_threads", { workspaceId, cursor, limit, sortKey, localLibrary });
 }
 
 export async function listMcpServerStatus(

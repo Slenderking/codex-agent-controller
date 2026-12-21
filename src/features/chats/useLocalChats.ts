@@ -64,7 +64,7 @@ export function useLocalChats({ open, workspaces, addWorkspace, connectWorkspace
       const seen = new Set<string | null>();
       do {
         seen.add(next);
-        const response = await listThreads(workspace.id, next, 100, "updated_at");
+        const response = await listThreads(workspace.id, next, 100, "updated_at", true);
         if (request !== generation.current) return;
         const data = readChatPage(response as Record<string, unknown>);
         const firstPage = next === null;
