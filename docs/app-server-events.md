@@ -90,6 +90,11 @@ subscriptions.
 - `turn/plan/updated`
 - `turn/started`
 
+Background commands can emit `item/commandExecution/outputDelta` after
+`turn/completed`. Append tool output to its item without changing turn
+state. Otherwise a completed chat can stay busy with no active turn and
+block follow-ups indefinitely.
+
 ## Additional Stream Methods Handled In CodexMonitor
 
 These arrive on the same frontend event stream but are not Codex v2

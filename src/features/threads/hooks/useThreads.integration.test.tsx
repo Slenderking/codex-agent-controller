@@ -845,7 +845,7 @@ describe("useThreads UX integration", () => {
     expect(interruptMock).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps queued sends blocked while request user input is pending", async () => {
+  function renderQueuedChat() {
     vi.mocked(sendUserMessageService)
       .mockResolvedValueOnce({
         result: { turn: { id: "turn-1" } },
@@ -856,7 +856,7 @@ describe("useThreads UX integration", () => {
     const connectWorkspace = vi.fn().mockResolvedValue(undefined);
     const clearActiveImages = vi.fn();
 
-    const { result } = renderHook(() => {
+    return renderHook(() => {
       const threads = useThreads({
         activeWorkspace: workspace,
         onWorkspaceConnected: vi.fn(),
@@ -888,6 +888,52 @@ describe("useThreads UX integration", () => {
       });
       return { threads, queued };
     });
+  }
+
+  it("sends a follow-up immediately when a background command writes after turn completion", async () => {
+    vi.mocked(resumeThread).mockResolvedValue({
+      result: { thread: { id: "thread-1", turns: [] } },
+    });
+    const { result } = renderQueuedChat();
+    await act(async () => {
+      result.current.threads.setActiveThreadId("thread-1");
+    });
+    await act(async () => {
+      await result.current.queued.handleSend("First");
+    });
+    act(() => {
+      handlers?.onTurnStarted?.("ws-1", "thread-1", "turn-1");
+      handlers?.onItemStarted?.("ws-1", "thread-1", {
+        type: "commandExecution", id: "cmd", command: "slow command",
+      });
+      handlers?.onThreadStatusChanged?.("ws-1", "thread-1", { type: "idle" });
+      handlers?.onTurnCompleted?.("ws-1", "thread-1", "turn-1");
+    });
+    act(() => {
+      handlers?.onCommandOutputDelta?.("ws-1", "thread-1", "cmd", "late output");
+    });
+    expect(result.current.threads.activeItems).toContainEqual(
+      expect.objectContaining({ id: "cmd", output: "late output" }),
+    );
+    expect(result.current.threads.threadStatusById["thread-1"].isProcessing).toBe(false);
+    await act(async () => {
+      await result.current.queued.handleSend("Second");
+    });
+    expect(result.current.queued.activeQueue).toHaveLength(0);
+    expect(sendUserMessageService).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(sendUserMessageService).mock.calls[1].slice(0, 3))
+      .toEqual(["ws-1", "thread-1", "Second"]);
+    act(() => {
+      handlers?.onItemCompleted?.("ws-1", "thread-1", {
+        type: "commandExecution", id: "cmd", status: "completed",
+      });
+    });
+    expect(result.current.threads.activeTurnIdByThread["thread-1"]).toBe("turn-2");
+    expect(result.current.threads.threadStatusById["thread-1"].isProcessing).toBe(true);
+  });
+
+  it("keeps queued sends blocked while request user input is pending", async () => {
+    const { result } = renderQueuedChat();
 
     expect(handlers).not.toBeNull();
 

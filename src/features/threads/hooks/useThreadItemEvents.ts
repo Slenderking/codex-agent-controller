@@ -107,11 +107,12 @@ export function useThreadItemEvents({
 
   const handleToolOutputDelta = useCallback(
     (threadId: string, itemId: string, delta: string) => {
-      markProcessing(threadId, true);
+      // Background processes can still write after turn/completed.
+      // Output belongs to the tool item and cannot start another turn.
       dispatch({ type: "appendToolOutput", threadId, itemId, delta });
       safeMessageActivity();
     },
-    [dispatch, markProcessing, safeMessageActivity],
+    [dispatch, safeMessageActivity],
   );
 
   const handleTerminalInteraction = useCallback(
