@@ -25,6 +25,7 @@ use crate::state::AppState;
 use crate::types::{WorkspaceEntry, WorkspaceKind};
 
 pub(crate) mod accounts;
+pub(crate) mod chat;
 pub(crate) mod profiles;
 
 pub(crate) struct ControllerState {
@@ -1018,6 +1019,7 @@ pub(crate) fn controller_state(controller: State<'_, ControllerState>) -> Result
 pub(crate) async fn controller_start(
     workspace_id: String,
     spec: RunSpec,
+    expected_access_mode: Option<String>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
@@ -1031,8 +1033,12 @@ pub(crate) async fn controller_start(
         .ok_or("Select a repository first.")?;
     let handle = controller.handle.as_ref().map_err(Clone::clone)?;
     if spec.existing_thread_id.is_some() {
+        let launch = launch(&state).await;
+        if expected_access_mode.is_some_and(|mode| mode != launch.access_mode) {
+            return Err("The conversation's access level differs from the controller setting. Review Settings → Codex before starting.".into());
+        }
         let (_, server) = workspace_session(&state, &workspace_id).await?;
-        handle.command(RunCommand::Adopt(workspace, spec, launch(&state).await, server)).await
+        handle.command(RunCommand::Adopt(workspace, spec, launch, server)).await
     } else {
         handle.command(RunCommand::Start(workspace, spec, execution_launch(&state).await?)).await
     }

@@ -484,6 +484,23 @@ pub(crate) async fn send_user_message_core(
 ) -> Result<Value, String> {
     let session = get_session_clone(sessions, &workspace_id).await?;
     let workspace_path = resolve_workspace_path_core(workspaces, &workspace_id).await?;
+    let params = turn_start_params(thread_id, workspace_path, text, model, effort, service_tier,
+        access_mode, images, app_mentions, collaboration_mode)?;
+    session.send_request_for_workspace(&workspace_id, "turn/start", params).await
+}
+
+pub(crate) fn turn_start_params(
+    thread_id: String,
+    workspace_path: String,
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+    service_tier: Option<Option<String>>,
+    access_mode: Option<String>,
+    images: Option<Vec<String>>,
+    app_mentions: Option<Vec<Value>>,
+    collaboration_mode: Option<Value>,
+) -> Result<Value, String> {
     let access_mode = access_mode.unwrap_or_else(|| "current".to_string());
     let input = build_turn_input_items(text, images, app_mentions)?;
 
@@ -509,9 +526,7 @@ pub(crate) async fn send_user_message_core(
             params.insert("collaborationMode".to_string(), mode);
         }
     }
-    session
-        .send_request_for_workspace(&workspace_id, "turn/start", Value::Object(params))
-        .await
+    Ok(Value::Object(params))
 }
 
 pub(crate) async fn turn_steer_core(

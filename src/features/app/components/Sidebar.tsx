@@ -8,7 +8,7 @@ import type {
   WorkspaceInfo,
 } from "../../../types";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import type { MouseEvent, RefObject } from "react";
+import type { MouseEvent, ReactNode, RefObject } from "react";
 import { FolderOpen } from "lucide-react";
 import { SidebarBottomRail } from "./SidebarBottomRail";
 import { SidebarHeader } from "./SidebarHeader";
@@ -96,6 +96,9 @@ function groupFlatThreadRowsByTimeBucket(
 }
 
 type SidebarProps = {
+  chatLibrary?: ReactNode;
+  onSelectChats?: () => void;
+  onSelectProjects?: () => void;
   workspaces: WorkspaceInfo[];
   groupedWorkspaces: WorkspaceGroupSection[];
   hasWorkspaceGroups: boolean;
@@ -158,6 +161,9 @@ type SidebarProps = {
 };
 
 export const Sidebar = memo(function Sidebar({
+  chatLibrary,
+  onSelectChats,
+  onSelectProjects,
   workspaces,
   groupedWorkspaces,
   hasWorkspaceGroups,
@@ -866,6 +872,11 @@ export const Sidebar = memo(function Sidebar({
       onDrop={onWorkspaceDrop}
     >
       <div className="sidebar-drag-strip" />
+      {onSelectChats && <nav className="sidebar-mode-tabs" aria-label="Controller navigation">
+        <button type="button" className="ghost" aria-pressed={!chatLibrary} onClick={onSelectProjects}>Projects</button>
+        <button type="button" className="ghost" aria-pressed={Boolean(chatLibrary)} onClick={onSelectChats}>Chats</button>
+      </nav>}
+      {!chatLibrary && <>
       <SidebarHeader
         onSelectHome={onSelectHome}
         onAddWorkspace={onAddWorkspace}
@@ -885,6 +896,7 @@ export const Sidebar = memo(function Sidebar({
         onSearchQueryChange={setSearchQuery}
         onClearSearch={() => setSearchQuery("")}
       />
+      </>}
       <div
         className={`workspace-drop-overlay${
           isWorkspaceDropActive ? " is-active" : ""
@@ -909,7 +921,7 @@ export const Sidebar = memo(function Sidebar({
         onScroll={updateScrollFade}
         ref={sidebarBodyRef}
       >
-        <div className="workspace-list">
+        {chatLibrary ?? <div className="workspace-list">
           {pinnedThreadRows.length > 0 && (
             <div className="pinned-section">
               <div className="sidebar-section-header">
@@ -1018,7 +1030,7 @@ export const Sidebar = memo(function Sidebar({
             pinnedThreadRows.length === 0 && (
               <div className="empty">No conversations yet.</div>
             )}
-        </div>
+        </div>}
       </div>
       <SidebarBottomRail
         rateLimits={accountRateLimits}

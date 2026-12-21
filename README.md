@@ -14,6 +14,16 @@ npm run tauri:build:win -- --bundles nsis --target x86_64-pc-windows-msvc
 
 The [implementation plan](docs/implementation-plan.md) describes the acceptance gates. The [roadmap](docs/roadmap.md) covers project recovery from connected services.
 
+## Chat with Codex
+
+Open **Chats** in local mode. Choose **New chat** for a chat without a project, or choose a project folder before sending. The composer uses the installed Codex runtime and its model, reasoning, access, skills and connected app controls. **Attach files** sends images as image inputs and adds local paths for other files, which Codex reads with the selected access.
+
+The chat library lists the conversations Codex exposes to the active login and reads the official app's local project labels and roots when available. It keeps the original conversation IDs. Use **Refresh local chats** after changing projects in the official app. Importing the list does not start a conversation or an objective.
+
+In an existing chat from a Git checkout, choose **Add objective** or send a directive such as `/goal Fix the failing import tests`. Review the objective, enter criteria and a verification command, and authorize the same native thread. Use a project folder before starting a conversation that you plan to hand to the scheduler. The controller checks that the original conversation belongs to the selected checkout.
+
+When Codex reports a usage limit during a normal chat, the controller can check enabled, permitted workspaces and saved sessions exposed by that Codex home. It verifies live usage and native thread access before continuing. If Codex denies access to that thread, requires sign-in or cannot confirm a matching model, the reason is shown in the original conversation. Separately stored profiles continue to use the autonomous scheduler's existing recovery path.
+
 ## Run a coding objective
 
 1. Sign in through the official Codex application and configure its Windows sandbox. The controller discovers the installed CLI, uses the current Windows user's Codex home and checks the effective sandbox before activating a goal.

@@ -1,4 +1,5 @@
 :root[data-theme="light"] {
+  --window-canvas: #f7f8fa;
   color-scheme: light;
   --text-primary: #1a1d24;
   --text-strong: #0e1118;

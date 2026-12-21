@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { isWindowsPlatform } from "@utils/platformPaths";
+import type { AccessMode } from "@/types";
 import type {
   ControllerEnvironment, ControllerRun, IntegrationDiscovery, IntegrationEdit,
   GroupCatalog, GroupOutcome, ProjectAsset, ProjectQueue, ProjectSource, ProviderEdit, ProviderStatus, RecoveryResult, RememberedIntegration, RunSpec,
@@ -11,8 +12,8 @@ export function getControllerRun() {
   return invoke<ControllerRun | null>("controller_state");
 }
 
-export function startObjective(workspaceId: string, spec: RunSpec) {
-  return invoke<void>("controller_start", { workspaceId, spec });
+export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode) {
+  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode });
 }
 
 export function controlObjective(action: "pause" | "stop" | "resume") {
@@ -154,6 +155,22 @@ export async function pickWorkspacePath(): Promise<string | null> {
     return null;
   }
   return selection;
+}
+
+export type LocalChatContext = {
+  scratch: string;
+  projects: Array<{ id: string; name: string; roots: string[] }>;
+  assignments: Record<string, string>;
+  projectless: string[];
+};
+
+export function getLocalChatContext() {
+  return invoke<LocalChatContext>("local_chat_context");
+}
+
+export async function pickChatFiles(): Promise<string[]> {
+  const selection = await open({ multiple: true });
+  return selection ? (Array.isArray(selection) ? selection : [selection]) : [];
 }
 
 export async function pickWorkspacePaths(): Promise<string[]> {
@@ -568,6 +585,7 @@ export async function sendUserMessage(
     images?: string[];
     collaborationMode?: Record<string, unknown> | null;
     appMentions?: AppMention[];
+    retryOnUsage?: boolean;
   },
 ) {
   const images = await normalizeImagesForRpc(options?.images);
@@ -579,6 +597,7 @@ export async function sendUserMessage(
     effort: options?.effort ?? null,
     accessMode: options?.accessMode ?? null,
     images,
+    ...(options?.retryOnUsage ? { retryOnUsage: true } : {}),
   };
   if (options?.serviceTier !== undefined) {
     payload.serviceTier = options.serviceTier;

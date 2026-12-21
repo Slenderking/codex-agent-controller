@@ -367,6 +367,7 @@ pub(crate) async fn send_user_message(
     images: Option<Vec<String>>,
     app_mentions: Option<Vec<Value>>,
     collaboration_mode: Option<Value>,
+    retry_on_usage: Option<bool>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
@@ -406,6 +407,17 @@ pub(crate) async fn send_user_message(
             Value::Object(payload),
         )
         .await;
+    }
+
+    #[cfg(desktop)]
+    if retry_on_usage == Some(true) {
+        let cwd = state.workspaces.lock().await.get(&workspace_id)
+            .map(|entry| entry.path.clone()).ok_or("Select a chat folder first.")?;
+        let params = codex_core::turn_start_params(
+            thread_id.clone(), cwd, text, model, effort, service_tier, access_mode,
+            images, app_mentions, collaboration_mode,
+        )?;
+        return crate::controller::chat::send(app, &state, workspace_id, thread_id, params).await;
     }
 
     codex_core::send_user_message_core(

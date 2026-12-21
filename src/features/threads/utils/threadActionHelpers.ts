@@ -15,7 +15,7 @@ import {
 import { asString, normalizeRootPath } from "./threadNormalize";
 import { getResumedTurnState } from "./threadRpc";
 
-function isWithinWorkspaceRoot(path: string, workspaceRoot: string) {
+export function isWithinWorkspaceRoot(path: string, workspaceRoot: string) {
   if (!path || !workspaceRoot) {
     return false;
   }

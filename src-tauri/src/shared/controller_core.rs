@@ -2729,7 +2729,7 @@ pub(crate) enum AttachError {
 }
 
 impl AttachError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) => message,
             Self::ContextDisabled(message) => message.into(),
@@ -2760,7 +2760,7 @@ fn saved_goal_objective(run: &RunRecord) -> String {
         .map_or_else(|| run.spec.goal(), |evidence| repair_goal(run, evidence.exit_code))
 }
 
-fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<(), String> {
+pub(crate) fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<(), String> {
     let thread = &response["thread"];
     if thread["id"].as_str() != Some(id)
         || thread["ephemeral"].as_bool() != Some(false)
@@ -2792,7 +2792,7 @@ fn native_resume_result(response: Value) -> Result<Value, AttachError> {
     response.get("result").cloned().ok_or_else(|| AttachError::Retry("Codex returned no native conversation.".into()))
 }
 
-fn usage_allowed(usage: &Value) -> bool {
+pub(crate) fn usage_allowed(usage: &Value) -> bool {
     usage["ordinaryUsageAllowed"].as_bool() == Some(true)
 }
 
@@ -3286,7 +3286,7 @@ pub(crate) async fn switch_verified_workspace(server: &WorkspaceSession, login: 
     Ok(())
 }
 
-async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &str, workspace: &str) -> Result<(), AttachError> {
+pub(crate) async fn ensure_idle_for_workspace_switch(server: &WorkspaceSession, thread: &str) -> Result<(), AttachError> {
     let loaded = rpc(server, "thread/loaded/list", json!({"limit":100})).await.map_err(AttachError::Retry)?;
     let threads = loaded["data"].as_array().filter(|_| loaded["nextCursor"].is_null())
         .ok_or_else(|| AttachError::Retry("Could not verify that the Codex session is idle.".into()))?;
@@ -3301,6 +3301,11 @@ async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &
         Ok(_) | Err(AttachError::ScopeChanged) => {}
         Err(error) => return Err(error),
     }
+    Ok(())
+}
+
+async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &str, workspace: &str) -> Result<(), AttachError> {
+    ensure_idle_for_workspace_switch(server, thread).await?;
     switch_verified_workspace(server, login, workspace).await.map_err(AttachError::Retry)
 }
 
