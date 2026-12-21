@@ -504,7 +504,7 @@ async fn analysis_turns(
         .await
     };
     preference.await.map_err(|error| match error {
-        AttachError::Blocked(message) | AttachError::Retry(message) => message,
+        AttachError::Blocked(message) | AttachError::ModelUnavailable(message) | AttachError::Retry(message) => message,
         AttachError::ScopeChanged | AttachError::AuthenticationRequired | AttachError::ContextDisabled(_) => IDENTITY_WAIT.into(),
         AttachError::WriterBusy => RETRY_ANALYSIS.into(),
     })?;

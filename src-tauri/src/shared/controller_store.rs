@@ -442,7 +442,9 @@ impl RunRecord {
     }
 
     pub(crate) fn workspace_check_due(&self) -> bool {
-        self.spec.existing_thread_id.is_some()
+        self.thread_id.is_some()
+            && self.owner.is_some()
+            && self.pending.is_none()
             && self.phase == RunPhase::WaitingForUsage
             && !self.usage_workspaces_checked
     }
