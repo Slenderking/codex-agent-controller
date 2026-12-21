@@ -99,6 +99,7 @@ type SidebarProps = {
   chatLibrary?: ReactNode;
   onSelectChats?: () => void;
   onSelectProjects?: () => void;
+  onPermanentlyDeleteThread?: (workspaceId: string, threadId: string) => void;
   workspaces: WorkspaceInfo[];
   groupedWorkspaces: WorkspaceGroupSection[];
   hasWorkspaceGroups: boolean;
@@ -164,6 +165,7 @@ export const Sidebar = memo(function Sidebar({
   chatLibrary,
   onSelectChats,
   onSelectProjects,
+  onPermanentlyDeleteThread,
   workspaces,
   groupedWorkspaces,
   hasWorkspaceGroups,
@@ -251,6 +253,7 @@ export const Sidebar = memo(function Sidebar({
   const { showThreadMenu, showWorkspaceMenu, showWorktreeMenu, showCloneMenu } =
     useSidebarMenus({
       onDeleteThread,
+      onPermanentlyDeleteThread,
       onSyncThread,
       onPinThread: pinThread,
       onUnpinThread: unpinThread,

@@ -30,7 +30,7 @@ pub(crate) mod profiles;
 
 pub(crate) struct ControllerState {
     handle: Result<ControllerHandle, String>,
-    gate: tokio::sync::Mutex<()>,
+    pub(crate) gate: tokio::sync::Mutex<()>,
     catalog_root: Option<PathBuf>,
     integration_registry: tokio::sync::Mutex<()>,
     drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
@@ -55,7 +55,7 @@ struct ApprovedDraft {
 }
 
 fn project_view(record: Option<RunRecord>) -> Value {
-    let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(record.filter(|run| !run.archived)).unwrap_or(Value::Null);
     if let Some(record) = value.as_object_mut() {
         record.remove("owner");
         record.remove("executionOwner");
@@ -950,6 +950,35 @@ pub(crate) fn check_thread(app: &AppHandle, thread: &str) -> Result<(), String> 
     Ok(())
 }
 
+pub(crate) fn check_chat_removal(app: &AppHandle, thread: &str) -> Result<(), String> {
+    check_thread(app, thread)?;
+    let path = app.path().app_local_data_dir().map_err(|error| error.to_string())?.join("controller");
+    let linked = |run: &RunRecord| run.thread_id.as_deref() == Some(thread)
+        || run.spec.existing_thread_id.as_deref() == Some(thread);
+    if let Some(state) = app.try_state::<ControllerState>() {
+        let handle = state.handle.as_ref().map_err(Clone::clone)?;
+        if handle.state().as_ref().is_some_and(linked) || handle.queue().items.iter()
+            .any(|job| job.spec.existing_thread_id.as_deref() == Some(thread)) {
+            return Err("This conversation is linked to a saved autonomous run.".into());
+        }
+    }
+    let archived = match std::fs::read_dir(path.join("runs")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in archived {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            let bytes = std::fs::read(entry.path()).map_err(|error| error.to_string())?;
+            if linked(&crate::shared::controller_store::RunStore::decode_run(&bytes)?) {
+                return Err("This conversation is linked to a saved autonomous run.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn open_owned_conversation(
     app: &AppHandle,
     state: &AppState,
@@ -989,7 +1018,7 @@ pub(crate) async fn steer_owned_conversation(
 pub(crate) fn include_conversation_in_thread_list(app: &AppHandle, response: &mut Value) {
     let Some(run) = app.try_state::<ControllerState>()
         .and_then(|state| state.handle.as_ref().ok()?.state())
-        .filter(|run| run.spec.existing_thread_id.is_none())
+        .filter(|run| !run.archived && run.spec.existing_thread_id.is_none())
     else { return };
     let Some(thread) = run.thread_id else { return };
     let Some(data) = response.pointer_mut("/result/data").and_then(Value::as_array_mut) else { return };
@@ -1023,6 +1052,9 @@ pub(crate) async fn controller_start(
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
+    if workspace_id.starts_with("chat-context:") {
+        return Err("Add this folder as a project before starting a persistent objective.".into());
+    }
     let _guard = controller.gate.lock().await;
     let workspace = state
         .workspaces
@@ -1047,13 +1079,14 @@ pub(crate) async fn controller_start(
 #[tauri::command]
 pub(crate) async fn controller_control(
     action: String,
+    run_id: Option<String>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
     if matches!(action.as_str(), "pause" | "stop") {
         controller.batch_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    let _guard = if action == "resume" {
+    let _guard = if matches!(action.as_str(), "resume" | "archive") {
         Some(controller.gate.lock().await)
     } else {
         None
@@ -1062,6 +1095,7 @@ pub(crate) async fn controller_control(
         "pause" => RunCommand::Pause,
         "stop" => RunCommand::Stop,
         "resume" => RunCommand::Resume(launch(&state).await),
+        "archive" => RunCommand::ArchiveFinished(run_id.ok_or("Select the finished run to archive.")?),
         _ => return Err("Unsupported controller action.".into()),
     };
     controller

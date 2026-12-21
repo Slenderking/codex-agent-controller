@@ -86,6 +86,7 @@ import { objectiveRequest } from "@/features/chats/chatCatalog";
 import { useLocalChats } from "@/features/chats/useLocalChats";
 import { ControllerPanel } from "@/features/controller/ControllerPanel";
 import { normalizeRootPath } from "@threads/utils/threadNormalize";
+import { mergeThreadItems } from "@utils/threadItems";
 
 const SettingsView = lazy(() =>
   import("@settings/components/SettingsView").then((module) => ({
@@ -1373,6 +1374,8 @@ export default function MainApp() {
     newDraft: handleAddAgent,
     openThread: (threadId, id) => handleOpenThreadLinkFromExternal(id, threadId),
   });
+  const chatHistory = showChats && localChats.history &&
+    (localChats.history.viewOnly || localChats.history.id === activeThreadId) ? localChats.history : null;
   const projectlessChat = Boolean(activeWorkspace && localChats.context &&
     (normalizeRootPath(activeWorkspace.path) === normalizeRootPath(localChats.context.scratch) ||
       (activeThreadId && localChats.context.projectless.includes(activeThreadId))));
@@ -1398,7 +1401,12 @@ export default function MainApp() {
     try {
       const threadId = activeThreadId ?? await startThreadForWorkspace(activeWorkspace.id);
       if (!threadId) throw new Error("Codex did not open a conversation for this objective.");
-      setChatObjective({ workspaceId: activeWorkspace.id, threadId, text });
+      const existing = localChats.projectWorkspaces.find((workspace) =>
+        normalizeRootPath(workspace.path) === normalizeRootPath(activeWorkspace.path));
+      const project = existing ?? await addWorkspaceFromPath(activeWorkspace.path, { activate: false });
+      if (!project) throw new Error("The project folder could not be registered for persistent execution.");
+      if (project.id !== activeWorkspace.id) handleOpenThreadLinkFromExternal(project.id, threadId);
+      setChatObjective({ workspaceId: project.id, threadId, text });
     } catch (failure) {
       setChatActionError(String(failure));
     } finally {
@@ -1886,11 +1894,38 @@ export default function MainApp() {
     ...layoutSurfaces,
     primary: {
       ...layoutSurfaces.primary,
+      messagesProps: chatHistory ? {
+        ...layoutSurfaces.primary.messagesProps,
+        threadId: chatHistory.id,
+        items: chatHistory.viewOnly ? chatHistory.items
+          : mergeThreadItems(chatHistory.items, layoutSurfaces.primary.messagesProps.items),
+        ...(chatHistory.viewOnly ? {
+          workspacePath: null, isThinking: false, isLoadingMessages: false, userInputRequests: [],
+          onPlanAccept: undefined, onPlanSubmitChanges: undefined, onQuoteMessage: undefined,
+        } : {}),
+      } : layoutSurfaces.primary.messagesProps,
       sidebarProps: {
         ...layoutSurfaces.primary.sidebarProps,
+        workspaces: localChats.projectWorkspaces,
+        groupedWorkspaces: layoutSurfaces.primary.sidebarProps.groupedWorkspaces.map((group) => ({
+          ...group, workspaces: group.workspaces.filter((workspace) =>
+            localChats.projectWorkspaces.some((project) => project.id === workspace.id)),
+        })).filter((group) => group.workspaces.length),
         onSelectChats: localChatsAvailable ? () => { setChatsSelected(true); setActiveTab("codex"); } : undefined,
-        onSelectProjects: () => { setChatsSelected(false); setChatActionError(""); },
-        chatLibrary: showChats ? <ChatLibrary library={localChats} workspaces={workspaces} activeThreadId={activeThreadId} /> : undefined,
+        onPermanentlyDeleteThread: localChatsAvailable ? (workspaceId, id) => {
+          const title = threadsByWorkspace[workspaceId]?.find((thread) => thread.id === id)?.name || "Selected conversation";
+          void localChats.manage({ id, title, cwd: "" }, "delete").then(() => {
+            const workspace = workspacesById.get(workspaceId);
+            if (workspace) void listThreadsForWorkspace(workspace);
+          });
+        } : undefined,
+        onSelectProjects: () => {
+          setChatsSelected(false);
+          setChatActionError("");
+          localChats.clearHistory();
+          if (activeWorkspaceId && !localChats.projectWorkspaces.some(({ id }) => id === activeWorkspaceId)) selectHome();
+        },
+        chatLibrary: showChats ? <ChatLibrary library={localChats} workspaces={workspaces} activeThreadId={chatHistory?.id ?? activeThreadId} /> : undefined,
       },
     },
   });
@@ -1899,7 +1934,10 @@ export default function MainApp() {
     chatObjective.workspaceId === activeWorkspaceId;
   const mainMessagesNode = !showChats ? (showWorkspaceHome ? workspaceHomeNode : messagesNode) : (
       <div className="controller-chat-view">
-      {activeWorkspace && <div className="controller-chat-toolbar">
+      {chatHistory?.viewOnly ? <div className="controller-chat-toolbar">
+        <strong className="controller-chat-toolbar-label">{chatHistory.title}</strong>
+        <span>History only</span>
+      </div> : activeWorkspace && <div className="controller-chat-toolbar">
         <span className="controller-chat-toolbar-label" title={activeWorkspace.path}>
           {projectlessChat ? "No project folder" : activeWorkspace.name}
         </span>
@@ -1914,7 +1952,11 @@ export default function MainApp() {
           }}>{showChatObjective ? "Hide objective" : "Add objective"}</button>
       </div>}
       {chatActionError && <p className="chat-library-error" role="alert">{chatActionError}</p>}
-      {showChatObjective && activeWorkspace && chatObjective && <div className="controller-chat-objective">
+      {chatHistory?.error && !layoutSurfaces.primary.messagesProps.items.length &&
+        <p className="chat-library-error" role="alert">{chatHistory.error}</p>}
+      {chatHistory?.cursor && <button className="ghost controller-chat-history-more" type="button"
+        onClick={() => void localChats.loadOlder()}>Load older messages</button>}
+      {!chatHistory?.viewOnly && showChatObjective && activeWorkspace && chatObjective && <div className="controller-chat-objective">
         <ControllerPanel key={chatObjective.threadId} workspace={activeWorkspace} conversation={{
           id: chatObjective.threadId,
           objective: chatObjective.text,
@@ -1926,7 +1968,7 @@ export default function MainApp() {
           },
         }} />
       </div>}
-      {activeWorkspace ? messagesNode : <p className="controller-chat-empty">Open a chat or start a new one.</p>}
+      {activeWorkspace || chatHistory ? messagesNode : <p className="controller-chat-empty">Open a chat or start a new one.</p>}
     </div>
   );
   const compactThreadConnectionState: "live" | "polling" | "disconnected" =
@@ -1970,7 +2012,7 @@ export default function MainApp() {
       activeWorkspace: Boolean(activeWorkspace) || showChats,
       sidebarNode,
       messagesNode: mainMessagesNode,
-      composerNode,
+      composerNode: showChats && (!activeWorkspace || chatHistory?.viewOnly) ? null : composerNode,
       approvalToastsNode,
       updateToastNode,
       errorToastsNode,

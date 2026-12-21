@@ -9,6 +9,7 @@ import { fileManagerName } from "../../../utils/platformPaths";
 
 type SidebarMenuHandlers = {
   onDeleteThread: (workspaceId: string, threadId: string) => void;
+  onPermanentlyDeleteThread?: (workspaceId: string, threadId: string) => void;
   onSyncThread: (workspaceId: string, threadId: string) => void;
   onPinThread: (workspaceId: string, threadId: string) => void;
   onUnpinThread: (workspaceId: string, threadId: string) => void;
@@ -21,6 +22,7 @@ type SidebarMenuHandlers = {
 
 export function useSidebarMenus({
   onDeleteThread,
+  onPermanentlyDeleteThread,
   onSyncThread,
   onPinThread,
   onUnpinThread,
@@ -78,6 +80,12 @@ export function useSidebarMenus({
         );
       }
       items.push(copyItem, archiveItem);
+      if (onPermanentlyDeleteThread) {
+        items.push(await MenuItem.new({
+          text: "Delete conversation…",
+          action: () => onPermanentlyDeleteThread(workspaceId, threadId),
+        }));
+      }
       const menu = await Menu.new({ items });
       const window = getCurrentWindow();
       const position = new LogicalPosition(event.clientX, event.clientY);
@@ -86,6 +94,7 @@ export function useSidebarMenus({
     [
       isThreadPinned,
       onDeleteThread,
+      onPermanentlyDeleteThread,
       onPinThread,
       onRenameThread,
       onSyncThread,

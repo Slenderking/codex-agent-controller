@@ -391,6 +391,8 @@ pub(crate) struct AccountExecutionHistoryEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunRecord {
     pub version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     pub id: String,
     pub workspace_id: String,
     pub repo: PathBuf,
@@ -789,6 +791,7 @@ mod tests {
         let run_id = uuid::Uuid::new_v4().to_string();
         let thread_id = uuid::Uuid::new_v4().to_string();
         let run = RunRecord {
+            archived: false,
             version: 1,
             id: run_id.clone(),
             workspace_id: "selected-workspace".into(),

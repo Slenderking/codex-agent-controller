@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Menu } from "@tauri-apps/api/menu";
+import { LogicalPosition } from "@tauri-apps/api/dpi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { subscribeAppServerEvents, subscribeControllerContext, subscribeControllerProfileLogin, subscribeControllerRun } from "@services/events";
 import {
+  archiveObjective,
   controlObjective,
   getControllerEnvironment,
   getControllerRun,
@@ -171,7 +175,20 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
   return (
     <details className="controller-panel" open={conversation || (run != null && !terminal) ? true : undefined}
       onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary>
+      <summary onContextMenu={async (event) => {
+        if (!run) return;
+        event.preventDefault();
+        const position = new LogicalPosition(event.clientX, event.clientY);
+        const menu = await Menu.new({ items: terminal ? [
+          { text: "Archive run", enabled: !busy, action: () => void execute(() => archiveObjective(run.id)) },
+        ] : [
+          live ? { text: "Pause run", enabled: !busy, action: () => void execute(() => controlObjective("pause")) }
+            : { text: "Resume run", enabled: !busy && (!run.pending || run.pending === "createWorktree"),
+              action: () => void execute(() => controlObjective("resume")) },
+          { text: "Stop run", enabled: !busy, action: () => void execute(() => controlObjective("stop")) },
+        ] });
+        await menu.popup(position, getCurrentWindow());
+      }}>
         <span>Autonomous objective</span>
         {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
       </summary>
@@ -202,6 +219,8 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
             {run.evidence && <div>{run.evidence.independentReview
               ? `Independent verification recorded on ${run.evidence.head.slice(0, 8)}`
               : `Verification exit code ${run.evidence.exitCode} on ${run.evidence.head.slice(0, 8)}`}</div>}
+            {terminal && <button type="button" className="ghost" disabled={busy}
+              onClick={() => void execute(() => archiveObjective(run.id))}>Archive run</button>}
             {!terminal && (
               <div className="controller-actions">
                 {live

@@ -158,7 +158,10 @@ These are v2 request methods CodexMonitor currently sends to Codex app-server:
 - `thread/fork`
 - `thread/list`
 - `thread/read`
+- `thread/turns/list` for loading native history pages in Chats
 - `thread/archive`
+- `thread/unarchive` and `thread/delete` for local chat management
+- `project/list` for native project names and roots when supported
 - `thread/compact/start`
 - `thread/name/set`
 - `turn/start`
@@ -268,7 +271,6 @@ Compared against Codex v2 request methods, CodexMonitor currently does not send:
 - `thread/realtime/stop`
 - `thread/rollback`
 - `thread/shellCommand`
-- `thread/unarchive`
 - `windowsSandbox/setupStart`
 
 ## Server Requests (App-Server -> CodexMonitor, v2)

@@ -38,6 +38,25 @@ describe("Codex chat catalog", () => {
       chats: [{ id: "native-id", title: "Existing title", cwd: "C:/code" }],
     });
   });
+
+  it("keeps temporary and chat-only folders in recents and omits unused desktop groups", () => {
+    const transient = { id: "chat-context:0", name: "Chat folder", path: "C:/chat-folder" } as WorkspaceInfo;
+    const fixture = { id: "older-import", name: "project",
+      path: "C:/Windows/Temp/pr31-live-4144ba7c-d971-41bb-bc6d-fc32cdb7ca3d/project" } as WorkspaceInfo;
+    const chats = [thread("local-chat", transient.path), thread("test-chat", fixture.path)];
+    expect(groupChats({ ...context, temporaryRoot: "C:/Windows/Temp" }, [transient, fixture], chats)).toEqual({
+      projects: [], unassigned: chats,
+    });
+  });
+
+  it("uses native projects and native membership when Codex supplies them", () => {
+    const controllerOnly = { id: "local", name: "Controller project", path: "C:/local" } as WorkspaceInfo;
+    const assigned = { ...thread("native", "C:/other-folder"), projectId: "desktop-project" };
+    const recent = thread("recent", controllerOnly.path);
+    const grouped = groupChats({ ...context, nativeProjects: true }, [controllerOnly], [assigned, recent]);
+    expect(grouped.projects.map((project) => project.chats)).toEqual([[assigned]]);
+    expect(grouped.unassigned).toEqual([recent]);
+  });
 });
 
 describe("in-chat objective requests", () => {
