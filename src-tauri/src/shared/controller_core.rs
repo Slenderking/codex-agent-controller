@@ -128,6 +128,7 @@ pub(crate) enum RunCommand {
     Pause,
     Stop,
     Resume(Launch),
+    Steer { run_id: String, turn_id: String, input: Vec<Value> },
     Enqueue(ProjectJob, Launch),
     ApproveQueue(Vec<String>, String, Arc<WorkspaceSession>, Launch, bool),
     RecordIndependentCheck(String, String),
@@ -146,9 +147,25 @@ pub(crate) struct ControllerHandle {
 
 #[derive(Clone)]
 struct UsageSession {
+    run_id: String,
     server: Arc<WorkspaceSession>,
     login: String,
     workspace: String,
+}
+
+impl UsageSession {
+    async fn confirm_scope(&self) -> Result<(), String> {
+        let sessions = rpc(&self.server, "accountSession/list", json!({})).await?;
+        if sessions["activeSessionId"] != self.login
+            || !sessions["sessions"].as_array().into_iter().flatten().any(|session| {
+                session["sessionId"] == self.login
+                    && session["selectedWorkspaceAccountId"] == self.workspace
+            })
+        {
+            return Err("The authorized Codex session changed. Waiting for the controller to reconnect.".into());
+        }
+        Ok(())
+    }
 }
 
 impl ControllerHandle {
@@ -194,6 +211,39 @@ impl ControllerHandle {
 
     pub(crate) fn state(&self) -> Option<RunRecord> {
         self.view.borrow().clone()
+    }
+
+    pub(crate) fn conversation_run(&self, workspace_id: &str, thread_id: &str) -> Option<RunRecord> {
+        self.view.borrow().as_ref()
+            .filter(|run| run.workspace_id == workspace_id && run.thread_id.as_deref() == Some(thread_id))
+            .cloned()
+    }
+
+    pub(crate) async fn conversation(&self, run: RunRecord, launch: Launch, include_turns: bool) -> Result<Value, String> {
+        let session = self.usage_session.borrow().clone().filter(|session| session.run_id == run.id);
+        let response = if let Some(session) = session {
+            session.confirm_scope().await?;
+            let result = read_saved_conversation(&session.server, &run, include_turns).await?;
+            session.confirm_scope().await?;
+            let unchanged = self.usage_session.borrow().as_ref().is_some_and(|current| {
+                current.run_id == session.run_id && current.login == session.login
+                    && current.workspace == session.workspace && Arc::ptr_eq(&current.server, &session.server)
+            });
+            if !unchanged {
+                return Err("The controller changed sessions while opening the conversation. Try again.".into());
+            }
+            result
+        } else {
+            read_disconnected_conversation(&run, launch, include_turns).await?
+        };
+        let latest = self.view.borrow();
+        let latest = latest.as_ref().filter(|latest| {
+            latest.id == run.id && latest.thread_id == run.thread_id
+                && latest.execution_owner() == run.execution_owner()
+        }).ok_or("The controller changed conversations while opening the thread. Try again.")?;
+        let mut response = response;
+        response["result"]["thread"]["activeTurnId"] = json!(latest.turn_id);
+        Ok(response)
     }
 
     pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
@@ -248,27 +298,84 @@ impl ControllerHandle {
     }
 }
 
+async fn read_saved_conversation(server: &WorkspaceSession, run: &RunRecord, include_turns: bool) -> Result<Value, String> {
+    let thread_id = run.thread_id.as_deref().ok_or("This objective does not have a conversation yet.")?;
+    let result = rpc(server, "thread/read", json!({
+        "threadId":thread_id,"includeTurns":include_turns,
+    })).await?;
+    validate_adopted_thread(&run.worktree, thread_id, &result)?;
+    Ok(json!({"result":result}))
+}
+
+async fn read_disconnected_conversation(run: &RunRecord, mut launch: Launch, include_turns: bool) -> Result<Value, String> {
+    // A disconnected background goal has no writer. Open a short-lived reader
+    // under the last verified execution account, using its original index.
+    launch.access_mode = "current".into();
+    launch.auth_profile = run.execution_profile;
+    let home = launch.home()?;
+    let entry = WorkspaceEntry {
+        id: run.id.clone(), name: "Controller conversation".into(),
+        path: crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()),
+        parent_id: None, kind: WorkspaceKind::Worktree, settings: Default::default(), worktree: None,
+    };
+    let server = if run.auth_profile == run.execution_profile {
+        launch.spawn(entry, recovery_codex::SilentEvents).await?
+    } else {
+        let source = Launch { auth_profile: run.auth_profile, ..launch.clone() };
+        let source_home = source.home()?;
+        let probe = source.spawn(entry.clone(), recovery_codex::SilentEvents).await?;
+        let config = rpc(&probe, "config/read", json!({"cwd":entry.path,"includeLayers":false})).await;
+        probe.close_owned().await;
+        let args = adopted_profile_arguments(&launch, &source_home, &home, &config?)
+            .map_err(AttachError::message)?;
+        spawn_isolated_workspace_session(entry, launch.bin.clone(), Some(args), Some(home.clone()),
+            env!("CARGO_PKG_VERSION").into(), recovery_codex::SilentEvents).await?
+    };
+    let result = async {
+        let before = launch.identity(&server, &home).await.map_err(AttachError::message)?;
+        if run.execution_owner() != Some(before.owner.as_str()) {
+            return Err("The saved conversation belongs to a different Codex account or workspace.".into());
+        }
+        check_project_context(&launch, &before, &run.repo).map_err(AttachError::message)?;
+        let result = read_saved_conversation(&server, run, include_turns).await?;
+        let after = launch.identity(&server, &home).await.map_err(AttachError::message)?;
+        if after.owner != before.owner {
+            return Err("The authorized Codex session changed while opening the conversation.".into());
+        }
+        check_project_context(&launch, &after, &run.repo).map_err(AttachError::message)?;
+        Ok(result)
+    }.await;
+    server.close_owned().await;
+    result
+}
+
 #[derive(Clone)]
 struct ControllerEvents(mpsc::Sender<(u64, Notice)>, u64);
 
 #[derive(Clone)]
 struct ProfileEvents {
-    thread: String,
+    run_id: String,
+    workspace_id: String,
+    run: watch::Receiver<Option<RunRecord>>,
     supervisor: ControllerEvents,
     desktop: ThreadEvents,
 }
 
 impl EventSink for ProfileEvents {
-    fn emit_app_server_event(&self, event: AppServerEvent) {
+    fn emit_app_server_event(&self, mut event: AppServerEvent) {
         let message = &event.message;
-        let original = message.pointer("/params/threadId").and_then(Value::as_str) == Some(&self.thread);
-        if original || message["method"] == "account/updated" || message.get("id").is_some() {
-            self.supervisor.emit_app_server_event(event.clone());
-        }
+        let is_run_thread = message.pointer("/params/threadId").and_then(Value::as_str)
+            .is_some_and(|thread| self.run.borrow().as_ref().is_some_and(|run| {
+                run.id == self.run_id && run.thread_id.as_deref() == Some(thread)
+            }));
         // The desktop cannot answer RPC requests on a private connection.
-        if original && message.get("id").is_none() {
-            (self.desktop)(event);
+        if is_run_thread && message.get("id").is_none() {
+            let mut desktop_event = event.clone();
+            desktop_event.workspace_id.clone_from(&self.workspace_id);
+            (self.desktop)(desktop_event);
         }
+        event.workspace_id.clone_from(&self.workspace_id);
+        self.supervisor.emit_app_server_event(event);
     }
 
     fn emit_terminal_output(&self, _: TerminalOutput) {}
@@ -610,6 +717,9 @@ impl Controller {
             RunCommand::Adopt(entry, spec, launch, server) => {
                 self.adopt(entry, spec, launch, &server).await
             }
+            RunCommand::Steer { run_id, turn_id, input } => {
+                self.steer(&run_id, &turn_id, input).await
+            }
             RunCommand::Enqueue(job, launch) => {
                 job.spec.validate()?;
                 if job.spec.existing_thread_id.is_some() {
@@ -769,6 +879,33 @@ impl Controller {
                 })
             }
         }
+    }
+
+    async fn steer(&self, run_id: &str, turn_id: &str, input: Vec<Value>) -> Result<(), String> {
+        let run = self.run()?;
+        if run.id != run_id || run.intent != RunIntent::Running || run.phase != RunPhase::Running
+            || run.turn_id.as_deref() != Some(turn_id)
+        {
+            return Err("The active turn changed. Your message is still in the composer.".into());
+        }
+        let thread = run.thread_id.as_deref().ok_or("The conversation is unavailable.")?;
+        let session = self.publish_usage_session.borrow().clone()
+            .filter(|session| session.run_id == run_id)
+            .ok_or("Waiting for the authorized Codex session.")?;
+        let launch = Launch { auth_profile: run.execution_profile, ..self.launch.clone() };
+        let scope = launch.identity(&session.server, &launch.home()?).await.map_err(AttachError::message)?;
+        if run.execution_owner() != Some(scope.owner.as_str()) || scope.workspace != session.workspace {
+            return Err("The authorized account or workspace changed before sending.".into());
+        }
+        check_project_context(&launch, &scope, &run.repo).map_err(AttachError::message)?;
+        session.confirm_scope().await?;
+        let response = rpc(&session.server, "turn/steer", json!({
+            "threadId":thread,"expectedTurnId":turn_id,"input":input,
+        })).await?;
+        if response["turnId"] != turn_id {
+            return Err("Codex did not confirm delivery. Check the conversation before resending.".into());
+        }
+        Ok(())
     }
 
     async fn adopt(&mut self, entry: WorkspaceEntry, spec: RunSpec, launch: Launch, server: &WorkspaceSession) -> Result<(), String> {
@@ -1453,10 +1590,11 @@ impl Controller {
             worktree: None,
         };
         self.connection = self.connection.wrapping_add(1);
+        let events = self.profile_events(&run);
         let server = launch
             .spawn_with_access(
                 entry,
-                ControllerEvents(self.events.clone(), self.connection),
+                events,
                 launch.full_access(),
             )
             .await
@@ -1538,6 +1676,7 @@ impl Controller {
             return Err(AttachError::ScopeChanged);
         }
         self.publish_usage_session.send_replace(Some(UsageSession {
+            run_id: run.id.clone(),
             server: server.clone(),
             login: confirmed.login.clone(),
             workspace: confirmed.workspace.clone(),
@@ -1809,10 +1948,7 @@ impl Controller {
         let args = adopted_profile_arguments(launch, source_home, &private, config)?;
         entry.path = crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy());
         self.connection = self.connection.wrapping_add(1);
-        let events = ProfileEvents {
-            thread: thread.to_owned(), desktop: self.thread_events.clone(),
-            supervisor: ControllerEvents(self.events.clone(), self.connection),
-        };
+        let events = self.profile_events(run);
         let child = spawn_isolated_workspace_session(
             entry, launch.bin.clone(), Some(args), Some(private.clone()), env!("CARGO_PKG_VERSION").into(), events
         ).await.map_err(AttachError::Retry)?;
@@ -1944,6 +2080,16 @@ impl Controller {
             return Ok(AdoptedProfile::Wait(retry));
         }
         Err(last_error.unwrap_or(AttachError::ScopeChanged))
+    }
+
+    fn profile_events(&self, run: &RunRecord) -> ProfileEvents {
+        ProfileEvents {
+            run_id: run.id.clone(),
+            workspace_id: run.workspace_id.clone(),
+            run: self.publish.subscribe(),
+            desktop: self.thread_events.clone(),
+            supervisor: ControllerEvents(self.events.clone(), self.connection),
+        }
     }
 
     async fn resume_saved_goal(
@@ -2110,6 +2256,7 @@ impl Controller {
             return Err(AttachError::Blocked("The conversation's native goal changed during adoption.".into()));
         }
         self.publish_usage_session.send_replace(Some(UsageSession {
+            run_id: run.id.clone(),
             server: server.clone(),
             login: scope.login.clone(),
             workspace: scope.workspace.clone(),
@@ -2582,7 +2729,7 @@ pub(crate) enum AttachError {
 }
 
 impl AttachError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) => message,
             Self::ContextDisabled(message) => message.into(),
@@ -2613,7 +2760,7 @@ fn saved_goal_objective(run: &RunRecord) -> String {
         .map_or_else(|| run.spec.goal(), |evidence| repair_goal(run, evidence.exit_code))
 }
 
-fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<(), String> {
+pub(crate) fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<(), String> {
     let thread = &response["thread"];
     if thread["id"].as_str() != Some(id)
         || thread["ephemeral"].as_bool() != Some(false)
@@ -2645,7 +2792,7 @@ fn native_resume_result(response: Value) -> Result<Value, AttachError> {
     response.get("result").cloned().ok_or_else(|| AttachError::Retry("Codex returned no native conversation.".into()))
 }
 
-fn usage_allowed(usage: &Value) -> bool {
+pub(crate) fn usage_allowed(usage: &Value) -> bool {
     usage["ordinaryUsageAllowed"].as_bool() == Some(true)
 }
 
@@ -3139,7 +3286,7 @@ pub(crate) async fn switch_verified_workspace(server: &WorkspaceSession, login: 
     Ok(())
 }
 
-async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &str, workspace: &str) -> Result<(), AttachError> {
+pub(crate) async fn ensure_idle_for_workspace_switch(server: &WorkspaceSession, thread: &str) -> Result<(), AttachError> {
     let loaded = rpc(server, "thread/loaded/list", json!({"limit":100})).await.map_err(AttachError::Retry)?;
     let threads = loaded["data"].as_array().filter(|_| loaded["nextCursor"].is_null())
         .ok_or_else(|| AttachError::Retry("Could not verify that the Codex session is idle.".into()))?;
@@ -3154,6 +3301,11 @@ async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &
         Ok(_) | Err(AttachError::ScopeChanged) => {}
         Err(error) => return Err(error),
     }
+    Ok(())
+}
+
+async fn switch_idle_workspace(server: &WorkspaceSession, login: &str, thread: &str, workspace: &str) -> Result<(), AttachError> {
+    ensure_idle_for_workspace_switch(server, thread).await?;
     switch_verified_workspace(server, login, workspace).await.map_err(AttachError::Retry)
 }
 
@@ -4077,6 +4229,22 @@ mod tests {
         }).await.unwrap();
         controller.notice(notice).await.unwrap();
         assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
+        let (commands, _) = mpsc::channel(1);
+        let handle = ControllerHandle {
+            commands,
+            view: controller.publish.subscribe(),
+            queue: controller.publish_queue.subscribe(),
+            usage_session: controller.publish_usage_session.subscribe(),
+        };
+        assert!(handle.conversation_run("unrelated-project", thread).is_none());
+        let selected = handle.conversation_run(&before.workspace_id, thread).unwrap();
+        let input = vec![json!({"type":"text","text":"Check the saved work"})];
+        assert!(controller.steer(&before.id, "old-turn", input.clone()).await.is_err());
+        controller.steer(&before.id, "adopted-turn", input).await.unwrap();
+        let chat = handle.conversation(selected, launch, true).await.unwrap();
+        assert_eq!(chat["result"]["thread"]["id"], thread);
+        assert_eq!(chat["result"]["thread"]["activeTurnId"], "adopted-turn");
+        assert_eq!(chat["result"]["thread"]["turns"][0]["items"][0]["content"][0]["text"], "Check the saved work");
         controller.apply(RunCommand::Stop).await.unwrap();
     }
 

@@ -7,7 +7,7 @@ import {
   startObjective,
   switchControllerWorkspace,
 } from "@services/tauri";
-import type { WorkspaceInfo } from "@/types";
+import type { AccessMode, WorkspaceInfo } from "@/types";
 import type { ControllerEnvironment, ControllerRun, ObjectiveModelOption, ObjectiveModelSettings, RunPhase } from "./types";
 import "./controller.css";
 
@@ -26,9 +26,9 @@ const phaseLabels: Record<RunPhase, string> = {
 
 const effortLabel = (effort: string) => effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
 
-function ObjectiveModelFields({ models }: { models: ObjectiveModelOption[] }) {
-  const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("");
+function ObjectiveModelFields({ models, defaults }: { models: ObjectiveModelOption[]; defaults?: ObjectiveModelSettings }) {
+  const [model, setModel] = useState(defaults?.model ?? "");
+  const [effort, setEffort] = useState(defaults?.reasoningEffort ?? "");
   const selected = models.find((option) => option.model === model);
   const efforts = model ? selected?.reasoningEfforts ?? []
     : Array.from(new Set(models.flatMap((option) => option.reasoningEfforts)));
@@ -63,12 +63,16 @@ function ObjectiveModelFields({ models }: { models: ObjectiveModelOption[] }) {
   </>;
 }
 
-export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
+export function ControllerPanel({ workspace, onOpenConversation, conversation }: {
+  workspace: WorkspaceInfo;
+  onOpenConversation?: (workspaceId: string, threadId: string) => void;
+  conversation?: { id: string; objective: string; accessMode: AccessMode; modelSettings?: ObjectiveModelSettings };
+}) {
   const [currentRun, setCurrentRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [adopt, setAdopt] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [adopt, setAdopt] = useState(Boolean(conversation));
+  const [expanded, setExpanded] = useState(Boolean(conversation));
   const [error, setError] = useState("");
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
   const workspaceId = useRef(workspace.id);
@@ -93,7 +97,8 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
     return () => { active = false; unsubscribe(); };
   }, []);
 
-  const run = currentRun?.workspaceId === workspace.id ? currentRun : null;
+  const run = currentRun?.workspaceId === workspace.id &&
+    (!conversation || currentRun.threadId === conversation.id) ? currentRun : null;
   const live = currentRun?.intent === "running";
   const currentRunFinished = !currentRun || currentRun.phase === "completed" || currentRun.phase === "stopped";
   const terminal = !run || currentRunFinished;
@@ -149,20 +154,22 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
           ...(reasoningEffort ? { reasoningEffort } : {}), fallback }
       : undefined;
     void execute(async () => {
-      await startObjective(workspace.id, {
+      const spec = {
         objective: String(values.get("objective") ?? ""),
         criteria: String(values.get("criteria") ?? ""),
         verificationCommand: command,
         tokenBudget: adopt && !String(values.get("budget") ?? "").trim() ? 0 : Number(values.get("budget")),
         ...(modelSettings ? { modelSettings } : {}),
-        ...(adopt ? { existingThreadId: String(values.get("threadId") ?? "").trim() } : {}),
-      });
-      setAdopt(false);
+        ...(adopt ? { existingThreadId: conversation?.id ?? String(values.get("threadId") ?? "").trim() } : {}),
+      };
+      if (conversation) await startObjective(workspace.id, spec, conversation.accessMode);
+      else await startObjective(workspace.id, spec);
+      if (!conversation) setAdopt(false);
     });
   };
 
   return (
-    <details className="controller-panel" open={run != null && !terminal ? true : undefined}
+    <details className="controller-panel" open={conversation || (run != null && !terminal) ? true : undefined}
       onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         <span>Autonomous objective</span>
@@ -185,7 +192,12 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
               {run.spec.modelSettings.reasoningEffort && ` · ${effortLabel(run.spec.modelSettings.reasoningEffort)} reasoning`}
               {" · "}{run.spec.modelSettings.fallback === "requireSelection" ? "Pause if unavailable" : "Eligible fallback allowed"}</div>}
             <div>{run.tokensUsed.toLocaleString()}{run.spec.tokenBudget > 0 ? ` of ${run.spec.tokenBudget.toLocaleString()}` : ""} tokens used</div>
-            {run.spec.existingThreadId && <div className="controller-path">Original conversation · {run.spec.existingThreadId}</div>}
+            {run.threadId && onOpenConversation && (
+              <button type="button" className="ghost"
+                onClick={() => run.threadId && onOpenConversation(workspace.id, run.threadId)}>
+                Open conversation
+              </button>
+            )}
             {run.nextRetryAt != null && <div>Next check {new Date(run.nextRetryAt * 1000).toLocaleString()}</div>}
             {run.evidence && <div>{run.evidence.independentReview
               ? `Independent verification recorded on ${run.evidence.head.slice(0, 8)}`
@@ -200,16 +212,16 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
             )}
           </div>
         )}
-        {(terminal || !live) && (
+        {!conversation && (terminal || !live) && (
           <button type="button" className="ghost" disabled={busy || !ready || (live && !adopt)} onClick={() => setAdopt(value => !value)}>
             {adopt ? "Cancel conversation adoption" : "Adopt existing conversation"}
           </button>
         )}
-        {(terminal || (adopt && !live)) && (
+        {(!conversation || !live) && (terminal || (adopt && !live && !conversation)) && (
           <form key={`${workspace.id}:${adopt ? "existing" : "new"}`} className="controller-form" onSubmit={start}>
-            {adopt && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID" required /></label>}
+            {adopt && !conversation && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID" required /></label>}
 
-            <label>Objective<textarea name="objective" rows={2} maxLength={2400} required /></label>
+            <label>Objective<textarea name="objective" rows={2} maxLength={2400} defaultValue={conversation?.objective} required /></label>
             <label>Acceptance criteria<textarea name="criteria" rows={2} maxLength={1100} required /></label>
             <label>Verification command
               <textarea name="command" rows={3} placeholder={"Executable on the first line\nOne argument per line"} required />
@@ -218,7 +230,7 @@ export function ControllerPanel({ workspace }: { workspace: WorkspaceInfo }) {
               {session.email ?? "ChatGPT"} · {session.workspaces.find((item) =>
                 item.accountId === session.selectedWorkspaceAccountId)?.name || "Selected workspace"}
             </div>}
-            <ObjectiveModelFields models={environment?.models ?? []} />
+            <ObjectiveModelFields models={environment?.models ?? []} defaults={conversation?.modelSettings} />
             <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={1_000_000_000_000} required={!adopt} /></label>
             <label className="controller-consent">
               <input type="checkbox" required key={session ? JSON.stringify([session.sessionId, session.selectedWorkspaceAccountId]) : "pending"} />

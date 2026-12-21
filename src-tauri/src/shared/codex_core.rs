@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::{stream, StreamExt};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -344,6 +345,50 @@ pub(crate) async fn list_threads_core(
         .await
 }
 
+pub(crate) async fn list_local_chats_core(
+    sessions: &Mutex<HashMap<String, Arc<WorkspaceSession>>>,
+    workspace_id: &str,
+    cursor: Option<String>,
+    limit: Option<u32>,
+    sort_key: Option<String>,
+) -> Result<Value, String> {
+    let session = get_session_clone(sessions, workspace_id).await?;
+    let identity = local_chat_identity(&session).await?;
+    let mut listing = session.send_request("thread/list", json!({
+        "cursor": cursor,
+        "limit": limit.unwrap_or(100).clamp(1, 100),
+        "sortKey": sort_key,
+        "currentAccountOnly": false,
+        "sourceKinds": THREAD_LIST_SOURCE_KINDS,
+    })).await?;
+    let Some(rows) = listing.pointer_mut("/result/data").and_then(Value::as_array_mut) else {
+        return Ok(listing);
+    };
+    // The local store can contain legacy, unscoped threads. Only expose metadata
+    // after Codex confirms read access in this authenticated session. These reads
+    // do not resume threads or reroute live events to the library's anchor folder.
+    let server = &session;
+    let results: Vec<_> = stream::iter(std::mem::take(rows)).map(|row| async move {
+        let Some(id) = row["id"].as_str() else { return Ok::<_, String>(None); };
+        let response = server.send_request("thread/read", json!({"threadId": id, "includeTurns": false})).await?;
+        Ok((response.pointer("/result/thread/id").and_then(Value::as_str) == Some(id)).then_some(row))
+    }).buffered(8).collect().await;
+    *rows = results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+    if local_chat_identity(&session).await? != identity {
+        return Err("The active Codex context changed while loading chats. Refresh the chat list.".into());
+    }
+    Ok(listing)
+}
+
+async fn local_chat_identity(session: &WorkspaceSession) -> Result<Value, String> {
+    let result = session.request_result("accountSession/list", json!({})).await?;
+    let active = &result["activeSessionId"];
+    let workspace = result["sessions"].as_array().into_iter().flatten()
+        .find(|row| &row["sessionId"] == active)
+        .and_then(|row| row.get("selectedWorkspaceAccountId"));
+    Ok(json!([active, workspace]))
+}
+
 pub(crate) async fn list_mcp_server_status_core(
     sessions: &Mutex<HashMap<String, Arc<WorkspaceSession>>>,
     workspace_id: String,
@@ -394,7 +439,7 @@ pub(crate) async fn set_thread_name_core(
         .await
 }
 
-fn build_turn_input_items(
+pub(crate) fn build_turn_input_items(
     text: String,
     images: Option<Vec<String>>,
     app_mentions: Option<Vec<Value>>,
@@ -484,6 +529,23 @@ pub(crate) async fn send_user_message_core(
 ) -> Result<Value, String> {
     let session = get_session_clone(sessions, &workspace_id).await?;
     let workspace_path = resolve_workspace_path_core(workspaces, &workspace_id).await?;
+    let params = turn_start_params(thread_id, workspace_path, text, model, effort, service_tier,
+        access_mode, images, app_mentions, collaboration_mode)?;
+    session.send_request_for_workspace(&workspace_id, "turn/start", params).await
+}
+
+pub(crate) fn turn_start_params(
+    thread_id: String,
+    workspace_path: String,
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+    service_tier: Option<Option<String>>,
+    access_mode: Option<String>,
+    images: Option<Vec<String>>,
+    app_mentions: Option<Vec<Value>>,
+    collaboration_mode: Option<Value>,
+) -> Result<Value, String> {
     let access_mode = access_mode.unwrap_or_else(|| "current".to_string());
     let input = build_turn_input_items(text, images, app_mentions)?;
 
@@ -509,9 +571,7 @@ pub(crate) async fn send_user_message_core(
             params.insert("collaborationMode".to_string(), mode);
         }
     }
-    session
-        .send_request_for_workspace(&workspace_id, "turn/start", Value::Object(params))
-        .await
+    Ok(Value::Object(params))
 }
 
 pub(crate) async fn turn_steer_core(

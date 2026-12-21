@@ -15,7 +15,7 @@ import {
 import { asString, normalizeRootPath } from "./threadNormalize";
 import { getResumedTurnState } from "./threadRpc";
 
-function isWithinWorkspaceRoot(path: string, workspaceRoot: string) {
+export function isWithinWorkspaceRoot(path: string, workspaceRoot: string) {
   if (!path || !workspaceRoot) {
     return false;
   }
@@ -105,6 +105,18 @@ export function resolveWorkspaceIdForThreadPath(
     workspaceIds.find((workspaceId) => allowedWorkspaceIds.has(workspaceId)) ??
     null
   );
+}
+
+export function resolveWorkspaceIdForThread(
+  thread: Record<string, unknown>,
+  lookup: WorkspacePathLookup,
+  allowedWorkspaceIds: Set<string>,
+) {
+  const assignedProject = thread.controllerWorkspaceId;
+  if (typeof assignedProject === "string") {
+    return allowedWorkspaceIds.has(assignedProject) ? assignedProject : null;
+  }
+  return resolveWorkspaceIdForThreadPath(String(thread.cwd ?? ""), lookup, allowedWorkspaceIds);
 }
 
 export function getThreadListNextCursor(result: Record<string, unknown>) {

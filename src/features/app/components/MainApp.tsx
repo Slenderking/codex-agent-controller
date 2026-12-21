@@ -80,6 +80,12 @@ import {
 import { useAppShellOrchestration } from "@app/orchestration/useLayoutOrchestration";
 import { normalizeCodexArgsInput } from "@/utils/codexArgsInput";
 import { subscribeTrayOpenThread } from "@services/events";
+import { pickChatFiles } from "@services/tauri";
+import { ChatLibrary } from "@/features/chats/ChatLibrary";
+import { objectiveRequest } from "@/features/chats/chatCatalog";
+import { useLocalChats } from "@/features/chats/useLocalChats";
+import { ControllerPanel } from "@/features/controller/ControllerPanel";
+import { normalizeRootPath } from "@threads/utils/threadNormalize";
 
 const SettingsView = lazy(() =>
   import("@settings/components/SettingsView").then((module) => ({
@@ -129,6 +135,10 @@ export default function MainApp() {
   const [activeTab, setActiveTab] = useState<
     "home" | "projects" | "codex" | "git" | "log"
   >("codex");
+  const [chatsSelected, setChatsSelected] = useState(false);
+  const [chatObjective, setChatObjective] = useState<{ workspaceId: string; threadId: string; text: string } | null>(null);
+  const [chatActionError, setChatActionError] = useState("");
+  const [openingChatObjective, setOpeningChatObjective] = useState(false);
   const tabletTab =
     activeTab === "projects" || activeTab === "home" ? "codex" : activeTab;
   const {
@@ -505,6 +515,7 @@ export default function MainApp() {
     ensureWorkspaceRuntimeCodexArgs,
     reviewDeliveryMode: appSettings.reviewDeliveryMode,
     steerEnabled: appSettings.steerEnabled,
+    chatUsageFailover: appSettings.backendMode === "local" && chatsSelected,
     threadTitleAutogenerationEnabled: appSettings.threadTitleAutogenerationEnabled,
     chatHistoryScrollbackItems: appSettingsLoading
       ? null
@@ -1352,6 +1363,72 @@ export default function MainApp() {
     [handleOpenThreadLink, setActiveTab],
   );
 
+  const localChatsAvailable = appSettings.backendMode === "local";
+  const showChats = localChatsAvailable && chatsSelected;
+  const localChats = useLocalChats({
+    open: showChats,
+    workspaces,
+    addWorkspace: addWorkspaceFromPath,
+    connectWorkspace,
+    newDraft: handleAddAgent,
+    openThread: (threadId, id) => handleOpenThreadLinkFromExternal(id, threadId),
+  });
+  const projectlessChat = Boolean(activeWorkspace && localChats.context &&
+    (normalizeRootPath(activeWorkspace.path) === normalizeRootPath(localChats.context.scratch) ||
+      (activeThreadId && localChats.context.projectless.includes(activeThreadId))));
+  const chatScopeKey = JSON.stringify([activeWorkspaceId, activeThreadId]);
+  const currentChatScope = useRef(chatScopeKey);
+  currentChatScope.current = chatScopeKey;
+  const draftChatObjective = async (text = "") => {
+    setChatActionError("");
+    if (!activeWorkspace || projectlessChat) {
+      setChatActionError("Select a project folder for a new chat before starting an autonomous objective.");
+      return;
+    }
+    if (accessMode !== appSettings.defaultAccessMode) {
+      setChatActionError("Match this chat's access level to the default under Settings → Codex before handing it to the controller.");
+      return;
+    }
+    if (openingChatObjective) return;
+    if (activeThreadId && threadStatusById[activeThreadId]?.isProcessing) {
+      setChatActionError("The current turn is still running. Add the objective when it ends.");
+      return;
+    }
+    setOpeningChatObjective(true);
+    try {
+      const threadId = activeThreadId ?? await startThreadForWorkspace(activeWorkspace.id);
+      if (!threadId) throw new Error("Codex did not open a conversation for this objective.");
+      setChatObjective({ workspaceId: activeWorkspace.id, threadId, text });
+    } catch (failure) {
+      setChatActionError(String(failure));
+    } finally {
+      setOpeningChatObjective(false);
+    }
+  };
+  const sendFromChat: typeof handleComposerSendWithDraftStart = (text, images, mentions, intent) => {
+    const request = showChats && !images.length && !mentions?.length ? objectiveRequest(text) : null;
+    return request === null
+      ? handleComposerSendWithDraftStart(text, images, mentions, intent)
+      : draftChatObjective(request);
+  };
+  const attachChatFiles = async () => {
+    setChatActionError("");
+    try {
+      const paths = await pickChatFiles();
+      if (!paths.length || currentChatScope.current !== chatScopeKey) return;
+      const isImage = (path: string) => /\.(png|jpe?g|gif|webp|bmp|tiff?|hei[cf])$/i.test(path);
+      composerWorkspaceState.attachImages(paths.filter(isImage));
+      const documents = paths.filter((path) => !isImage(path));
+      if (documents.length) {
+        const references = documents.map((path) => `- ${JSON.stringify(path)}`).join("\n");
+        composerWorkspaceState.handleDraftChange([composerWorkspaceState.activeDraft, `Local attachments\n${references}`]
+          .filter(Boolean).join("\n\n"));
+      }
+    } catch (failure) {
+      setChatActionError(String(failure));
+    }
+  };
+
   const { recordPendingThreadLink, openThreadLinkOrQueue } =
     useSystemNotificationThreadLinks({
       hasLoadedWorkspaces: hasLoaded,
@@ -1750,7 +1827,7 @@ export default function MainApp() {
     confirmCommit,
     updateCustomInstructions,
     confirmCustom,
-    handleComposerSendWithDraftStart,
+    handleComposerSendWithDraftStart: showChats ? sendFromChat : handleComposerSendWithDraftStart,
     interruptTurn,
     terminalOpen,
     debugOpen,
@@ -1805,9 +1882,53 @@ export default function MainApp() {
     compactEmptyCodexNode,
     compactEmptyGitNode,
     compactGitBackNode,
-  } = useMainAppLayoutNodes(layoutSurfaces);
+  } = useMainAppLayoutNodes({
+    ...layoutSurfaces,
+    primary: {
+      ...layoutSurfaces.primary,
+      sidebarProps: {
+        ...layoutSurfaces.primary.sidebarProps,
+        onSelectChats: localChatsAvailable ? () => { setChatsSelected(true); setActiveTab("codex"); } : undefined,
+        onSelectProjects: () => { setChatsSelected(false); setChatActionError(""); },
+        chatLibrary: showChats ? <ChatLibrary library={localChats} workspaces={workspaces} activeThreadId={activeThreadId} /> : undefined,
+      },
+    },
+  });
 
-  const mainMessagesNode = showWorkspaceHome ? workspaceHomeNode : messagesNode;
+  const showChatObjective = chatObjective && chatObjective.threadId === activeThreadId &&
+    chatObjective.workspaceId === activeWorkspaceId;
+  const mainMessagesNode = !showChats ? (showWorkspaceHome ? workspaceHomeNode : messagesNode) : (
+      <div className="controller-chat-view">
+      {activeWorkspace && <div className="controller-chat-toolbar">
+        <span className="controller-chat-toolbar-label" title={activeWorkspace.path}>
+          {projectlessChat ? "No project folder" : activeWorkspace.name}
+        </span>
+        <button type="button" className="ghost" onClick={() => void localChats.chooseFolder()}>
+          {activeThreadId ? "New chat in folder" : "Choose folder"}
+        </button>
+        {showComposer && <button type="button" className="ghost" onClick={() => void attachChatFiles()}>Attach files</button>}
+        <button type="button" className="ghost" disabled={openingChatObjective}
+          aria-expanded={Boolean(showChatObjective)} onClick={() => {
+            if (showChatObjective) setChatObjective(null);
+            else void draftChatObjective();
+          }}>{showChatObjective ? "Hide objective" : "Add objective"}</button>
+      </div>}
+      {chatActionError && <p className="chat-library-error" role="alert">{chatActionError}</p>}
+      {showChatObjective && activeWorkspace && chatObjective && <div className="controller-chat-objective">
+        <ControllerPanel key={chatObjective.threadId} workspace={activeWorkspace} conversation={{
+          id: chatObjective.threadId,
+          objective: chatObjective.text,
+          accessMode,
+          modelSettings: {
+            model: resolvedModel ?? undefined,
+            reasoningEffort: resolvedEffort ?? undefined,
+            fallback: "eligibleAlternative",
+          },
+        }} />
+      </div>}
+      {activeWorkspace ? messagesNode : <p className="controller-chat-empty">Open a chat or start a new one.</p>}
+    </div>
+  );
   const compactThreadConnectionState: "live" | "polling" | "disconnected" =
     !activeWorkspace?.connected
       ? "disconnected"
@@ -1838,7 +1959,7 @@ export default function MainApp() {
     appLayout: {
       isPhone,
       isTablet,
-      showHome,
+      showHome: showHome && !showChats,
       showGitDetail,
       activeTab,
       tabletTab,
@@ -1846,7 +1967,7 @@ export default function MainApp() {
       preloadGitDiffs: appSettings.preloadGitDiffs,
       splitChatDiffView: appSettings.splitChatDiffView,
       hasActivePlan: hasActivePlan,
-      activeWorkspace: Boolean(activeWorkspace),
+      activeWorkspace: Boolean(activeWorkspace) || showChats,
       sidebarNode,
       messagesNode: mainMessagesNode,
       composerNode,

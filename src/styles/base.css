@@ -89,6 +89,12 @@ body {
   transition: none;
 }
 
+/* An opaque Windows canvas prevents transparent panels inheriting the
+   WebView or desktop backdrop. Theme colors still control the panels. */
+.app.is-windows {
+  background-color: var(--window-canvas, #17181b);
+}
+
 .drag-strip {
   position: absolute;
   top: 0;

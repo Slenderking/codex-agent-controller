@@ -53,6 +53,7 @@ type UseThreadMessagingOptions = {
   onSelectServiceTier?: (tier: ServiceTier | null | undefined) => void;
   reviewDeliveryMode?: "inline" | "detached";
   steerEnabled: boolean;
+  chatUsageFailover?: boolean;
   customPrompts: CustomPromptOption[];
   ensureWorkspaceRuntimeCodexArgs?: (
     workspaceId: string,
@@ -107,6 +108,7 @@ export function useThreadMessaging({
   onSelectServiceTier,
   reviewDeliveryMode = "inline",
   steerEnabled,
+  chatUsageFailover,
   customPrompts,
   ensureWorkspaceRuntimeCodexArgs,
   shouldPreflightRuntimeCodexArgsForSend,
@@ -252,7 +254,8 @@ export function useThreadMessaging({
             workspace.id,
             threadId,
             finalText,
-            buildTurnStartPayload({
+            {
+              ...buildTurnStartPayload({
               model: resolvedModel,
               effort: resolvedEffort,
               serviceTier: resolvedServiceTier,
@@ -260,7 +263,9 @@ export function useThreadMessaging({
               accessMode: resolvedAccessMode,
               images,
               appMentions,
-            }),
+              }),
+              ...(chatUsageFailover ? { retryOnUsage: true } : {}),
+            },
           )) as Record<string, unknown>;
 
         const rpcError = extractRpcErrorMessage(response);
@@ -341,6 +346,7 @@ export function useThreadMessaging({
     },
     [
       accessMode,
+      chatUsageFailover,
       collaborationMode,
       customPrompts,
       dispatch,

@@ -56,6 +56,7 @@ type UseThreadsOptions = {
   onSelectServiceTier?: (tier: ServiceTier | null | undefined) => void;
   reviewDeliveryMode?: "inline" | "detached";
   steerEnabled?: boolean;
+  chatUsageFailover?: boolean;
   threadTitleAutogenerationEnabled?: boolean;
   chatHistoryScrollbackItems?: number | null;
   customPrompts?: CustomPromptOption[];
@@ -87,6 +88,7 @@ export function useThreads({
   onSelectServiceTier,
   reviewDeliveryMode = "inline",
   steerEnabled = false,
+  chatUsageFailover = false,
   threadTitleAutogenerationEnabled = false,
   chatHistoryScrollbackItems,
   customPrompts = [],
@@ -768,6 +770,7 @@ export function useThreads({
     onSelectServiceTier,
     reviewDeliveryMode,
     steerEnabled,
+    chatUsageFailover,
     customPrompts,
     ensureWorkspaceRuntimeCodexArgs,
     shouldPreflightRuntimeCodexArgsForSend,

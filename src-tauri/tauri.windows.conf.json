@@ -10,7 +10,7 @@
         "dragDropEnabled": true,
         "titleBarStyle": "Visible",
         "hiddenTitle": false,
-        "transparent": true,
+        "transparent": false,
         "devtools": false,
         "windowEffects": null
       }

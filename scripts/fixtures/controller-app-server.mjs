@@ -18,6 +18,7 @@ let loadedModel = "fixture-model";
 let loadedEffort = "low";
 let goal = adopt ? null : "complete";
 let goalObjective = null;
+let steeredMessage = null;
 let verifications = 0;
 const respond = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + "\n");
 const connectedHistory = process.argv.includes("--connected-history-fixture");
@@ -33,6 +34,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       original.status.type = originalThreadActive ? "active" : "idle";
       original.model = loadedModel;
       original.reasoningEffort = loadedEffort;
+      if (savedWorktree && params.includeTurns) {
+        original.turns = [{ id: "adopted-turn", status: "inProgress", items: steeredMessage ? [
+          { type: "userMessage", id: "steer-1", content: steeredMessage },
+        ] : [] }];
+      }
       respond(id, { thread: adopt || savedWorktree ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
       break;
     case "thread/loaded/list":
@@ -229,6 +235,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       if ((adopt || savedWorktree) && goal === "active") {
         process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: originalThread, turn: { id: "adopted-turn" } } }) + "\n");
       } else if (goal === "active") goal = "complete";
+      break;
+    case "turn/steer":
+      if (!savedWorktree || account !== "business" || goal !== "active" ||
+          params.threadId !== originalThread || params.expectedTurnId !== "adopted-turn") {
+        throw new Error("Steer targeted the wrong controller session or turn");
+      }
+      steeredMessage = params.input;
+      respond(id, { turnId: "adopted-turn" });
       break;
     case "command/exec":
       respond(id, { exitCode: ++verifications === 1 ? 1 : 0 });

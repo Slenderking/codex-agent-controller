@@ -1,0 +1,101 @@
+.sidebar-mode-tabs,
+.chat-library-actions,
+.chat-library-group-heading,
+.controller-chat-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sidebar-mode-tabs {
+  padding: 8px 12px;
+}
+
+.sidebar-mode-tabs button {
+  flex: 1;
+}
+
+.sidebar-mode-tabs button[aria-pressed="true"],
+.chat-library-thread[aria-current="page"] {
+  background: var(--surface-active);
+  color: var(--text-strong);
+}
+
+.chat-library {
+  display: grid;
+  gap: 12px;
+  padding: 8px 12px 16px;
+}
+
+.chat-library button > svg {
+  vertical-align: text-bottom;
+}
+
+.chat-library-group {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.chat-library-group-heading {
+  justify-content: space-between;
+  color: var(--text-quiet);
+}
+
+.chat-library-group-heading strong,
+.chat-library-thread {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-library-thread {
+  border: 0;
+  border-radius: 6px;
+  padding: 7px 8px;
+  text-align: left;
+  background: var(--surface-card);
+  color: var(--text-primary);
+}
+
+.chat-library-error {
+  color: var(--status-error);
+  overflow-wrap: anywhere;
+}
+
+.controller-chat-view {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+}
+
+.main .controller-chat-view .messages-full {
+  margin-top: 0;
+  padding-top: 14px;
+}
+
+.controller-chat-toolbar {
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.controller-chat-toolbar-label {
+  flex: 1;
+  min-width: 9em;
+  overflow-wrap: anywhere;
+}
+
+.controller-chat-objective {
+  overflow: auto;
+  max-height: 48vh;
+  padding: 0 12px;
+}
+
+.controller-chat-empty {
+  margin: auto;
+  padding: 24px;
+  color: var(--text-muted);
+}
