@@ -22,6 +22,7 @@ use super::helpers::{
 
 pub(crate) async fn add_workspace_core<F, Fut>(
     path: String,
+    chat_context: bool,
     workspaces: &Mutex<HashMap<String, WorkspaceEntry>>,
     sessions: &Mutex<HashMap<String, Arc<WorkspaceSession>>>,
     app_settings: &Mutex<AppSettings>,
@@ -44,7 +45,7 @@ where
         .unwrap_or("Workspace")
         .to_string();
     let entry = WorkspaceEntry {
-        id: Uuid::new_v4().to_string(),
+        id: if chat_context { format!("chat-context:{}", Uuid::new_v4()) } else { Uuid::new_v4().to_string() },
         name: name.clone(),
         path: path.clone(),
         kind: WorkspaceKind::Main,
@@ -75,8 +76,12 @@ where
     if let Err(error) = {
         let mut workspaces = workspaces.lock().await;
         workspaces.insert(entry.id.clone(), entry.clone());
-        let list: Vec<_> = workspaces.values().cloned().collect();
-        write_workspaces(storage_path, &list)
+        if chat_context {
+            Ok(())
+        } else {
+            let list: Vec<_> = workspaces.values().cloned().collect();
+            write_workspaces(storage_path, &list)
+        }
     } {
         {
             let mut workspaces = workspaces.lock().await;

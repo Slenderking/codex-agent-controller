@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Menu } from "@tauri-apps/api/menu";
+import { LogicalPosition } from "@tauri-apps/api/dpi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { subscribeAppServerEvents, subscribeControllerContext, subscribeControllerProfileLogin, subscribeControllerRun } from "@services/events";
 import {
   controlObjective,
@@ -171,7 +174,18 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
   return (
     <details className="controller-panel" open={conversation || (run != null && !terminal) ? true : undefined}
       onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary>
+      <summary onContextMenu={async (event) => {
+        if (!run || terminal) return;
+        event.preventDefault();
+        const position = new LogicalPosition(event.clientX, event.clientY);
+        const menu = await Menu.new({ items: [
+          live ? { text: "Pause run", enabled: !busy, action: () => void execute(() => controlObjective("pause")) }
+            : { text: "Resume run", enabled: !busy && (!run.pending || run.pending === "createWorktree"),
+              action: () => void execute(() => controlObjective("resume")) },
+          { text: "Stop run", enabled: !busy, action: () => void execute(() => controlObjective("stop")) },
+        ] });
+        await menu.popup(position, getCurrentWindow());
+      }}>
         <span>Autonomous objective</span>
         {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
       </summary>

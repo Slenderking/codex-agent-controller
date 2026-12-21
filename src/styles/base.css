@@ -92,7 +92,33 @@ body {
 /* An opaque Windows canvas prevents transparent panels inheriting the
    WebView or desktop backdrop. Theme colors still control the panels. */
 .app.is-windows {
-  background-color: var(--window-canvas, #17181b);
+  background-color: var(--window-canvas, #1d1d1d);
+}
+
+:root:is([data-theme="dark"], [data-theme="dim"]) .app.is-windows:is(.app) {
+  --surface-sidebar: #222;
+  --surface-topbar: #242424;
+  --surface-right-panel: #202020;
+  --surface-messages: #1d1d1d;
+  --surface-composer: #242424;
+  --surface-active: rgba(128, 128, 128, 0.21);
+  --surface-context-core: #272727;
+  --surface-popover: #292929;
+  --surface-command: #252525;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .app.is-windows:is(.app) {
+    --surface-sidebar: #222;
+    --surface-topbar: #242424;
+    --surface-right-panel: #202020;
+    --surface-messages: #1d1d1d;
+    --surface-composer: #242424;
+    --surface-active: rgba(128, 128, 128, 0.21);
+    --surface-context-core: #272727;
+    --surface-popover: #292929;
+    --surface-command: #252525;
+  }
 }
 
 .drag-strip {

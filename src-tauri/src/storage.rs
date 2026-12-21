@@ -146,7 +146,8 @@ pub(crate) fn write_workspaces(path: &PathBuf, entries: &[WorkspaceEntry]) -> Re
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let (entries, _) = normalize_workspace_entries(entries.iter().cloned());
+    let (entries, _) = normalize_workspace_entries(entries.iter()
+        .filter(|entry| !entry.id.starts_with("chat-context:")).cloned());
     let data = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
     std::fs::write(path, data).map_err(|e| e.to_string())
 }

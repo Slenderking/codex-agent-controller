@@ -6,6 +6,17 @@ import { shouldHideSubagentThreadFromSidebar } from "@threads/utils/threadRpc";
 
 export type LocalChat = { id: string; title: string; cwd: string; controllerWorkspaceId?: string };
 
+export function isProjectWorkspace(workspace: WorkspaceInfo, context?: LocalChatContext | null) {
+  if (workspace.id.startsWith("chat-context:")) return false;
+  const path = normalizeRootPath(workspace.path);
+  if (/(?:^|\/)\.codex-agent-worktrees(?:\/|$)/i.test(path)) return Boolean(workspace.parentId);
+  if (/^controller-live-objective-[a-f0-9-]{36}$/i.test(workspace.name)) return false;
+  if (!context) return true;
+  if (path === normalizeRootPath(context.scratch)) return false;
+  const temp = context.temporaryRoot && normalizeRootPath(context.temporaryRoot);
+  return !temp || !isWithinWorkspaceRoot(path, temp);
+}
+
 export function readChatPage(response: Record<string, unknown>) {
   if (response.error) {
     const error = response.error as { message?: string };
@@ -28,8 +39,7 @@ export function readChatPage(response: Record<string, unknown>) {
 
 export function groupChats(context: LocalChatContext, workspaces: WorkspaceInfo[], chats: LocalChat[]) {
   const scratch = normalizeRootPath(context.scratch);
-  const rootProjects = workspaces.filter((workspace) =>
-    !workspace.parentId && normalizeRootPath(workspace.path) !== scratch);
+  const rootProjects = workspaces.filter((workspace) => !workspace.parentId && isProjectWorkspace(workspace, context));
   const sections = new Map(context.projects.map((project) => [
     project.id, { ...project, chats: [] as LocalChat[] },
   ]));
@@ -56,7 +66,9 @@ export function groupChats(context: LocalChatContext, workspaces: WorkspaceInfo[
     if (match) match.chats.push(chat);
     else unassigned.push(chat);
   }
-  return { projects: [...sections.values()], unassigned };
+  return { projects: [...sections.values()].filter((project) => project.chats.length ||
+    rootProjects.some((workspace) => project.roots.some((root) =>
+      normalizeRootPath(root) === normalizeRootPath(workspace.path)))), unassigned };
 }
 
 // Only an explicit imperative opens a draft. Conversation content and model

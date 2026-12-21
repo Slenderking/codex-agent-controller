@@ -300,10 +300,14 @@ impl ControllerHandle {
 
 async fn read_saved_conversation(server: &WorkspaceSession, run: &RunRecord, include_turns: bool) -> Result<Value, String> {
     let thread_id = run.thread_id.as_deref().ok_or("This objective does not have a conversation yet.")?;
-    let result = rpc(server, "thread/read", json!({
+    let mut result = rpc(server, "thread/read", json!({
         "threadId":thread_id,"includeTurns":include_turns,
     })).await?;
     validate_adopted_thread(&run.worktree, thread_id, &result)?;
+    if include_turns && result["thread"]["turns"].as_array().is_none_or(|turns| turns.is_empty()) {
+        let page = super::codex_core::thread_history_page(server, thread_id, None).await?;
+        result["thread"]["turns"] = page["turns"].clone();
+    }
     Ok(json!({"result":result}))
 }
 

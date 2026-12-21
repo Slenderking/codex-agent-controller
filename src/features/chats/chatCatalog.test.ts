@@ -38,6 +38,15 @@ describe("Codex chat catalog", () => {
       chats: [{ id: "native-id", title: "Existing title", cwd: "C:/code" }],
     });
   });
+
+  it("keeps temporary and chat-only folders in recents and omits unused desktop groups", () => {
+    const transient = { id: "chat-context:0", name: "Chat folder", path: "C:/chat-folder" } as WorkspaceInfo;
+    const fixture = { id: "older-import", name: "opaque ID", path: "C:/Windows/Temp/fixture" } as WorkspaceInfo;
+    const chats = [thread("local-chat", transient.path), thread("test-chat", fixture.path)];
+    expect(groupChats({ ...context, temporaryRoot: "C:/Windows/Temp" }, [transient, fixture], chats)).toEqual({
+      projects: [], unassigned: chats,
+    });
+  });
 });
 
 describe("in-chat objective requests", () => {

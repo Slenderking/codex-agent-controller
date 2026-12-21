@@ -255,6 +255,7 @@ impl DaemonState {
         let client_version = client_version.clone();
         workspaces_core::add_workspace_core(
             path,
+            false,
             &self.workspaces,
             &self.sessions,
             &self.app_settings,

@@ -1,4 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { Menu } from "@tauri-apps/api/menu";
+import { LogicalPosition } from "@tauri-apps/api/dpi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   approveProjectQueue, connectWorkspace, discoverProjectGroups, discoverProjects, enqueueProject,
   getDiscoveryProviders, getProjectQueue, getProjectQueueScope, getProjectSources,
@@ -302,7 +305,20 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
               <button type="button" className="primary" disabled={busy || !scope || !queueSelection.length} onClick={() => approveSelection(true)}>Approve selected and run</button>
             </div>
           </details>}
-          {queue?.items.map((job) => <div key={job.id} className="controller-list-row">
+          {queue?.items.map((job) => <div key={job.id} className="controller-list-row"
+            onContextMenu={async (event) => {
+              event.preventDefault();
+              const position = new LogicalPosition(event.clientX, event.clientY);
+              const menu = await Menu.new({items: [{
+                text: "Remove from queue",
+                enabled: !busy && job.state !== "running" && job.state !== "analyzing",
+                action: () => void act(async () => {
+                  await updateProjectQueue({ remove: job.id });
+                  setQueue(await getProjectQueue());
+                }),
+              }]});
+              await menu.popup(position, getCurrentWindow());
+            }}>
             <div><strong>{job.spec.objective}</strong>
               {approving && job.state !== "completed" && job.state !== "analyzing" && !job.recoveryReviewRequired &&
                 <label className="controller-actions">
@@ -352,7 +368,7 @@ export function ProjectRecoveryPanel({ workspace }: { workspace: WorkspaceInfo }
             {job.state !== "running" && job.state !== "analyzing" && <button type="button" className="ghost" disabled={busy} onClick={() => void act(async () => {
               await updateProjectQueue({ remove: job.id });
               setQueue(await getProjectQueue());
-            })}>Remove</button>}
+            })}>Remove from queue</button>}
           </div>)}
         </section>
         {draft && <form key={draft.id} className="controller-form" onSubmit={enqueue}>

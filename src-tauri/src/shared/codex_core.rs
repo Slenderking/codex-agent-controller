@@ -199,7 +199,7 @@ pub(crate) enum CodexLoginCancelState {
     LoginId(String),
 }
 
-async fn get_session_clone(
+pub(crate) async fn get_session_clone(
     sessions: &Mutex<HashMap<String, Arc<WorkspaceSession>>>,
     workspace_id: &str,
 ) -> Result<Arc<WorkspaceSession>, String> {
@@ -285,6 +285,27 @@ pub(crate) async fn read_thread_core(
         .await
 }
 
+pub(crate) async fn thread_history_page(
+    server: &WorkspaceSession,
+    thread_id: &str,
+    cursor: Option<String>,
+) -> Result<Value, String> {
+    let response = server.send_request("thread/turns/list", json!({
+        "threadId":thread_id,"cursor":cursor,"limit":35,"sortDirection":"desc","itemsView":"full"
+    })).await?;
+    if let Some(rows) = response.pointer("/result/data").and_then(Value::as_array) {
+        let turns: Vec<_> = rows.iter().rev()
+            .map(|row| row.get("turn").unwrap_or(row)).collect();
+        return Ok(json!({"turns":turns,"nextCursor":response["result"]["nextCursor"]}));
+    }
+    if cursor.is_none() && response.pointer("/error/code").and_then(Value::as_i64) == Some(-32601) {
+        let result = server.request_result("thread/read", json!({"threadId":thread_id,"includeTurns":true})).await?;
+        return Ok(json!({"turns":result["thread"]["turns"],"nextCursor":null}));
+    }
+    Err(response.pointer("/error/message").and_then(Value::as_str)
+        .unwrap_or("Codex did not return this conversation's history.").to_owned())
+}
+
 pub(crate) async fn thread_live_subscribe_core(
     sessions: &Mutex<HashMap<String, Arc<WorkspaceSession>>>,
     workspace_id: String,
@@ -351,15 +372,20 @@ pub(crate) async fn list_local_chats_core(
     cursor: Option<String>,
     limit: Option<u32>,
     sort_key: Option<String>,
+    archived: bool,
 ) -> Result<Value, String> {
     let session = get_session_clone(sessions, workspace_id).await?;
     let identity = local_chat_identity(&session).await?;
+    let mut sources = THREAD_LIST_SOURCE_KINDS.to_vec();
+    sources.push("exec");
     let mut listing = session.send_request("thread/list", json!({
         "cursor": cursor,
         "limit": limit.unwrap_or(100).clamp(1, 100),
         "sortKey": sort_key,
         "currentAccountOnly": false,
-        "sourceKinds": THREAD_LIST_SOURCE_KINDS,
+        "archived": archived,
+        "sourceKinds": sources,
+        "modelProviders": [],
     })).await?;
     let Some(rows) = listing.pointer_mut("/result/data").and_then(Value::as_array_mut) else {
         return Ok(listing);

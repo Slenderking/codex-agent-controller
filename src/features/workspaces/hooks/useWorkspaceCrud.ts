@@ -116,7 +116,7 @@ export function useWorkspaceCrud({
   }, [setActiveWorkspaceId, setHasLoaded, setWorkspaces]);
 
   const addWorkspaceFromPath = useCallback(
-    async (path: string, options?: { activate?: boolean }) => {
+    async (path: string, options?: { activate?: boolean; chatContext?: boolean }) => {
       const selection = path.trim();
       if (!selection) {
         return null;
@@ -130,7 +130,9 @@ export function useWorkspaceCrud({
         payload: { path: selection },
       });
       try {
-        const workspace = await addWorkspaceService(selection);
+        const workspace = options?.chatContext
+          ? await addWorkspaceService(selection, true)
+          : await addWorkspaceService(selection);
         setWorkspaces((prev) => [...prev, workspace]);
         if (shouldActivate) {
           setActiveWorkspaceId(workspace.id);

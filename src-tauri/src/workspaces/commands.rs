@@ -145,6 +145,7 @@ pub(crate) async fn is_workspace_path_dir(
 #[tauri::command]
 pub(crate) async fn add_workspace(
     path: String,
+    chat_context: Option<bool>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<WorkspaceInfo, String> {
@@ -161,8 +162,15 @@ pub(crate) async fn add_workspace(
         return serde_json::from_value(response).map_err(|err| err.to_string());
     }
 
+    if chat_context == Some(true) {
+        let scratch = app.path().app_local_data_dir().map_err(|error| error.to_string())?.join("chat-files");
+        if std::path::Path::new(&path) == scratch {
+            tokio::fs::create_dir_all(scratch).await.map_err(|error| error.to_string())?;
+        }
+    }
     workspaces_core::add_workspace_core(
         path,
+        chat_context.unwrap_or(false),
         &state.workspaces,
         &state.sessions,
         &state.app_settings,

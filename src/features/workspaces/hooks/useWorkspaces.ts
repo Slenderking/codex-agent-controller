@@ -36,7 +36,7 @@ export type UseWorkspacesResult = {
   activeWorkspace: WorkspaceInfo | null;
   activeWorkspaceId: string | null;
   setActiveWorkspaceId: (workspaceId: string | null) => void;
-  addWorkspaceFromPath: (path: string, options?: { activate?: boolean }) => Promise<WorkspaceInfo | null>;
+  addWorkspaceFromPath: (path: string, options?: { activate?: boolean; chatContext?: boolean }) => Promise<WorkspaceInfo | null>;
   addWorkspaceFromGitUrl: (
     url: string,
     destinationPath: string,

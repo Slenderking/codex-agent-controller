@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use tauri::{Manager, State};
 
 use crate::{remote_backend, state::AppState};
+use crate::shared::codex_core::get_session_clone;
 
 #[tauri::command]
 pub(crate) async fn local_chat_context(
@@ -17,7 +18,6 @@ pub(crate) async fn local_chat_context(
     // Keep chat output separate from application data and Codex credentials.
     let scratch = app.path().app_local_data_dir().map_err(|error| error.to_string())?
         .join("chat-files");
-    tokio::fs::create_dir_all(&scratch).await.map_err(|error| error.to_string())?;
     let desktop = match crate::codex::home::resolve_default_codex_home() {
         Some(home) => tokio::fs::read(home.join(".codex-global-state.json")).await.ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -45,8 +45,68 @@ pub(crate) async fn local_chat_context(
         .collect();
     Ok(json!({
         "scratch": scratch,
+        "temporaryRoot": std::env::temp_dir(),
         "projects": projects,
         "assignments": assignments,
         "projectless": desktop["projectless-thread-ids"].as_array().cloned().unwrap_or_default(),
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn local_chat_history(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    thread_id: String,
+    cursor: Option<String>,
+) -> Result<Value, String> {
+    if remote_backend::is_remote_mode(&*state).await {
+        return Err("Local Codex chats are available in local mode.".into());
+    }
+    #[cfg(desktop)]
+    if cursor.is_none() {
+        if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, true).await {
+            let thread = result?;
+            return Ok(json!({"turns":thread["result"]["thread"]["turns"],"nextCursor":null}));
+        }
+    }
+    let server = get_session_clone(&state.sessions, &workspace_id).await?;
+    crate::shared::codex_core::thread_history_page(&server, &thread_id, cursor).await
+}
+
+#[tauri::command]
+pub(crate) async fn manage_local_chat(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    thread_id: String,
+    action: String,
+) -> Result<(), String> {
+    if remote_backend::is_remote_mode(&*state).await {
+        return Err("Manage local conversations in local mode.".into());
+    }
+    let method = match action.as_str() {
+        "archive" => "thread/archive",
+        "restore" => "thread/unarchive",
+        "delete" => "thread/delete",
+        _ => return Err("Unknown conversation action.".into()),
+    };
+    #[cfg(desktop)]
+    let controller = app.state::<crate::controller::ControllerState>();
+    #[cfg(desktop)]
+    let _guard = controller.gate.lock().await;
+    #[cfg(desktop)]
+    if action != "restore" {
+        crate::controller::check_chat_removal(&app, &thread_id)?;
+    }
+    let server = get_session_clone(&state.sessions, &workspace_id).await?;
+    let thread = server.request_result("thread/read", json!({"threadId":thread_id,"includeTurns":false})).await?;
+    if thread["thread"]["id"].as_str() != Some(thread_id.as_str()) {
+        return Err("Codex did not confirm the requested conversation.".into());
+    }
+    if thread["thread"]["status"]["type"] == "active" {
+        return Err("Wait for the current turn to finish before managing this conversation.".into());
+    }
+    server.request_result(method, json!({"threadId":thread_id})).await?;
+    Ok(())
 }

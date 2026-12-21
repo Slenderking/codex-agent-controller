@@ -30,7 +30,7 @@ pub(crate) mod profiles;
 
 pub(crate) struct ControllerState {
     handle: Result<ControllerHandle, String>,
-    gate: tokio::sync::Mutex<()>,
+    pub(crate) gate: tokio::sync::Mutex<()>,
     catalog_root: Option<PathBuf>,
     integration_registry: tokio::sync::Mutex<()>,
     drafts: tokio::sync::Mutex<HashMap<String, ApprovedDraft>>,
@@ -950,6 +950,35 @@ pub(crate) fn check_thread(app: &AppHandle, thread: &str) -> Result<(), String> 
     Ok(())
 }
 
+pub(crate) fn check_chat_removal(app: &AppHandle, thread: &str) -> Result<(), String> {
+    check_thread(app, thread)?;
+    let path = app.path().app_local_data_dir().map_err(|error| error.to_string())?.join("controller");
+    let linked = |run: &RunRecord| run.thread_id.as_deref() == Some(thread)
+        || run.spec.existing_thread_id.as_deref() == Some(thread);
+    if let Some(state) = app.try_state::<ControllerState>() {
+        let handle = state.handle.as_ref().map_err(Clone::clone)?;
+        if handle.state().as_ref().is_some_and(linked) || handle.queue().items.iter()
+            .any(|job| job.spec.existing_thread_id.as_deref() == Some(thread)) {
+            return Err("This conversation is linked to a saved autonomous run.".into());
+        }
+    }
+    let archived = match std::fs::read_dir(path.join("runs")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in archived {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            let bytes = std::fs::read(entry.path()).map_err(|error| error.to_string())?;
+            if linked(&crate::shared::controller_store::RunStore::decode_run(&bytes)?) {
+                return Err("This conversation is linked to a saved autonomous run.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn open_owned_conversation(
     app: &AppHandle,
     state: &AppState,
@@ -1023,6 +1052,9 @@ pub(crate) async fn controller_start(
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
+    if workspace_id.starts_with("chat-context:") {
+        return Err("Add this folder as a project before starting a persistent objective.".into());
+    }
     let _guard = controller.gate.lock().await;
     let workspace = state
         .workspaces

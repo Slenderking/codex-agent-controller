@@ -159,6 +159,7 @@ export async function pickWorkspacePath(): Promise<string | null> {
 
 export type LocalChatContext = {
   scratch: string;
+  temporaryRoot?: string;
   projects: Array<{ id: string; name: string; roots: string[] }>;
   assignments: Record<string, string>;
   projectless: string[];
@@ -166,6 +167,14 @@ export type LocalChatContext = {
 
 export function getLocalChatContext() {
   return invoke<LocalChatContext>("local_chat_context");
+}
+
+export function getLocalChatHistory(workspaceId: string, threadId: string, cursor: string | null) {
+  return invoke<{ turns: unknown[]; nextCursor: string | null }>("local_chat_history", { workspaceId, threadId, cursor });
+}
+
+export function manageLocalChat(workspaceId: string, threadId: string, action: "archive" | "restore" | "delete") {
+  return invoke<void>("manage_local_chat", { workspaceId, threadId, action });
 }
 
 export async function pickChatFiles(): Promise<string[]> {
@@ -387,8 +396,8 @@ export async function getConfigModel(workspaceId: string): Promise<string | null
   return trimmed.length > 0 ? trimmed : null;
 }
 
-export async function addWorkspace(path: string): Promise<WorkspaceInfo> {
-  return invoke<WorkspaceInfo>("add_workspace", { path });
+export async function addWorkspace(path: string, chatContext?: boolean): Promise<WorkspaceInfo> {
+  return invoke<WorkspaceInfo>("add_workspace", chatContext ? { path, chatContext } : { path });
 }
 
 export async function addWorkspaceFromGitUrl(
@@ -1180,8 +1189,9 @@ export async function listThreads(
   limit?: number | null,
   sortKey?: "created_at" | "updated_at" | null,
   localLibrary?: boolean,
+  archived?: boolean,
 ) {
-  return invoke<any>("list_threads", { workspaceId, cursor, limit, sortKey, localLibrary });
+  return invoke<any>("list_threads", { workspaceId, cursor, limit, sortKey, localLibrary, archived });
 }
 
 export async function listMcpServerStatus(

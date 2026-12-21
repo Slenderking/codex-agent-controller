@@ -245,6 +245,7 @@ pub(crate) async fn list_threads(
     limit: Option<u32>,
     sort_key: Option<String>,
     local_library: Option<bool>,
+    archived: Option<bool>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
@@ -265,12 +266,12 @@ pub(crate) async fn list_threads(
 
     let first_page = cursor.is_none();
     let mut response = if local_library == Some(true) {
-        codex_core::list_local_chats_core(&state.sessions, &workspace_id, cursor, limit, sort_key).await?
+        codex_core::list_local_chats_core(&state.sessions, &workspace_id, cursor, limit, sort_key, archived.unwrap_or(false)).await?
     } else {
         codex_core::list_threads_core(&state.sessions, workspace_id, cursor, limit, sort_key).await?
     };
     #[cfg(desktop)]
-    if first_page {
+    if first_page && archived != Some(true) {
         crate::controller::include_conversation_in_thread_list(&app, &mut response);
     }
     Ok(response)
