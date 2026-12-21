@@ -127,6 +127,7 @@ pub(crate) enum RunCommand {
     Adopt(WorkspaceEntry, RunSpec, Launch, Arc<WorkspaceSession>),
     Pause,
     Stop,
+    ArchiveFinished(String),
     Resume(Launch),
     Steer { run_id: String, turn_id: String, input: Vec<Value> },
     Enqueue(ProjectJob, Launch),
@@ -814,6 +815,15 @@ impl Controller {
                     });
                 })
             }
+            RunCommand::ArchiveFinished(id) => {
+                let run = self.run()?.clone();
+                if run.id != id || !run.terminal() {
+                    return Err("Stop the selected run before archiving it.".into());
+                }
+                self.store.archive(&run)?;
+                self.save_queue(|queue| queue.items.retain(|job| job.id != id))?;
+                self.save(|record| record.archived = true)
+            }
             RunCommand::Quit if self.queue.enabled || self.run.as_ref().is_some_and(|run| {
                 run.intent == RunIntent::Running
             }) => {
@@ -1208,6 +1218,7 @@ impl Controller {
                 .ok_or("Select a repository with a parent directory for the isolated worktree.")?
         };
         let run = RunRecord {
+            archived: false,
             version: 1,
             worktree,
             id: job.id,
@@ -3623,6 +3634,7 @@ mod tests {
             existing_thread_id: Some(thread.into()),
         };
         let run = RunRecord {
+            archived: false,
             version: 1,
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: "fixture".into(),
@@ -4249,7 +4261,12 @@ mod tests {
         assert_eq!(chat["result"]["thread"]["id"], thread);
         assert_eq!(chat["result"]["thread"]["activeTurnId"], "adopted-turn");
         assert_eq!(chat["result"]["thread"]["turns"][0]["items"][0]["content"][0]["text"], "Check the saved work");
+        assert!(controller.apply(RunCommand::ArchiveFinished(before.id.clone())).await.is_err());
         controller.apply(RunCommand::Stop).await.unwrap();
+        controller.apply(RunCommand::ArchiveFinished(before.id.clone())).await.unwrap();
+        assert!(controller.store.load().unwrap().unwrap().archived);
+        assert_eq!(controller.store.load_archived(&before.id).unwrap().unwrap().thread_id.as_deref(), Some(thread));
+        assert!(after.worktree.join("value.txt").is_file());
     }
 
     #[test]
@@ -4448,6 +4465,7 @@ mod tests {
             Err(_) => panic!("the fixture app-server should report its active identity"),
         };
         let run = RunRecord {
+            archived: false,
             version: 1,
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: "fixture".into(),
@@ -4557,6 +4575,7 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
         let run = RunRecord {
+            archived: false,
             version: 1,
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: "fixture".into(),

@@ -55,7 +55,7 @@ struct ApprovedDraft {
 }
 
 fn project_view(record: Option<RunRecord>) -> Value {
-    let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(record.filter(|run| !run.archived)).unwrap_or(Value::Null);
     if let Some(record) = value.as_object_mut() {
         record.remove("owner");
         record.remove("executionOwner");
@@ -1018,7 +1018,7 @@ pub(crate) async fn steer_owned_conversation(
 pub(crate) fn include_conversation_in_thread_list(app: &AppHandle, response: &mut Value) {
     let Some(run) = app.try_state::<ControllerState>()
         .and_then(|state| state.handle.as_ref().ok()?.state())
-        .filter(|run| run.spec.existing_thread_id.is_none())
+        .filter(|run| !run.archived && run.spec.existing_thread_id.is_none())
     else { return };
     let Some(thread) = run.thread_id else { return };
     let Some(data) = response.pointer_mut("/result/data").and_then(Value::as_array_mut) else { return };
@@ -1079,13 +1079,14 @@ pub(crate) async fn controller_start(
 #[tauri::command]
 pub(crate) async fn controller_control(
     action: String,
+    run_id: Option<String>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
     if matches!(action.as_str(), "pause" | "stop") {
         controller.batch_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    let _guard = if action == "resume" {
+    let _guard = if matches!(action.as_str(), "resume" | "archive") {
         Some(controller.gate.lock().await)
     } else {
         None
@@ -1094,6 +1095,7 @@ pub(crate) async fn controller_control(
         "pause" => RunCommand::Pause,
         "stop" => RunCommand::Stop,
         "resume" => RunCommand::Resume(launch(&state).await),
+        "archive" => RunCommand::ArchiveFinished(run_id.ok_or("Select the finished run to archive.")?),
         _ => return Err("Unsupported controller action.".into()),
     };
     controller

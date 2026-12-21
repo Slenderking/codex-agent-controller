@@ -20,6 +20,10 @@ export function controlObjective(action: "pause" | "stop" | "resume") {
   return invoke<void>("controller_control", { action });
 }
 
+export function archiveObjective(runId: string) {
+  return invoke<void>("controller_control", { action: "archive", runId });
+}
+
 export function getControllerEnvironment(workspaceId: string, newObjective = false) {
   return invoke<ControllerEnvironment>("controller_environment", { workspaceId, newObjective });
 }
