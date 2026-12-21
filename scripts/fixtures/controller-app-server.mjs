@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 
 const adopt = process.argv.includes("--adopt-fixture");
+const savedWorktree = process.argv.includes("--saved-worktree-fixture");
 let account = "fixture-account";
 let exhausted = false;
 let membershipFailure = null;
@@ -11,6 +12,7 @@ let user = "fixture-user";
 const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let originalThreadActive = false;
+let denyWorkspaceResume = false;
 let loadedModel = "fixture-model";
 let loadedEffort = "low";
 let goal = adopt ? null : "complete";
@@ -30,7 +32,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       original.status.type = originalThreadActive ? "active" : "idle";
       original.model = loadedModel;
       original.reasoningEffort = loadedEffort;
-      respond(id, { thread: adopt ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
+      respond(id, { thread: adopt || savedWorktree ? original : { id: "fixture-thread", turns: [], status: { type: "idle" } } });
       break;
     case "thread/loaded/list":
       respond(id, { data: [], nextCursor: null });
@@ -45,6 +47,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "thread/resume":
       if (exhausted && account !== "business") throw new Error("Resume attempted in an exhausted workspace");
+      if (savedWorktree) {
+        if (params.threadId !== originalThread || params.cwd !== original.cwd ||
+            params.sandbox !== "workspace-write" || params.approvalPolicy !== "on-request") {
+          throw new Error("Worktree resume changed the thread, checkout or permissions");
+        }
+        if (denyWorkspaceResume) {
+          process.stdout.write(JSON.stringify({ id, error: {
+            code: -32600, message: "This thread was created with a different ChatGPT account or workspace.",
+          } }) + "\n");
+          break;
+        }
+        loadedModel = params.model;
+        loadedEffort = params.config.model_reasoning_effort;
+        respond(id, { thread: original, cwd: original.cwd, model: loadedModel, reasoningEffort: loadedEffort,
+          modelProvider: "openai", approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
+          sandbox: { type: "workspaceWrite", networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: true, excludeSlashTmp: true } });
+        break;
+      }
       if (params.sandbox === "workspace-write" && user === "another-user" && params.threadId === originalThread) {
         respond(id, { thread: original, cwd: original.cwd, model: loadedModel, reasoningEffort: loadedEffort, modelProvider: "openai",
           approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
@@ -77,12 +97,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       ] }] });
       break;
     case "accountSession/switch":
-      if (params.allowBrowserLogin !== false || params.sessionId !== "fixture-login" || params.accountId !== "business") throw new Error("Invalid workspace handoff");
+      if (params.allowBrowserLogin !== false || params.sessionId !== "fixture-login" ||
+          (params.accountId !== "business" && !(savedWorktree && params.accountId === "fixture-account"))) {
+        throw new Error("Invalid workspace handoff");
+      }
       account = params.accountId;
       respond(id, {});
       break;
     case "fixture/exhaust":
       exhausted = true;
+      respond(id, {});
+      break;
+    case "fixture/deny-workspace-resume":
+      denyWorkspaceResume = params.denied;
       respond(id, {});
       break;
     case "fixture/membership-failure":
@@ -119,7 +146,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       break;
     case "thread/start":
-      if (adopt) throw new Error("Adoption attempted to create a conversation");
+      if (adopt || savedWorktree) throw new Error("Resumption attempted to create a conversation");
       respond(id, { thread: { id: "fixture-recovery" }, modelProvider: "openai", approvalPolicy: params.approvalPolicy, sandbox: { type: "readOnly" } });
       break;
     case "mcpServerStatus/list":
@@ -193,7 +220,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       goal = params.status;
       if (params.objective !== undefined) goalObjective = params.objective;
       respond(id, { goal: { status: goal, objective: goalObjective } });
-      if (adopt && goal === "active") {
+      if ((adopt || savedWorktree) && goal === "active") {
         process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: originalThread, turn: { id: "adopted-turn" } } }) + "\n");
       } else if (goal === "active") goal = "complete";
       break;
