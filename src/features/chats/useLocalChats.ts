@@ -71,7 +71,7 @@ export function useLocalChats({ open, workspaces, addWorkspace, connectWorkspace
       setContext(local);
       const anchor = workspacesRef.current.find((entry) => entry.connected);
       // A fresh install can list existing Codex threads before any project is added.
-      const workspace = await ensureWorkspace(anchor?.path || local.scratch, anchor?.id);
+      const workspace = await ensureWorkspace(anchor?.path || local.historyRoot || local.scratch, anchor?.id);
       let next = page;
       const seen = new Set<string | null>();
       do {
@@ -157,9 +157,9 @@ export function useLocalChats({ open, workspaces, addWorkspace, connectWorkspace
     const sourceWorkspace = workspacesRef.current.find((entry) => entry.id === chat.controllerWorkspaceId);
     const hasFolder = Boolean(sourceWorkspace || (chat.cwd && await isWorkspacePathDir(chat.cwd)));
     const viewOnly = archived || !hasFolder;
-    const workspace = await ensureWorkspace(
-      sourceWorkspace?.path || (hasFolder && !archived ? chat.cwd : local.scratch), sourceWorkspace?.id,
-    );
+    const anchor = viewOnly ? workspacesRef.current.find((entry) => entry.connected) : sourceWorkspace;
+    const workspace = await ensureWorkspace(anchor?.path ||
+      (viewOnly ? local.historyRoot || local.scratch : chat.cwd), anchor?.id);
     const selected = { id: chat.id, workspaceId: workspace.id, title: chat.title, viewOnly, items: [], cursor: null };
     const request = generation.current;
     setHistory(selected);
@@ -190,7 +190,7 @@ export function useLocalChats({ open, workspaces, addWorkspace, connectWorkspace
     )) return;
     const local = context ?? await getLocalChatContext();
     const connected = workspacesRef.current.find((entry) => entry.connected);
-    const workspace = await ensureWorkspace(connected?.path || local.scratch, connected?.id);
+    const workspace = await ensureWorkspace(connected?.path || local.historyRoot || local.scratch, connected?.id);
     await manageLocalChat(workspace.id, chat.id, action);
     setChats((previous) => previous.filter((entry) => entry.id !== chat.id));
     setHistory((previous) => previous?.id === chat.id

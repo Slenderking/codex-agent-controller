@@ -16,8 +16,8 @@ pub(crate) async fn local_chat_context(
     }
 
     // Keep chat output separate from application data and Codex credentials.
-    let scratch = app.path().app_local_data_dir().map_err(|error| error.to_string())?
-        .join("chat-files");
+    let data_dir = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
+    let scratch = data_dir.join("chat-files");
     let desktop = match crate::codex::home::resolve_default_codex_home() {
         Some(home) => tokio::fs::read(home.join(".codex-global-state.json")).await.ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -45,6 +45,7 @@ pub(crate) async fn local_chat_context(
         .collect();
     Ok(json!({
         "scratch": scratch,
+        "historyRoot": data_dir,
         "temporaryRoot": std::env::temp_dir(),
         "projects": projects,
         "assignments": assignments,

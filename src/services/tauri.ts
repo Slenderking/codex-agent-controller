@@ -159,6 +159,7 @@ export async function pickWorkspacePath(): Promise<string | null> {
 
 export type LocalChatContext = {
   scratch: string;
+  historyRoot?: string;
   temporaryRoot?: string;
   projects: Array<{ id: string; name: string; roots: string[] }>;
   assignments: Record<string, string>;
