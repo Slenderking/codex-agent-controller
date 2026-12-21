@@ -400,10 +400,46 @@ pub(crate) async fn list_local_chats_core(
         Ok((response.pointer("/result/thread/id").and_then(Value::as_str) == Some(id)).then_some(row))
     }).buffered(8).collect().await;
     *rows = results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+    if cursor.is_none() && !archived {
+        if let Some(projects) = local_projects(&session).await? {
+            listing["result"]["projects"] = json!(projects);
+        }
+    }
     if local_chat_identity(&session).await? != identity {
         return Err("The active Codex context changed while loading chats. Refresh the chat list.".into());
     }
     Ok(listing)
+}
+
+async fn local_projects(session: &WorkspaceSession) -> Result<Option<Vec<Value>>, String> {
+    let mut projects = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen = HashSet::new();
+    loop {
+        let response = session.send_request("project/list", json!({"limit":100,"cursor":cursor})).await?;
+        if response.pointer("/error/code").and_then(Value::as_i64) == Some(-32601) {
+            return Ok(None);
+        }
+        let Some(rows) = response.pointer("/result/data").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        projects.extend(rows.iter().filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let name = row["name"].as_str()?;
+            let roots: Vec<_> = row["roots"].as_array()?.iter()
+                .filter_map(|root| root["path"].as_str())
+                .filter(|root| Path::new(root).is_absolute())
+                .collect();
+            (!roots.is_empty()).then(|| json!({"id":id,"name":name,"roots":roots}))
+        }));
+        let Some(next) = response.pointer("/result/nextCursor").and_then(Value::as_str) else {
+            return Ok(Some(projects));
+        };
+        if !seen.insert(next.to_owned()) {
+            return Err("Codex repeated a project list page.".into());
+        }
+        cursor = Some(next.to_owned());
+    }
 }
 
 async fn local_chat_identity(session: &WorkspaceSession) -> Result<Value, String> {

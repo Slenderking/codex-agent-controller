@@ -79,6 +79,7 @@ export function useLocalChats({ open, workspaces, addWorkspace, connectWorkspace
         const response = await listThreads(workspace.id, next, 100, "updated_at", true, archived);
         if (request !== generation.current) return;
         const data = readChatPage(response as Record<string, unknown>);
+        if (data.projects) setContext({ ...local, projects: data.projects, nativeProjects: true });
         const firstPage = next === null;
         setChats((previous) => {
           const byId = new Map((firstPage ? [] : previous).map((chat) => [chat.id, chat]));

@@ -164,7 +164,7 @@ pub(crate) async fn add_workspace(
 
     if chat_context == Some(true) {
         let scratch = app.path().app_local_data_dir().map_err(|error| error.to_string())?.join("chat-files");
-        if std::path::Path::new(&path) == scratch {
+        if std::path::Path::new(&path) == scratch.as_path() {
             tokio::fs::create_dir_all(scratch).await.map_err(|error| error.to_string())?;
         }
     }

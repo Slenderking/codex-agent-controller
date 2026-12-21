@@ -4,7 +4,7 @@ import { getThreadListNextCursor, isWithinWorkspaceRoot } from "@threads/utils/t
 import { normalizeRootPath } from "@threads/utils/threadNormalize";
 import { shouldHideSubagentThreadFromSidebar } from "@threads/utils/threadRpc";
 
-export type LocalChat = { id: string; title: string; cwd: string; controllerWorkspaceId?: string };
+export type LocalChat = { id: string; title: string; cwd: string; controllerWorkspaceId?: string; projectId?: string };
 
 export function isProjectWorkspace(workspace: WorkspaceInfo, context?: LocalChatContext | null) {
   if (workspace.id.startsWith("chat-context:")) return false;
@@ -14,7 +14,9 @@ export function isProjectWorkspace(workspace: WorkspaceInfo, context?: LocalChat
   if (!context) return true;
   if (path === normalizeRootPath(context.scratch)) return false;
   const temp = context.temporaryRoot && normalizeRootPath(context.temporaryRoot);
-  return !temp || !isWithinWorkspaceRoot(path, temp);
+  if (!temp || !isWithinWorkspaceRoot(path, temp)) return true;
+  const nativeFolder = path.slice(temp.length + 1).split("/")[0];
+  return !/^(?:pr31-live-|live-worktree-switch-)[a-f0-9-]{36}$/i.test(nativeFolder);
 }
 
 export function readChatPage(response: Record<string, unknown>) {
@@ -32,9 +34,11 @@ export function readChatPage(response: Record<string, unknown>) {
         || (typeof thread.preview === "string" && thread.preview.trim()) || "Untitled chat",
       cwd: typeof thread.cwd === "string" ? thread.cwd : "",
       controllerWorkspaceId: typeof thread.controllerWorkspaceId === "string" ? thread.controllerWorkspaceId : undefined,
+      projectId: typeof thread.projectId === "string" ? thread.projectId : undefined,
     });
   }
-  return { chats, cursor: getThreadListNextCursor(result) };
+  const projects = Array.isArray(result.projects) ? result.projects as LocalChatContext["projects"] : undefined;
+  return { chats, cursor: getThreadListNextCursor(result), ...(projects ? { projects } : {}) };
 }
 
 export function groupChats(context: LocalChatContext, workspaces: WorkspaceInfo[], chats: LocalChat[]) {
@@ -43,7 +47,7 @@ export function groupChats(context: LocalChatContext, workspaces: WorkspaceInfo[
   const sections = new Map(context.projects.map((project) => [
     project.id, { ...project, chats: [] as LocalChat[] },
   ]));
-  for (const workspace of rootProjects) {
+  for (const workspace of context.nativeProjects ? [] : rootProjects) {
     if (!context.projects.some((project) => project.roots.some((root) =>
       normalizeRootPath(root) === normalizeRootPath(workspace.path)))) {
       sections.set(workspace.id, { id: workspace.id, name: workspace.name, roots: [workspace.path], chats: [] });
@@ -61,12 +65,12 @@ export function groupChats(context: LocalChatContext, workspaces: WorkspaceInfo[
     const parent = workspaces.find((workspace) => workspace.id === workingCopy?.parentId);
     const path = normalizeRootPath(override?.path || parent?.path || chat.cwd);
     const match = projectless.has(chat.id) || path === scratch ? undefined
-      : sections.get(context.assignments[chat.id]) ??
+      : sections.get(chat.projectId ?? context.assignments[chat.id]) ??
         roots.find((root) => path && isWithinWorkspaceRoot(path, root.path))?.project;
     if (match) match.chats.push(chat);
     else unassigned.push(chat);
   }
-  return { projects: [...sections.values()].filter((project) => project.chats.length ||
+  return { projects: [...sections.values()].filter((project) => project.chats.length || context.nativeProjects ||
     rootProjects.some((workspace) => project.roots.some((root) =>
       normalizeRootPath(root) === normalizeRootPath(workspace.path)))), unassigned };
 }
