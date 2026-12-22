@@ -133,10 +133,13 @@ async fn handoff(
         return Err("The active Codex account changed while checking workspace access.".into());
     }
     tried.insert((origin.login.clone(), origin.workspace.clone()));
-    let mut blocked = "No eligible workspace in this Codex home had confirmed usage capacity.".to_owned();
+    let mut blocked = "No other enabled workspace was available in this chat's Codex home. To continue through separately signed-in profiles, use a persistent objective on this conversation.".to_owned();
     let mut switched = false;
     for session in list["sessions"].as_array().into_iter().flatten() {
-        let (Some(login), Some(user)) = (session["sessionId"].as_str(), session["userId"].as_str()) else { continue; };
+        let Some(login) = session["sessionId"].as_str() else { continue; };
+        let Some(user) = session["userId"].as_str().or_else(|| {
+            (login == origin.login).then_some(origin.user.as_str())
+        }) else { continue; };
         if login != origin.login && list["supportsChatgptAccountSwitching"] != true {
             continue;
         }
