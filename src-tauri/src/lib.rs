@@ -304,6 +304,7 @@ pub fn run() {
             is_mobile_runtime,
             #[cfg(desktop)]
             controller::controller_state,
+            controller::controller_saved_runs,
             #[cfg(desktop)]
             controller::controller_start,
             #[cfg(desktop)]

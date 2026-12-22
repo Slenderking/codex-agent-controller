@@ -129,6 +129,7 @@ pub(crate) enum RunCommand {
     Stop,
     ArchiveFinished(String),
     Resume(Launch),
+    ResumeSaved(String, WorkspaceEntry, Launch),
     Steer { run_id: String, turn_id: String, input: Vec<Value> },
     Enqueue(ProjectJob, Launch),
     ApproveQueue(Vec<String>, String, Arc<WorkspaceSession>, Launch, bool),
@@ -140,6 +141,7 @@ pub(crate) enum RunCommand {
 
 #[derive(Clone)]
 pub(crate) struct ControllerHandle {
+    root: PathBuf,
     commands: mpsc::Sender<(RunCommand, oneshot::Sender<Result<(), String>>)>,
     view: watch::Receiver<Option<RunRecord>>,
     queue: watch::Receiver<ProjectQueue>,
@@ -171,7 +173,7 @@ impl UsageSession {
 
 impl ControllerHandle {
     pub(crate) fn spawn(root: PathBuf, launch: Launch, shared_session: SharedSessionProvider, thread_events: ThreadEvents) -> Result<Self, String> {
-        let store = RunStore::open(root)?;
+        let store = RunStore::open(root.clone())?;
         let mut run = store.load()?;
         // A different authorized account may have become available while offline.
         if let Some(record) = run.as_mut().filter(|r| r.thread_id.is_some()) {
@@ -203,6 +205,7 @@ impl ControllerHandle {
         };
         tauri::async_runtime::spawn(controller.serve(inbox, notices));
         Ok(Self {
+            root,
             commands,
             view,
             queue: queue_view,
@@ -215,9 +218,23 @@ impl ControllerHandle {
     }
 
     pub(crate) fn conversation_run(&self, workspace_id: &str, thread_id: &str) -> Option<RunRecord> {
-        self.view.borrow().as_ref()
-            .filter(|run| run.workspace_id == workspace_id && run.thread_id.as_deref() == Some(thread_id))
-            .cloned()
+        if let Some(run) = self.state().filter(|run| !run.archived
+            && run.workspace_id == workspace_id && run.thread_id.as_deref() == Some(thread_id))
+        {
+            return Some(run);
+        }
+        self.project_runs(Some(workspace_id)).into_iter()
+            .find(|run| run.thread_id.as_deref() == Some(thread_id))
+    }
+
+    pub(crate) fn project_runs(&self, workspace_id: Option<&str>) -> Vec<RunRecord> {
+        let active = self.state();
+        let matches = |run: &RunRecord| !run.archived
+            && workspace_id.is_none_or(|id| run.workspace_id == id);
+        let saved = RunStore::read_archived_runs(&self.root).into_iter().filter(|run| {
+            matches(run) && active.as_ref().is_none_or(|active| active.id != run.id)
+        }).collect::<Vec<_>>();
+        active.into_iter().filter(matches).chain(saved).collect()
     }
 
     pub(crate) async fn conversation(&self, run: RunRecord, launch: Launch, include_turns: bool) -> Result<Value, String> {
@@ -237,9 +254,9 @@ impl ControllerHandle {
         } else {
             read_disconnected_conversation(&run, launch, include_turns).await?
         };
-        let latest = self.view.borrow();
-        let latest = latest.as_ref().filter(|latest| {
-            latest.id == run.id && latest.thread_id == run.thread_id
+        let latest = run.thread_id.as_deref().and_then(|thread| self.conversation_run(&run.workspace_id, thread))
+            .filter(|latest| {
+            latest.id == run.id && latest.worktree == run.worktree
                 && latest.execution_owner() == run.execution_owner()
         }).ok_or("The controller changed conversations while opening the thread. Try again.")?;
         let mut response = response;
@@ -816,10 +833,11 @@ impl Controller {
                 })
             }
             RunCommand::ArchiveFinished(id) => {
-                let run = self.run()?.clone();
+                let mut run = self.run()?.clone();
                 if run.id != id || !run.terminal() {
                     return Err("Stop the selected run before archiving it.".into());
                 }
+                run.archived = true;
                 self.store.archive(&run)?;
                 self.save_queue(|queue| queue.items.retain(|job| job.id != id))?;
                 self.save(|record| record.archived = true)
@@ -892,7 +910,43 @@ impl Controller {
                     run.detail = "Checking workspace, permissions and usage.".into();
                 })
             }
+            RunCommand::ResumeSaved(id, entry, launch) => self.resume_saved(&id, entry, launch).await,
         }
+    }
+
+    async fn resume_saved(&mut self, id: &str, entry: WorkspaceEntry, launch: Launch) -> Result<(), String> {
+        if self.recovery.is_some() || self.run.as_ref().is_some_and(|run| {
+            run.intent == RunIntent::Running && !run.terminal()
+        }) {
+            return Err("Pause the active objective before resuming a saved run.".into());
+        }
+        let mut run = self.saved_run(id)?.ok_or("That saved objective could not be found.")?;
+        if run.archived || run.workspace_id != entry.id || run.phase == RunPhase::Completed
+            || run.thread_id.is_none() || run.pending.is_some()
+        {
+            return Err("This saved objective cannot be resumed from the selected project.".into());
+        }
+        let root = Path::new(&entry.path).canonicalize().map_err(|_| "The project folder is unavailable.")?;
+        if root != run.repo {
+            return Err("The selected project folder differs from the saved objective.".into());
+        }
+        controller_repo::validate(&run)?;
+        if let Some(job) = self.queue.items.iter().find(|job| job.id == id) {
+            check_resume(job, &run, job.context.as_deref())?;
+            if job.context != run.owner {
+                return Err("Review the saved objective's workspace approval in the project queue.".into());
+            }
+        }
+        if let Some(previous) = self.run.as_ref().filter(|previous| previous.id != id) {
+            self.store.archive(previous)?;
+        }
+        let owner = run.owner.clone();
+        resume_saved_run(&mut run, owner, now());
+        self.store.save(&run)?;
+        self.launch = launch;
+        self.run = Some(run.clone());
+        self.publish.send_replace(Some(run));
+        self.reconcile_queue()
     }
 
     async fn steer(&self, run_id: &str, turn_id: &str, input: Vec<Value>) -> Result<(), String> {
@@ -3939,7 +3993,7 @@ mod tests {
         let stopped = controller.run().unwrap().clone();
         controller.apply(RunCommand::ArchiveFinished(stopped.id.clone())).await.unwrap();
         controller.run = None;
-        controller.apply(RunCommand::Adopt(entry, spec, launch, server.clone())).await.unwrap();
+        controller.apply(RunCommand::Adopt(entry.clone(), spec, launch.clone(), server.clone())).await.unwrap();
         let restored = controller.store.load().unwrap().unwrap();
         assert_eq!(restored.id, stopped.id);
         assert_eq!(restored.thread_id, stopped.thread_id);
@@ -3949,6 +4003,36 @@ mod tests {
         assert_eq!(restored.spec, stopped.spec);
         assert_eq!(restored.phase, RunPhase::Reconnecting);
         assert_eq!(controller.queue.items[0].id, stopped.id);
+
+        controller.save(|run| {
+            run.phase = RunPhase::Blocked;
+            run.intent = RunIntent::Paused;
+        }).unwrap();
+        let blocked = controller.run().unwrap().clone();
+        controller.store.archive(&blocked).unwrap();
+        controller.run = None;
+        controller.publish.send_replace(None);
+        let (commands, _) = mpsc::channel(1);
+        let handle = ControllerHandle {
+            root: root.join("state"),
+            commands,
+            view: controller.publish.subscribe(),
+            queue: controller.publish_queue.subscribe(),
+            usage_session: controller.publish_usage_session.subscribe(),
+        };
+        assert!(handle.project_runs(Some("unrelated-project")).is_empty());
+        assert_eq!(handle.conversation_run(&entry.id, original_id).unwrap().id, blocked.id);
+        let mut wrong_project = entry.clone();
+        wrong_project.id = "unrelated-project".into();
+        assert!(controller.apply(RunCommand::ResumeSaved(blocked.id.clone(), wrong_project, launch.clone())).await.is_err());
+        controller.apply(RunCommand::ResumeSaved(blocked.id.clone(), entry, launch)).await.unwrap();
+        let reopened = controller.run().unwrap();
+        assert_eq!(reopened.id, blocked.id);
+        assert_eq!(reopened.spec, blocked.spec);
+        assert_eq!(reopened.thread_id, blocked.thread_id);
+        assert_eq!(reopened.execution_owner, blocked.execution_owner);
+        assert_eq!(reopened.tokens_used, blocked.tokens_used);
+        assert_eq!(handle.project_runs(None).len(), 1);
         server.close_owned().await;
         drop(controller);
         drop(tree);
@@ -4279,6 +4363,7 @@ mod tests {
         assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
         let (commands, _) = mpsc::channel(1);
         let handle = ControllerHandle {
+            root: root.join("state"),
             commands,
             view: controller.publish.subscribe(),
             queue: controller.publish_queue.subscribe(),

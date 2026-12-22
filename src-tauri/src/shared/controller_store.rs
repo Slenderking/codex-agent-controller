@@ -553,6 +553,25 @@ impl RunStore {
         Ok(Some(run))
     }
 
+    pub(crate) fn read_archived_runs(root: &Path) -> Vec<RunRecord> {
+        let Ok(entries) = fs::read_dir(root.join("runs")) else { return Vec::new() };
+        let mut runs = entries.filter_map(Result::ok).filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                return None;
+            }
+            let run = Self::decode_run(&fs::read(&path).ok()?).ok()?;
+            if path.file_stem().and_then(|id| id.to_str()) != Some(run.id.as_str()) {
+                return None;
+            }
+            Some((entry.metadata().and_then(|metadata| metadata.modified()).ok(), run))
+        }).collect::<Vec<_>>();
+        runs.sort_by(|(left_time, left), (right_time, right)| {
+            right_time.cmp(left_time).then_with(|| left.id.cmp(&right.id))
+        });
+        runs.into_iter().map(|(_, run)| run).collect()
+    }
+
     pub(crate) fn stopped_adoption(
         &self, workspace_id: &str, repo: &Path, spec: &RunSpec,
     ) -> Result<Option<RunRecord>, String> {
