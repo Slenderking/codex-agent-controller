@@ -3019,9 +3019,58 @@ fn native_resume_result(response: Value) -> Result<Value, AttachError> {
         if message.contains("different ChatGPT account or workspace") {
             return Err(AttachError::ScopeChanged);
         }
-        return Err(AttachError::Retry(format!("Native conversation resume failed (RPC code {}).", error["code"])));
+        let code = error["code"].as_i64().unwrap_or_default();
+        let error_type = error.pointer("/data/type").and_then(Value::as_str);
+        let reason = error.pointer("/data/reason").and_then(Value::as_str);
+        let detail = rpc_error_detail(message);
+
+        // A provider mismatch is specific to the current account/workspace. Let
+        // the saved-conversation scheduler try other already-authorized contexts
+        // instead of retrying the same rejected request forever.
+        if matches!(error_type, Some("modelProviderMismatch" | "modelProviderNotConfigured")) {
+            let explanation = if detail.is_empty() {
+                "Codex requires the conversation's saved model provider.".into()
+            } else {
+                detail
+            };
+            return Err(AttachError::ModelUnavailable(format!(
+                "Codex could not resume the original conversation in this workspace (RPC code {code}, {}): {explanation} The existing scheduler checks other authorized workspaces before reporting a block; the conversation and project checkpoint are preserved.",
+                error_type.unwrap_or("unknown provider error")
+            )));
+        }
+        if reason == Some("serverShuttingDown") {
+            return Err(AttachError::Retry(format!(
+                "Codex is shutting down and rejected the resume request. Reconnecting to the original conversation.{}",
+                if detail.is_empty() { String::new() } else { format!(" {detail}") }
+            )));
+        }
+        if code == -32600 {
+            // JSON-RPC invalid-request responses can depend on the active
+            // workspace's provider configuration. Give the existing saved-run
+            // failover one pass over authorized contexts, then block with the
+            // original diagnostic instead of scheduling an endless retry.
+            return Err(AttachError::ModelUnavailable(format!(
+                "Codex rejected the original conversation resume request (RPC code -32600){}{}. The saved conversation, objective and project files are preserved. The scheduler checks other authorized workspaces before reporting this error.",
+                error_type.map_or_else(String::new, |kind| format!(", {kind}")),
+                if detail.is_empty() { String::new() } else { format!(": {detail}") }
+            )));
+        }
+        return Err(AttachError::Retry(format!(
+            "Native conversation resume failed (RPC code {code}){}.{}",
+            error_type.map_or_else(String::new, |kind| format!(", {kind}")),
+            if detail.is_empty() { String::new() } else { format!(" {detail}") }
+        )));
     }
     response.get("result").cloned().ok_or_else(|| AttachError::Retry("Codex returned no native conversation.".into()))
+}
+
+fn rpc_error_detail(message: &str) -> String {
+    let detail: String = message
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .take(400)
+        .collect();
+    detail.trim().to_owned()
 }
 
 pub(crate) fn usage_allowed(usage: &Value) -> bool {
