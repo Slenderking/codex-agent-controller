@@ -2294,8 +2294,7 @@ impl Controller {
         let same_goal = existing["objective"].as_str() == Some(objective.as_str());
         if run.replaces_goal.is_some() {
             validate_follow_up_goal(run, existing, same_goal, switched)?;
-        }
-        if !existing.is_null() && !same_goal && existing["status"] != "complete" {
+        } else if !existing.is_null() && !same_goal && existing["status"] != "complete" {
             return Err(AttachError::Blocked("This conversation has a different unfinished native goal. Review it before assigning another objective.".into()));
         }
         if switched || is_worktree {
@@ -2436,13 +2435,15 @@ impl Controller {
             if !same && resumed.pointer("/thread/status/type").and_then(Value::as_str) == Some("active") {
                 return Err(AttachError::WriterBusy);
             }
-        } else if (switched || is_worktree) && !same {
-            return Err(AttachError::ScopeChanged);
+        } else if !same {
+            if switched || is_worktree {
+                return Err(AttachError::ScopeChanged);
+            }
+            if !goal.is_null() && goal["status"] != "complete" {
+                return Err(AttachError::Blocked("The conversation's native goal changed during adoption.".into()));
+            }
         }
         check_project_context(launch, &scope, &run.repo)?;
-        if !same && !goal.is_null() && goal["status"] != "complete" {
-            return Err(AttachError::Blocked("The conversation's native goal changed during adoption.".into()));
-        }
         self.publish_usage_session.send_replace(Some(UsageSession {
             run_id: run.id.clone(),
             server: server.clone(),
@@ -4054,11 +4055,12 @@ mod tests {
         third.disconnect().await;
 
         rpc(&server, "thread/goal/set", json!({
-            "threadId": original_id, "status": "complete", "objective": follow_up.goal()
+            "threadId": original_id, "status": "paused", "objective": follow_up.goal()
         })).await.unwrap();
         third.save(|run| {
-            run.phase = RunPhase::Completed;
-            run.intent = RunIntent::Stopped;
+            run.phase = RunPhase::Blocked;
+            run.intent = RunIntent::Paused;
+            run.detail = "Verification could not finish. Fixture command unavailable.".into();
             run.execution_owner = Some("previously-authorized-workspace".into());
         }).unwrap();
         follow_up.objective = "Continue under an eligible workspace".into();
