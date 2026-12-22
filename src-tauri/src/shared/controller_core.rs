@@ -4096,6 +4096,9 @@ mod tests {
             id: first.workspace_id.clone(), name: "Fixture".into(), path: project.to_string_lossy().into(),
             kind: WorkspaceKind::Main, parent_id: None, settings: Default::default(), worktree: None,
         };
+        // The fixture owns the server independently of the controller.
+        // Keep it alive while follow_up disconnects the controller's session.
+        third.server.take();
         third.follow_up(entry, &first.id, next_spec.clone(), launch.clone()).await.unwrap();
         let next = third.run().unwrap().clone();
         assert!(validate_follow_up_goal(&next, &json!({"status":"blocked","objective":blocked_goal}), false, false).is_ok());
