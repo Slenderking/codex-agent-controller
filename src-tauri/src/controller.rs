@@ -1056,12 +1056,19 @@ pub(crate) async fn controller_saved_runs(workspace_id: String, controller: Stat
 }
 
 #[tauri::command]
+pub(crate) async fn controller_read_objective_zip(path: String) -> Result<Option<RunSpec>, String> {
+    tokio::task::spawn_blocking(move || crate::shared::objective_zip::read(std::path::Path::new(&path)))
+        .await.map_err(|_| "Reading the objective ZIP was interrupted.")?
+}
+
+#[tauri::command]
 pub(crate) async fn controller_start(
     workspace_id: String,
     mut spec: RunSpec,
     expected_access_mode: Option<String>,
     attachment_sources: Option<Vec<String>>,
     use_project_folder: Option<bool>,
+    allow_completed_follow_up: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
@@ -1090,6 +1097,16 @@ pub(crate) async fn controller_start(
         let launch = launch(&state).await;
         if expected_access_mode.is_some_and(|mode| mode != launch.access_mode) {
             return Err("The conversation's access level differs from the controller setting. Review Settings → Codex before starting.".into());
+        }
+        if allow_completed_follow_up == Some(true) {
+            if let Some(thread) = spec.existing_thread_id.as_deref() {
+                if let Some(run) = handle.conversation_run(&workspace_id, thread) {
+                    return handle.command(RunCommand::FollowUp(workspace, run.id, spec, launch)).await;
+                }
+                if handle.project_runs(None).iter().any(|run| run.thread_id.as_deref() == Some(thread)) {
+                    return Err("Open this conversation from its original controller project before starting a follow-up.".into());
+                }
+            }
         }
         if use_project_folder == Some(true) && spec.existing_thread_id.is_none() {
             crate::workspaces::connect_workspace(workspace_id.clone(), app.state::<AppState>(), app.clone()).await?;

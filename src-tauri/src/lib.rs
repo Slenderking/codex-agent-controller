@@ -307,6 +307,7 @@ pub fn run() {
             controller::controller_saved_runs,
             #[cfg(desktop)]
             controller::controller_start,
+            controller::controller_read_objective_zip,
             #[cfg(desktop)]
             controller::controller_control,
             #[cfg(desktop)]

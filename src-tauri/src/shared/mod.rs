@@ -16,6 +16,7 @@ pub(crate) mod workspaces_core;
 pub(crate) mod worktree_core;
 #[cfg(desktop)]
 pub(crate) mod controller_store;
+pub(crate) mod objective_zip;
 #[cfg(desktop)]
 pub(crate) mod controller_repo;
 #[cfg(desktop)]

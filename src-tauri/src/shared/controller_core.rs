@@ -125,6 +125,7 @@ type ThreadEvents = Arc<dyn Fn(AppServerEvent) + Send + Sync>;
 pub(crate) enum RunCommand {
     Start(WorkspaceEntry, RunSpec, Launch),
     Adopt(WorkspaceEntry, RunSpec, Launch, Arc<WorkspaceSession>),
+    FollowUp(WorkspaceEntry, String, RunSpec, Launch),
     Pause,
     Stop,
     ArchiveFinished(String),
@@ -739,6 +740,9 @@ impl Controller {
             RunCommand::Adopt(entry, spec, launch, server) => {
                 self.adopt(entry, spec, launch, &server).await
             }
+            RunCommand::FollowUp(entry, id, spec, launch) => {
+                self.follow_up(entry, &id, spec, launch).await
+            }
             RunCommand::Steer { run_id, turn_id, input } => {
                 self.steer(&run_id, &turn_id, input).await
             }
@@ -1058,6 +1062,58 @@ impl Controller {
         self.reconcile_queue()
     }
 
+    async fn follow_up(&mut self, entry: WorkspaceEntry, id: &str, mut spec: RunSpec, launch: Launch) -> Result<(), String> {
+        if launch.access_mode == "read-only" {
+            return Err("The controller is set to read only in Settings → Codex.".into());
+        }
+        if self.recovery.is_some() || self.run.as_ref().is_some_and(|run| {
+            !run.terminal() && run.phase != RunPhase::Blocked
+        }) {
+            return Err("Finish or stop the active objective before starting a follow-up.".into());
+        }
+        let mut run = self.saved_run(id)?.ok_or("The completed objective could not be found.")?;
+        if run.archived || run.workspace_id != entry.id || run.thread_id != spec.existing_thread_id
+            || run.thread_id.is_none() || run.execution_owner().is_none()
+            || run.phase != RunPhase::Completed || run.pending.is_some()
+        {
+            return Err("A follow-up requires the verified objective in its original project and conversation.".into());
+        }
+        assert_cwd(&run.repo, &json!(entry.path))?;
+        controller_repo::validate(&run)?;
+        // Keep the original run's checkout semantics, including an isolated worktree.
+        spec.existing_thread_id = run.spec.existing_thread_id.clone();
+        spec.validate()?;
+        let previous_goal = saved_goal_objective(&run);
+        if previous_goal == spec.goal() {
+            return Err("The follow-up must have a different native objective.".into());
+        }
+        if let Some(active) = &self.run {
+            if active.id != run.id { self.store.archive(active)?; }
+        }
+        self.disconnect().await;
+        let owner = run.owner.clone();
+        resume_saved_run(&mut run, owner, now());
+        run.spec = spec;
+        run.replaces_goal = Some(super::controller_store::GoalReplacement {
+            objective: previous_goal,
+            clearing: false,
+        });
+        run.model = None;
+        run.reasoning_effort = None;
+        run.rejected_models.clear();
+        run.tokens_used = 0;
+        run.tokens_before_thread = 0;
+        run.repairs = 0;
+        run.evidence = None;
+        run.usage_workspaces_checked = false;
+        run.detail = "Preparing the follow-up in the original conversation and checkout.".into();
+        self.store.save(&run)?;
+        self.run = Some(run.clone());
+        self.publish.send_replace(Some(run));
+        self.launch = launch;
+        self.reconcile_queue()
+    }
+
     fn saved_run(&self, id: &str) -> Result<Option<RunRecord>, String> {
         match self.run.as_ref().filter(|run| run.id == id) {
             Some(run) => Ok(Some(run.clone())),
@@ -1334,6 +1390,7 @@ impl Controller {
             usage_workspaces_checked: false,
             auth_profile: job.auth_profile,
             context_history: Vec::new(),
+            replaces_goal: None,
         };
         self.store.save(&run)?;
         self.run = Some(run.clone());
@@ -1361,6 +1418,21 @@ impl Controller {
                 RunPhase::Stopped => JobState::Cancelled,
                 _ => JobState::Running,
             };
+            // Recover the queue if shutdown happened between the checkpoint and queue writes.
+            if run.replaces_goal.is_some() && self.queue.items.iter().any(|job| job.id == run.id && job.spec != run.spec) {
+                let id = run.id.clone();
+                let spec = run.spec.clone();
+                let detail = run.detail.clone();
+                self.save_queue(|queue| {
+                    if let Some(job) = queue.items.iter_mut().find(|job| job.id == id) {
+                        job.spec = spec;
+                        job.retry_at = None;
+                        job.state = state;
+                        job.detail = detail;
+                    }
+                })?;
+                return Ok(());
+            }
             if self.queue.items.iter().any(|job| {
                 job.id == run.id
                     && job.state != state
@@ -1700,7 +1772,7 @@ impl Controller {
             .await
             .map_err(AttachError::Retry)?;
         self.server = Some(server.clone());
-        if run.thread_id.is_some() && (run.phase == RunPhase::WaitingForUsage || run.execution_owner.is_some()) {
+        if run.thread_id.is_some() && (run.phase == RunPhase::WaitingForUsage || run.execution_owner.is_some() || run.replaces_goal.is_some()) {
             return self.attach_saved_conversation(&run, &launch, &server).await;
         }
         let scope = launch.identity(&server, &home).await?;
@@ -1983,8 +2055,13 @@ impl Controller {
             let info = adopted_thread_request(server, "thread/read", json!({"threadId":thread,"includeTurns":false})).await?;
             validate_adopted_thread(&run.worktree, thread, &info).map_err(AttachError::Blocked)?;
             let saved = adopted_thread_request(server, "thread/goal/get", json!({"threadId":thread})).await?;
-            if saved["goal"]["objective"].as_str() == Some(saved_goal_objective(run).as_str())
-                && matches!(saved["goal"]["status"].as_str(), Some("paused" | "blocked" | "usageLimited"))
+            let goal = &saved["goal"];
+            let resumable = goal["objective"].as_str() == Some(saved_goal_objective(run).as_str())
+                && matches!(goal["status"].as_str(), Some("paused" | "blocked" | "usageLimited"));
+            let needs_original_writer = run.replaces_goal.as_ref().is_some_and(|replacement|
+                goal["status"] == "complete" && goal["objective"].as_str() == Some(replacement.objective.as_str())
+                    || replacement.clearing && goal.is_null());
+            if resumable || needs_original_writer
             {
                 let source = info["thread"]["path"].as_str().ok_or(AttachError::ScopeChanged)?;
                 let config = rpc(&server, "config/read", json!({
@@ -2213,11 +2290,14 @@ impl Controller {
         let objective = saved_goal_objective(run);
         let existing = &earlier["goal"];
         let same_goal = existing["objective"].as_str() == Some(objective.as_str());
+        if run.replaces_goal.is_some() {
+            validate_follow_up_goal(run, existing, same_goal, switched)?;
+        }
         if !existing.is_null() && !same_goal && existing["status"] != "complete" {
             return Err(AttachError::Blocked("This conversation has a different unfinished native goal. Review it before assigning another objective.".into()));
         }
         if switched || is_worktree {
-            if !same_goal {
+            if !same_goal && run.replaces_goal.is_none() {
                 return Err(AttachError::ScopeChanged);
             }
             match existing["status"].as_str() {
@@ -2227,6 +2307,7 @@ impl Controller {
                 Some("active") if !switched => {}
                 Some("active") => return Err(AttachError::WriterBusy),
                 Some("budgetLimited") => return Err(AttachError::Blocked("The native goal reached this project's token budget.".into())),
+                None if run.replaces_goal.as_ref().is_some_and(|replacement| replacement.clearing) => {},
                 _ => return Err(AttachError::ScopeChanged),
             }
         }
@@ -2348,7 +2429,12 @@ impl Controller {
             .await.map_err(saved_thread_error)?;
         let goal = &current["goal"];
         let same = goal["objective"].as_str() == Some(objective.as_str());
-        if (switched || is_worktree) && !same {
+        if run.replaces_goal.is_some() {
+            validate_follow_up_goal(run, goal, same, switched)?;
+            if !same && resumed.pointer("/thread/status/type").and_then(Value::as_str) == Some("active") {
+                return Err(AttachError::WriterBusy);
+            }
+        } else if (switched || is_worktree) && !same {
             return Err(AttachError::ScopeChanged);
         }
         check_project_context(launch, &scope, &run.repo)?;
@@ -2374,9 +2460,28 @@ impl Controller {
             record.usage_workspaces_checked = false;
             record.detail = "Resumed the original Codex conversation. Activating its persistent goal.".into();
         }).map_err(AttachError::Blocked)?;
-        self.goal_attached = true;
+        if run.replaces_goal.is_none() { self.goal_attached = true; }
         if !same {
             let budget = (run.spec.token_budget != 0).then_some(run.spec.token_budget);
+            if run.replaces_goal.is_some() && !goal.is_null() {
+                self.save(|record| {
+                    if let Some(replacement) = record.replaces_goal.as_mut() { replacement.clearing = true; }
+                }).map_err(AttachError::Blocked)?;
+                let cleared = rpc(&server, "thread/goal/clear", json!({
+                    "threadId":thread, "origin":"user"
+                })).await.map_err(saved_thread_error)?;
+                if cleared["cleared"] != true {
+                    return Err(AttachError::Retry("Codex did not confirm removal of the completed native goal.".into()));
+                }
+                if launch.identity(server, home).await?.owner != scope.owner {
+                    return Err(AttachError::ScopeChanged);
+                }
+                let after = rpc(&server, "thread/goal/get", json!({"threadId":thread}))
+                    .await.map_err(saved_thread_error)?;
+                if !after["goal"].is_null() {
+                    return Err(AttachError::Blocked("Another native goal appeared during the follow-up. The conversation was kept.".into()));
+                }
+            }
             let result = rpc(&server, "thread/goal/set", json!({
                 "threadId":thread, "origin":"user", "objective":objective,
                 "status":"active", "tokenBudget":budget
@@ -2387,6 +2492,7 @@ impl Controller {
         } else if matches!(goal["status"].as_str(), Some("paused" | "blocked" | "usageLimited")) {
             goal_status(&server, thread, "active", "user").await.map_err(AttachError::Retry)?;
         }
+        self.goal_attached = true;
         let usage_record = context_use(
             run,
             &scope,
@@ -2396,6 +2502,7 @@ impl Controller {
             switched,
         );
         self.save(|record| {
+            record.replaces_goal = None;
             record.record_context_use(usage_record);
             record.detail = "Codex is pursuing the persistent objective in the original conversation.".into();
         })
@@ -2858,6 +2965,24 @@ fn repair_goal(run: &RunRecord, exit: i64) -> String {
 fn saved_goal_objective(run: &RunRecord) -> String {
     run.evidence.as_ref().filter(|evidence| evidence.exit_code != 0)
         .map_or_else(|| run.spec.goal(), |evidence| repair_goal(run, evidence.exit_code))
+}
+
+fn validate_follow_up_goal(run: &RunRecord, goal: &Value, same_goal: bool, switched: bool) -> Result<(), AttachError> {
+    if same_goal {
+        // Codex already accepted the follow-up before the last checkpoint write.
+        return Ok(());
+    }
+    if switched {
+        return Err(AttachError::ScopeChanged);
+    }
+    let Some(replacement) = &run.replaces_goal else { return Err(AttachError::ScopeChanged) };
+    if replacement.clearing && goal.is_null() {
+        return Ok(());
+    }
+    if goal["status"] != "complete" || goal["objective"].as_str() != Some(replacement.objective.as_str()) {
+        return Err(AttachError::Blocked("The previous native goal changed or is no longer complete. The conversation was kept.".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_adopted_thread(repo: &Path, id: &str, response: &Value) -> Result<(), String> {
@@ -3751,6 +3876,7 @@ mod tests {
             usage_workspaces_checked: false,
             auth_profile: None,
             context_history: Vec::new(),
+            replaces_goal: None,
         };
         let job = ProjectJob {
             id: run.id.clone(),
@@ -3861,10 +3987,10 @@ mod tests {
             model_settings: None,
             existing_thread_id: None,
         };
-        controller.apply(RunCommand::Adopt(entry, spec.clone(), launch, server.clone())).await.unwrap();
+        controller.apply(RunCommand::Adopt(entry.clone(), spec.clone(), launch.clone(), server.clone())).await.unwrap();
         let first = controller.run().unwrap().clone();
         drop(controller);
-        let store = RunStore::open(state_root).unwrap();
+        let store = RunStore::open(state_root.clone()).unwrap();
         let restored = store.load().unwrap().unwrap();
         assert_eq!(restored.id, first.id);
         assert_eq!(restored.spec.objective, spec.objective);
@@ -3874,8 +4000,55 @@ mod tests {
         assert_eq!(restored.worktree, restored.repo);
         assert!(!root.join(".codex-agent-worktrees").exists());
         assert_eq!(std::fs::read_to_string(project.join("uncommitted.txt")).unwrap(), "keep this edit");
-        server.close_owned().await;
         drop(store);
+
+        let (mut second, _) = fixture_controller(state_root.clone());
+        let original_id = first.thread_id.clone().unwrap();
+        let old_goal = first.spec.goal();
+        rpc(&server, "thread/goal/set", json!({
+            "threadId": original_id, "status": "complete", "objective": old_goal
+        })).await.unwrap();
+        second.save(|run| {
+            run.phase = RunPhase::Completed;
+            run.intent = RunIntent::Stopped;
+            run.tokens_used = 80_000;
+        }).unwrap();
+        second.reconcile_queue().unwrap();
+        let mut follow_up = spec;
+        follow_up.existing_thread_id = Some(original_id.clone());
+        follow_up.objective = "Finish a new milestone".into();
+        follow_up.criteria = "The new verification passes".into();
+        follow_up.token_budget = 1_000_000_000_000;
+        second.apply(RunCommand::FollowUp(entry, first.id.clone(), follow_up.clone(), launch)).await.unwrap();
+        let pending = second.run().unwrap();
+        assert_eq!(pending.id, first.id);
+        assert_eq!(pending.worktree, first.worktree);
+        assert_eq!(pending.tokens_used, 0);
+        assert_eq!(second.queue.items[0].spec, follow_up);
+        assert!(validate_follow_up_goal(pending, &json!({"status":"active","objective":old_goal}), false, false).is_err());
+        assert!(validate_follow_up_goal(pending, &json!({"status":"complete","objective":old_goal}), false, true).is_err());
+
+        // Simulate shutdown after the native clear, before installing the new goal.
+        second.save(|run| run.replaces_goal.as_mut().unwrap().clearing = true).unwrap();
+        rpc(&server, "thread/goal/clear", json!({"threadId":original_id,"origin":"user"})).await.unwrap();
+        drop(second);
+        let (mut third, _) = fixture_controller(state_root);
+        let shared = server.clone();
+        third.shared_session = Some(Arc::new(move |_| {
+            let session = shared.clone();
+            Box::pin(async move { Ok(session) })
+        }));
+        third.attach().await.map_err(AttachError::message).unwrap();
+        let resumed = third.run().unwrap();
+        assert!(resumed.replaces_goal.is_none());
+        assert_eq!(resumed.thread_id, Some(original_id.clone()));
+        assert_eq!(resumed.phase, RunPhase::Running);
+        assert_eq!(resumed.spec, follow_up);
+        let actual = rpc(&server, "thread/goal/get", json!({"threadId":original_id})).await.unwrap();
+        assert_eq!(actual["goal"]["objective"], follow_up.goal());
+        third.disconnect().await;
+        server.close_owned().await;
+        drop(third);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4696,6 +4869,7 @@ mod tests {
             usage_workspaces_checked: false,
             auth_profile: None,
             context_history: Vec::new(),
+            replaces_goal: None,
         };
         controller.store.save(&run).unwrap();
         controller.run = Some(run.clone());
@@ -4807,6 +4981,7 @@ mod tests {
             usage_workspaces_checked: false,
             auth_profile: None,
             context_history: Vec::new(),
+            replaces_goal: None,
         };
         controller.store.save(&run).unwrap();
         controller.run = Some(run.clone());
