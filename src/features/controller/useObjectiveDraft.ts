@@ -12,7 +12,7 @@ type Fields = {
   modelFallback: string;
 };
 
-type Draft = Fields & { files: string[] };
+type Draft = Fields & { files: string[]; isolated?: boolean };
 type Drafts = { adopt: boolean; new?: Draft; existing?: Draft };
 
 function readDrafts(key: string, adopt: boolean): Drafts {

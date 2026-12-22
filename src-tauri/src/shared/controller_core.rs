@@ -977,15 +977,17 @@ impl Controller {
     }
 
     async fn adopt(&mut self, entry: WorkspaceEntry, spec: RunSpec, launch: Launch, server: &WorkspaceSession) -> Result<(), String> {
-        spec.validate()?;
-        let thread = spec.existing_thread_id.as_deref().ok_or("Select an existing Codex conversation.")?;
+        let mut spec = spec;
+        if launch.access_mode == "read-only" {
+            return Err("The controller is set to read only in Settings → Codex.".into());
+        }
         if self.recovery.is_some() || self.run.as_ref().is_some_and(|run| {
             run.intent == RunIntent::Running && !run.terminal()
         }) {
             return Err("Pause the active objective before adopting another conversation.".into());
         }
         if self.queue.items.len() >= 200 || self.queue.items.iter().any(|job| {
-            job.spec.existing_thread_id.as_deref() == Some(thread)
+            spec.existing_thread_id.is_some() && job.spec.existing_thread_id == spec.existing_thread_id
         }) {
             return Err("This conversation is already in the queue, or the queue is full. Resume its saved objective.".into());
         }
@@ -994,6 +996,23 @@ impl Controller {
             .await.map_err(|_| "Repository inspection stopped.")??;
         let scope = queue_identity(server, &launch).await?;
         check_project_context(&launch, &scope, &repo).map_err(|error| error.message())?;
+        if spec.existing_thread_id.is_none() {
+            // A new objective in the selected folder uses the same durable
+            // native conversation path as an explicitly adopted chat.
+            let mut validated = spec.clone();
+            validated.existing_thread_id = Some(uuid::Uuid::nil().to_string());
+            validated.validate()?;
+            let cwd = crate::utils::normalize_windows_namespace_path(&repo.to_string_lossy());
+            let response = timeout(RPC_TIMEOUT, server.send_request_for_workspace(
+                &entry.id, "thread/start", json!({"cwd": cwd}),
+            )).await.map_err(|_| "Codex did not respond when opening the project conversation.")??;
+            let result = native_resume_result(response).map_err(AttachError::message)?;
+            let thread = result["thread"]["id"].as_str().ok_or("Codex did not return a project conversation ID.")?;
+            validate_adopted_thread(&repo, thread, &result)?;
+            spec.existing_thread_id = Some(thread.to_owned());
+        }
+        spec.validate()?;
+        let thread = spec.existing_thread_id.as_deref().ok_or("Select an existing Codex conversation.")?;
         let info = rpc(server, "thread/read", json!({"threadId": thread, "includeTurns": false})).await?;
         validate_adopted_thread(&repo, thread, &info)?;
         if queue_owner(server, &launch).await? != scope.owner {
@@ -3803,6 +3822,61 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn starts_a_new_goal_in_the_selected_repository_and_reloads_its_checkpoint() {
+        let root = std::env::temp_dir().join(format!("controller-project-folder-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        {
+            let git = git2::Repository::init(&project).unwrap();
+            let tree = git.find_tree(git.index().unwrap().write_tree().unwrap()).unwrap();
+            let user = git2::Signature::now("Fixture", "test@example.invalid").unwrap();
+            git.commit(Some("HEAD"), &user, &user, "Initialize fixture", &tree, &[]).unwrap();
+        }
+        std::fs::write(project.join("uncommitted.txt"), "keep this edit").unwrap();
+        let entry = WorkspaceEntry {
+            id: "original-workspace".into(),
+            name: "Fixture".into(),
+            path: project.to_string_lossy().into_owned(),
+            kind: WorkspaceKind::Main,
+            parent_id: None,
+            settings: Default::default(),
+            worktree: None,
+        };
+        let state_root = root.join("state");
+        let (mut controller, _) = fixture_controller(state_root.clone());
+        let launch = controller.launch.clone();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/fixtures/controller-app-server.mjs");
+        let args = shell_words::join([script.to_string_lossy().into_owned(), "--adopt-fixture".into(), "--start-in-project".into()]);
+        let server = spawn_workspace_session(entry.clone(), Some("node".into()), Some(args), None,
+            "fixture".into(), ControllerEvents(controller.events.clone(), 0)).await.unwrap();
+        let spec = RunSpec {
+            objective: "Finish the fixture".into(),
+            criteria: "Verify the existing project".into(),
+            verification_command: vec!["check-fixture".into()],
+            token_budget: 50000,
+            attachment_folder: None,
+            model_settings: None,
+            existing_thread_id: None,
+        };
+        controller.apply(RunCommand::Adopt(entry, spec.clone(), launch, server.clone())).await.unwrap();
+        let first = controller.run().unwrap().clone();
+        drop(controller);
+        let store = RunStore::open(state_root).unwrap();
+        let restored = store.load().unwrap().unwrap();
+        assert_eq!(restored.id, first.id);
+        assert_eq!(restored.spec.objective, spec.objective);
+        assert_eq!(restored.spec.existing_thread_id, restored.thread_id);
+        assert!(restored.thread_id.is_some());
+        assert_eq!(restored.worktree, project.canonicalize().unwrap());
+        assert_eq!(restored.worktree, restored.repo);
+        assert!(!root.join(".codex-agent-worktrees").exists());
+        assert_eq!(std::fs::read_to_string(project.join("uncommitted.txt")).unwrap(), "keep this edit");
+        server.close_owned().await;
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

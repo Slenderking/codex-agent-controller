@@ -28,6 +28,7 @@ import {
   shouldHideSubagentThreadFromSidebar,
 } from "@threads/utils/threadRpc";
 import { saveThreadActivity } from "@threads/utils/threadStorage";
+import { pushErrorToast } from "@services/toasts";
 import {
   buildResumeHydrationPlan,
   buildWorkspacePathLookup,
@@ -323,12 +324,16 @@ export function useThreadActions({
         throw new Error("Codex did not resume the requested conversation.");
       } catch (error) {
         delete loadedThreadsRef.current[threadId];
+        const message = error instanceof Error ? error.message : String(error);
+        if (message === "The saved conversation belongs to a different Codex account or workspace.") {
+          pushErrorToast({ title: "Couldn't open the saved conversation", message });
+        }
         onDebug?.({
           id: `${Date.now()}-client-thread-resume-error`,
           timestamp: Date.now(),
           source: "error",
           label: "thread/resume error",
-          payload: error instanceof Error ? error.message : String(error),
+          payload: message,
         });
         return null;
       } finally {
