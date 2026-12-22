@@ -10,13 +10,15 @@ import {
   getControllerRun,
   getSavedObjectives,
   pickChatFiles,
+  readObjectiveZip,
   resumeSavedObjective,
   startObjective,
   switchControllerWorkspace,
 } from "@services/tauri";
 import type { AccessMode, WorkspaceInfo } from "@/types";
 import { SelectedFiles } from "@/features/composer/components/SelectedFiles";
-import type { ControllerEnvironment, ControllerRun, ObjectiveModelOption, ObjectiveModelSettings, RunPhase } from "./types";
+import type { ControllerEnvironment, ControllerRun, ObjectiveModelOption, ObjectiveModelSettings, RunPhase, RunSpec } from "./types";
+import { ObjectiveZipReview } from "./ObjectiveZipReview";
 import { useObjectiveDraft } from "./useObjectiveDraft";
 import "./controller.css";
 
@@ -112,6 +114,7 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
   const [savedError, setSavedError] = useState("");
   const [expanded, setExpanded] = useState(Boolean(conversation));
   const [error, setError] = useState("");
+  const [followUp, setFollowUp] = useState<{ path: string; spec: RunSpec; checkout: string } | null>(null);
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
   const workspaceId = useRef(workspace.id);
   const environmentRequest = useRef(0);
@@ -174,6 +177,22 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
     } finally {
       setBusy(false);
     }
+  };
+  const followUpButton = (item: ControllerRun) => {
+    const thread = item.threadId;
+    if (!thread || (item.phase !== "completed" &&
+        !(item.phase === "blocked" && item.detail.startsWith("Verification could not finish.")))) return null;
+    return <button type="button" className="ghost" disabled={busy || live} onClick={() => void execute(async () => {
+      const selected = await pickChatFiles();
+      if (!selected.length) return;
+      if (selected.length !== 1 || !/\.zip$/i.test(selected[0])) throw new Error("Choose one objective ZIP.");
+      const spec = await readObjectiveZip(selected[0]);
+      if (!spec) throw new Error("The ZIP has no objective setup.");
+      setFollowUp({ path: selected[0], checkout: item.worktree, spec: {
+        ...spec, existingThreadId: thread, tokenBudget: spec.tokenBudget || item.spec.tokenBudget,
+        modelSettings: spec.modelSettings ?? item.spec.modelSettings,
+      } });
+    })}>Follow up from ZIP</button>;
   };
   const refreshEnvironment = useCallback(async () => {
     const id = workspace.id;
@@ -246,6 +265,12 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
         {run && <span className="controller-phase">{phaseLabels[run.phase]}</span>}
       </summary>
       <div className="controller-panel-body">
+        {followUp && <ObjectiveZipReview spec={followUp.spec} checkout={followUp.checkout}
+          accessMode={conversation?.accessMode} busy={busy || live}
+          onCancel={() => setFollowUp(null)} onStart={() => void execute(async () => {
+            await startObjective(workspace.id, followUp.spec, conversation?.accessMode, [followUp.path], false, true);
+            setFollowUp(null);
+          })} />}
         {otherRun && (
           <div role="status">
             Another project has an unfinished objective. Open that project to manage it.
@@ -266,6 +291,7 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
               {item.threadId && item.phase !== "completed" && <button type="button" className="ghost"
                 disabled={!ready || busy || live || Boolean(item.pending)}
                 onClick={() => void execute(() => resumeSavedObjective(workspace.id, item.id))}>Resume saved objective</button>}
+              {followUpButton(item)}
             </div>
           </section>
         ))}
@@ -293,6 +319,7 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
               : `Verification exit code ${run.evidence.exitCode} on ${run.evidence.head.slice(0, 8)}`}</div>}
             {terminal && <button type="button" className="ghost" disabled={busy}
               onClick={() => void execute(() => archiveObjective(run.id))}>Archive run</button>}
+            {followUpButton(run)}
             {!terminal && (
               <div className="controller-actions">
                 {live

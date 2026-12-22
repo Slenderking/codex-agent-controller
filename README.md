@@ -24,6 +24,21 @@ Open a saved chat to see its messages. **Load older messages** fetches earlier n
 
 In an existing chat from a Git checkout, choose **Add objective** or send a directive such as `/goal Fix the failing import tests`. Review the objective, enter criteria and a verification command, and authorize the same native thread. Use a project folder before starting a conversation that you plan to hand to the scheduler. The controller checks that the original conversation belongs to the selected checkout.
 
+To start an objective from a ZIP, attach it in **Chats** with a project folder selected. Send the ZIP by itself, send `/goal` with it, or choose **Start from ZIP**. Review the imported settings and exact verification arguments, then select **Authorize and start**. In the chat of a verified objective, this applies the follow-up to the same conversation and checkout. Codex must still be able to open the original conversation under its authorized workspace.
+
+A ZIP can contain an `objective.json` at its root:
+
+```json
+{
+  "objective": "Finish the import migration.",
+  "acceptanceCriteria": "The migration preserves existing records and its regression tests pass.",
+  "verificationCommand": ["npm.cmd", "test"],
+  "tokenBudget": 50000
+}
+```
+
+In JSON, `modelSettings` can set `model`, `reasoningEffort`, and `fallback` (`eligibleAlternative` or `requireSelection`). Markdown setup files can use **Objective**, **Acceptance criteria**, **Verification command**, and **Token budget** headings. Put the command in a JSON array or put each argument on its own line after the executable. Optional headings are **Preferred model**, **Reasoning effort**, and **Model fallback**. Give a ZIP containing several setup files one root `objective.json` to choose which to import. To send a ZIP for discussion, attach it to a regular message.
+
 When Codex reports a usage limit during a normal chat, the controller can check enabled, permitted workspaces and saved sessions exposed by that Codex home. It verifies live usage and native thread access before continuing. If Codex denies access to that thread, requires sign-in or cannot confirm a matching model, the reason is shown in the original conversation. Separately stored profiles continue to use the autonomous scheduler's existing recovery path.
 
 ## Run a coding objective

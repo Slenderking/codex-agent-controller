@@ -80,7 +80,9 @@ import {
 import { useAppShellOrchestration } from "@app/orchestration/useLayoutOrchestration";
 import { normalizeCodexArgsInput } from "@/utils/codexArgsInput";
 import { subscribeTrayOpenThread } from "@services/events";
-import { pickChatFiles, stageChatAttachments } from "@services/tauri";
+import { getControllerRun, getSavedObjectives, pickChatFiles, readObjectiveZip, stageChatAttachments, startObjective } from "@services/tauri";
+import type { RunSpec } from "@/features/controller/types";
+import { ObjectiveZipReview } from "@/features/controller/ObjectiveZipReview";
 import { withLocalAttachments } from "@/features/composer/utils/localAttachments";
 import { ChatLibrary } from "@/features/chats/ChatLibrary";
 import { objectiveRequest } from "@/features/chats/chatCatalog";
@@ -1393,6 +1395,75 @@ export default function MainApp() {
   };
   const currentChatScope = useRef(chatScopeKey);
   currentChatScope.current = chatScopeKey;
+  const [objectiveZip, setObjectiveZip] = useState<{ scope: string; path: string; spec: RunSpec; checkout: string } | null>(null);
+  const zipReview = objectiveZip?.scope === chatScopeKey ? objectiveZip : null;
+  const [zipBusy, setZipBusy] = useState(false);
+  const zipPath = composerFiles.length === 1 && /\.zip$/i.test(composerFiles[0]) ? composerFiles[0] : null;
+  const reviewZip = async (path: string, required: boolean) => {
+    if (zipBusy) return true;
+    setChatActionError("");
+    setZipBusy(true);
+    try {
+      const spec = await readObjectiveZip(path);
+      if (currentChatScope.current !== chatScopeKey) return true;
+      if (!spec && !required) return false;
+      if (!spec) throw new Error("Place objective.json or objective.md at the root of the ZIP.");
+      if (!activeWorkspace || projectlessChat || isChatScratch) throw new Error("Choose a project folder before starting an objective from a ZIP.");
+      const saved = activeThreadId && !activeWorkspace.id.startsWith("chat-context:")
+        ? (await getSavedObjectives(activeWorkspace.id)).find((run) => run.threadId === activeThreadId)
+        : undefined;
+      if (currentChatScope.current !== chatScopeKey) return true;
+      setObjectiveZip({ scope: chatScopeKey, path, checkout: saved?.worktree ?? activeWorkspace.path,
+        spec: { ...spec, tokenBudget: spec.tokenBudget || (saved ? saved.spec.tokenBudget : 50_000),
+          modelSettings: spec.modelSettings ?? saved?.spec.modelSettings } });
+      return true;
+    } catch (failure) {
+      if (currentChatScope.current === chatScopeKey) setChatActionError(String(failure));
+      return true;
+    } finally {
+      setZipBusy(false);
+    }
+  };
+  const startZip = async () => {
+    if (!activeWorkspace || !zipReview || zipBusy || chatHistory?.viewOnly || projectlessChat || isChatScratch) return;
+    if (accessMode !== appSettings.defaultAccessMode) {
+      setChatActionError("Match this chat's access level to the default under Settings → Codex before starting.");
+      return;
+    }
+    if (activeThreadId && threadStatusById[activeThreadId]?.isProcessing) {
+      setChatActionError("The current turn is still running. Start the objective when it ends.");
+      return;
+    }
+    setChatActionError("");
+    setZipBusy(true);
+    try {
+      const existing = localChats.projectWorkspaces.find((workspace) =>
+        normalizeRootPath(workspace.path) === normalizeRootPath(activeWorkspace.path));
+      const project = existing ?? await addWorkspaceFromPath(activeWorkspace.path, { activate: false });
+      if (!project) throw new Error("The project folder could not be registered for persistent execution.");
+      if (currentChatScope.current !== chatScopeKey) return;
+      const spec = { ...zipReview.spec, ...(activeThreadId ? { existingThreadId: activeThreadId } : {}) };
+      await startObjective(project.id, spec, accessMode, [zipReview.path], !activeThreadId, true);
+      setComposerFiles((files) => files.filter((file) => file !== zipReview.path));
+      setObjectiveZip(null);
+      if (currentChatScope.current === chatScopeKey) {
+        if (activeThreadId) {
+          if (project.id !== activeWorkspace.id) handleOpenThreadLinkFromExternal(project.id, activeThreadId);
+          setChatObjective({ workspaceId: project.id, threadId: activeThreadId, text: "" });
+        } else {
+          const run = await getControllerRun();
+          if (currentChatScope.current === chatScopeKey && run?.workspaceId === project.id && run.threadId) {
+            handleOpenThreadLinkFromExternal(project.id, run.threadId);
+            setChatObjective({ workspaceId: project.id, threadId: run.threadId, text: "" });
+          }
+        }
+      }
+    } catch (failure) {
+      if (currentChatScope.current === chatScopeKey) setChatActionError(String(failure));
+    } finally {
+      setZipBusy(false);
+    }
+  };
   const draftChatObjective = async (text = "") => {
     setChatActionError("");
     if (!activeWorkspace || projectlessChat) {
@@ -1425,6 +1496,11 @@ export default function MainApp() {
     }
   };
   const sendFromComposer: typeof handleComposerSendWithDraftStart = async (text, images, mentions, intent) => {
+    if (showChats && zipPath && !images.length && !mentions?.length) {
+      const directive = objectiveRequest(text);
+      const explicit = directive !== null && /^(?:import|from (?:the )?(?:attached )?zip)?$/i.test(directive);
+      if ((explicit || !text.trim()) && await reviewZip(zipPath, explicit)) return;
+    }
     const request = showChats && !images.length && !composerFiles.length && !mentions?.length ? objectiveRequest(text) : null;
     if (request !== null) return draftChatObjective(request);
     if (!composerFiles.length) return handleComposerSendWithDraftStart(text, images, mentions, intent);
@@ -1975,8 +2051,17 @@ export default function MainApp() {
             if (showChatObjective) setChatObjective(null);
             else void draftChatObjective();
           }}>{showChatObjective ? "Hide objective" : "Add objective"}</button>
+        {zipPath && <button type="button" className="ghost" disabled={zipBusy}
+          onClick={() => void reviewZip(zipPath, true)}>Start from ZIP</button>}
       </div>}
       {chatActionError && <p className="chat-library-error" role="alert">{chatActionError}</p>}
+      {!chatHistory?.viewOnly && activeWorkspace && zipReview && (
+        <div className="controller-panel controller-chat-objective">
+          <ObjectiveZipReview spec={zipReview.spec} checkout={zipReview.checkout}
+            accessMode={accessMode} busy={zipBusy} onStart={() => void startZip()}
+            onCancel={() => setObjectiveZip(null)} />
+        </div>
+      )}
       {chatHistory?.error && !layoutSurfaces.primary.messagesProps.items.length &&
         <p className="chat-library-error" role="alert">{chatHistory.error}</p>}
       {chatHistory?.cursor && <button className="ghost controller-chat-history-more" type="button"

@@ -238,6 +238,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/goal/get":
       respond(id, { goal: goal == null ? null : { status: goal, tokensUsed: 130, objective: goalObjective } });
       break;
+    case "thread/goal/clear":
+      if (params.threadId !== originalThread || params.origin !== "user" || goal !== "complete") {
+        throw new Error("Follow-up attempted to clear the wrong or unfinished goal");
+      }
+      goal = null;
+      goalObjective = null;
+      respond(id, { cleared: true });
+      break;
     case "thread/goal/set":
       goal = params.status;
       if (params.objective !== undefined) goalObjective = params.objective;

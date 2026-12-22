@@ -20,8 +20,12 @@ export function resumeSavedObjective(workspaceId: string, runId: string) {
   return invoke<void>("controller_control", { action: "resumeSaved", workspaceId, runId });
 }
 
-export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode, attachmentSources?: string[], useProjectFolder?: boolean) {
-  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode, attachmentSources, useProjectFolder });
+export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode, attachmentSources?: string[], useProjectFolder?: boolean, allowCompletedFollowUp?: boolean) {
+  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode, attachmentSources, useProjectFolder, allowCompletedFollowUp });
+}
+
+export function readObjectiveZip(path: string) {
+  return invoke<RunSpec | null>("controller_read_objective_zip", { path });
 }
 
 export function controlObjective(action: "pause" | "stop" | "resume") {

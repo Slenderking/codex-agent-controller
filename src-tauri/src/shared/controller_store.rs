@@ -398,6 +398,23 @@ pub(crate) struct AccountExecutionHistoryEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct GoalReplacement {
+    pub objective: String,
+    #[serde(default)]
+    pub paused_at_verification: bool,
+    // Recorded before clearing so a restart can distinguish an interrupted
+    // replacement from a goal that disappeared before authorization.
+    pub clearing: bool,
+}
+
+impl GoalReplacement {
+    pub(crate) fn matches_previous(&self, goal: &serde_json::Value) -> bool {
+        (goal["status"] == "complete" || (self.paused_at_verification && goal["status"] == "paused"))
+            && goal["objective"].as_str() == Some(self.objective.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunRecord {
     pub version: u8,
@@ -446,6 +463,9 @@ pub(crate) struct RunRecord {
     pub auth_profile: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_history: Vec<RunContextUse>,
+    /// Old native goal we may replace after verifying it is still complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_goal: Option<GoalReplacement>,
 }
 
 impl RunRecord {
@@ -904,6 +924,7 @@ mod tests {
                 model: Some("gpt-6.3-astra".into()),
                 switched: true,
             }],
+            replaces_goal: None,
         };
         store.save(&run).unwrap();
         store.archive(&run).unwrap();
