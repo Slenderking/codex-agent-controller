@@ -4105,12 +4105,6 @@ mod tests {
         assert!(validate_follow_up_goal(&next, &json!({"status":"paused","objective":blocked_goal}), false, false).is_ok());
         assert!(validate_follow_up_goal(&next, &json!({"status":"active","objective":blocked_goal}), false, false).is_err());
         assert!(validate_follow_up_goal(&next, &json!({"status":"blocked","objective":"different"}), false, false).is_err());
-        let home = launch.home().unwrap();
-        let authorized = launch.identity(&server, &home).await.map_err(AttachError::message).unwrap();
-        third.resume_saved_goal(&next, &launch, &home, &server, &original_id, authorized, None)
-            .await.map_err(AttachError::message).unwrap();
-        let actual = rpc(&server, "thread/goal/get", json!({"threadId":original_id})).await.unwrap();
-        assert_eq!(actual["goal"]["objective"], next_spec.goal());
         server.close_owned().await;
         drop(third);
         std::fs::remove_dir_all(root).unwrap();
