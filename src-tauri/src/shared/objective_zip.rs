@@ -39,7 +39,8 @@ pub(crate) fn read(path: &Path) -> Result<Option<RunSpec>, String> {
                 && entry.is_file() && entry.enclosed_name().is_some() && entry.size() <= MAX_MANIFEST_BYTES
                 && markdown_entries.len() < 21
             {
-                markdown_entries.push(index);
+                let depth = name.bytes().filter(|byte| matches!(byte, b'/' | b'\\')).count();
+                markdown_entries.push((depth, index));
             }
             continue;
         }
@@ -55,7 +56,10 @@ pub(crate) fn read(path: &Path) -> Result<Option<RunSpec>, String> {
         manifest = Some(if markdown { parse_markdown(content)? } else { parse_json(content)? });
     }
     if manifest.is_none() && markdown_entries.len() <= 20 {
-        for index in markdown_entries {
+        markdown_entries.sort_unstable();
+        let mut selected_depth = None;
+        for (depth, index) in markdown_entries {
+            if selected_depth.is_some_and(|selected| depth > selected) { break; }
             let Ok(entry) = archive.by_index(index) else { continue };
             let Ok(content) = read_entry(entry) else { continue };
             let Some(sections) = manifest_sections(&content)? else { continue };
@@ -63,6 +67,7 @@ pub(crate) fn read(path: &Path) -> Result<Option<RunSpec>, String> {
                 return Err("Several Markdown files define an objective. Add one objective.json at the root to choose it.".into());
             }
             manifest = Some(parse_sections(sections)?);
+            selected_depth = Some(depth);
         }
     }
     let Some(manifest) = manifest else { return Ok(None) };
@@ -75,7 +80,11 @@ pub(crate) fn read(path: &Path) -> Result<Option<RunSpec>, String> {
         attachment_folder: None,
         existing_thread_id: None,
     };
-    spec.validate()?;
+    // The chat supplies a saved budget or the new-objective default when the
+    // Markdown omits it. Validate the rest without assuming a thread ID.
+    let mut validated = spec.clone();
+    if validated.token_budget == 0 { validated.token_budget = 50_000; }
+    validated.validate()?;
     Ok(Some(spec))
 }
 
@@ -90,7 +99,11 @@ fn read_entry(entry: impl Read) -> Result<String, String> {
 }
 
 fn parse_json(content: &str) -> Result<Manifest, String> {
-    serde_json::from_str(content).map_err(|error| format!("Invalid objective manifest. {error}"))
+    let manifest: Manifest = serde_json::from_str(content).map_err(|error| format!("Invalid objective manifest. {error}"))?;
+    if manifest.token_budget == 0 {
+        return Err("Choose a positive token budget in the JSON manifest.".into());
+    }
+    Ok(manifest)
 }
 
 fn parse_markdown(content: &str) -> Result<Manifest, String> {
@@ -135,8 +148,10 @@ fn manifest_sections(content: &str) -> Result<Option<[String; 7]>, String> {
             continue;
         }
         if !fenced && trimmed.starts_with('#') {
-            let heading = trimmed.trim_start_matches('#').trim().trim_end_matches(':');
-            current = SECTIONS.iter().position(|name| heading.eq_ignore_ascii_case(name));
+            let heading = trimmed.trim_start_matches('#').trim().trim_end_matches(':').to_ascii_lowercase();
+            let heading = heading.strip_prefix("paste into ").unwrap_or(&heading);
+            let heading = heading.strip_suffix(" (one argument per line)").unwrap_or(heading);
+            current = SECTIONS.iter().position(|name| heading == *name);
             if let Some(index) = current {
                 duplicate |= seen[index];
                 seen[index] = true;
@@ -146,7 +161,7 @@ fn manifest_sections(content: &str) -> Result<Option<[String; 7]>, String> {
             sections[index].push('\n');
         }
     }
-    if !seen[..4].iter().all(|present| *present) {
+    if !seen[..3].iter().all(|present| *present) {
         return Ok(None);
     }
     if duplicate {
@@ -160,9 +175,14 @@ fn parse_sections(sections: [String; 7]) -> Result<Manifest, String> {
     let verification_command = if command.starts_with('[') {
         serde_json::from_str(&command).map_err(|_| "Use a JSON string array for the verification command.")?
     } else {
-        command.lines().map(str::to_owned).collect()
+        command.lines().take_while(|line| !line.starts_with("JSON array:") && !line.starts_with("Expected working directory:"))
+            .skip_while(|line| line.trim().is_empty()).map(str::to_owned).collect()
     };
-    let token_budget = budget.replace(',', "").parse().map_err(|_| "Enter a whole number under Token budget.")?;
+    let token_budget = if budget.is_empty() { 0 } else {
+        let parsed = budget.replace(',', "").parse().map_err(|_| "Enter a whole number under Token budget.")?;
+        if parsed == 0 { return Err("Choose a positive token budget under Token budget.".into()); }
+        parsed
+    };
     let fallback = match fallback.as_str() {
         "" | "eligibleAlternative" => ModelFallback::EligibleAlternative,
         "requireSelection" => ModelFallback::RequireSelection,
@@ -210,6 +230,27 @@ mod tests {
         assert_eq!(spec.token_budget, 1_000_000_000_000);
         assert_eq!(spec.model_settings.unwrap().fallback, ModelFallback::RequireSelection);
         assert!(spec.existing_thread_id.is_none());
+    }
+
+    #[test]
+    fn prefers_current_copy_ready_handoff_to_nested_historical_plan() {
+        let body = concat!(
+            "### Paste into Objective\nContinue the project\n",
+            "### Paste into Acceptance criteria\nThe verification passes\n",
+            "### Paste into Verification command (one argument per line)\n",
+            "```\npython\nfile with spaces.py\n--root\n.\n```\n",
+            "JSON array: the same arguments in an array\n## Persistence\nKeep working\n"
+        );
+        let path = archive(&[
+            ("handoff/reference/phase1/RUN_OBJECTIVE.md", body),
+            ("handoff/RUN_OBJECTIVE.md", body),
+        ]);
+        let result = read(&path);
+        std::fs::remove_file(path).unwrap();
+        let spec = result.unwrap().unwrap();
+        assert_eq!(spec.objective, "Continue the project");
+        assert_eq!(spec.verification_command, ["python", "file with spaces.py", "--root", "."]);
+        assert_eq!(spec.token_budget, 0);
     }
 
     #[test]

@@ -80,7 +80,7 @@ import {
 import { useAppShellOrchestration } from "@app/orchestration/useLayoutOrchestration";
 import { normalizeCodexArgsInput } from "@/utils/codexArgsInput";
 import { subscribeTrayOpenThread } from "@services/events";
-import { getControllerRun, pickChatFiles, readObjectiveZip, stageChatAttachments, startObjective } from "@services/tauri";
+import { getControllerRun, getSavedObjectives, pickChatFiles, readObjectiveZip, stageChatAttachments, startObjective } from "@services/tauri";
 import type { RunSpec } from "@/features/controller/types";
 import { withLocalAttachments } from "@/features/composer/utils/localAttachments";
 import { ChatLibrary } from "@/features/chats/ChatLibrary";
@@ -1394,7 +1394,7 @@ export default function MainApp() {
   };
   const currentChatScope = useRef(chatScopeKey);
   currentChatScope.current = chatScopeKey;
-  const [objectiveZip, setObjectiveZip] = useState<{ scope: string; path: string; spec: RunSpec } | null>(null);
+  const [objectiveZip, setObjectiveZip] = useState<{ scope: string; path: string; spec: RunSpec; checkout: string } | null>(null);
   const zipReview = objectiveZip?.scope === chatScopeKey ? objectiveZip : null;
   const [zipBusy, setZipBusy] = useState(false);
   const zipPath = composerFiles.length === 1 && /\.zip$/i.test(composerFiles[0]) ? composerFiles[0] : null;
@@ -1408,7 +1408,13 @@ export default function MainApp() {
       if (!spec && !required) return false;
       if (!spec) throw new Error("Place objective.json or objective.md at the root of the ZIP.");
       if (!activeWorkspace || projectlessChat || isChatScratch) throw new Error("Choose a project folder before starting an objective from a ZIP.");
-      setObjectiveZip({ scope: chatScopeKey, path, spec });
+      const saved = activeThreadId && !activeWorkspace.id.startsWith("chat-context:")
+        ? (await getSavedObjectives(activeWorkspace.id)).find((run) => run.threadId === activeThreadId)
+        : undefined;
+      if (currentChatScope.current !== chatScopeKey) return true;
+      setObjectiveZip({ scope: chatScopeKey, path, checkout: saved?.worktree ?? activeWorkspace.path,
+        spec: { ...spec, tokenBudget: spec.tokenBudget || (saved ? saved.spec.tokenBudget : 50_000),
+          modelSettings: spec.modelSettings ?? saved?.spec.modelSettings } });
       return true;
     } catch (failure) {
       if (currentChatScope.current === chatScopeKey) setChatActionError(String(failure));
@@ -2052,14 +2058,14 @@ export default function MainApp() {
         <section className="controller-panel controller-chat-objective" aria-label="Review ZIP objective">
           <div className="controller-panel-body">
             <strong>Review ZIP objective</strong>
-            <div className="controller-path">{activeWorkspace.path}</div>
+            <div className="controller-path">{zipReview.checkout}</div>
             <div>{accessMode === "full-access" ? "Full access" : accessMode === "read-only" ? "Read only" : "Use current Codex access settings"}</div>
             <div>{zipReview.spec.objective}</div>
             <div>Acceptance criteria</div>
             <div>{zipReview.spec.criteria}</div>
             <div>Verification command and arguments</div>
             <pre className="controller-path">{JSON.stringify(zipReview.spec.verificationCommand, null, 2)}</pre>
-            <div>Token budget · {zipReview.spec.tokenBudget.toLocaleString()}</div>
+            <div>{zipReview.spec.tokenBudget > 0 ? `Token budget · ${zipReview.spec.tokenBudget.toLocaleString()}` : "Keep the existing objective without a token budget"}</div>
             {zipReview.spec.modelSettings && <div>
               {zipReview.spec.modelSettings.model ?? "Workspace model"} · {zipReview.spec.modelSettings.reasoningEffort ?? "Default effort"} · {
                 zipReview.spec.modelSettings.fallback === "requireSelection" ? "Pause if unavailable" : "Eligible fallback allowed"

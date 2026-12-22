@@ -1074,9 +1074,11 @@ impl Controller {
         let mut run = self.saved_run(id)?.ok_or("The completed objective could not be found.")?;
         if run.archived || run.workspace_id != entry.id || run.thread_id != spec.existing_thread_id
             || run.thread_id.is_none() || run.execution_owner().is_none()
-            || run.phase != RunPhase::Completed || run.pending.is_some()
+            || !(run.phase == RunPhase::Completed
+                || (run.phase == RunPhase::Blocked && run.detail.starts_with("Verification could not finish.")))
+            || run.pending.is_some()
         {
-            return Err("A follow-up requires the verified objective in its original project and conversation.".into());
+            return Err("A follow-up requires a completed objective or a verification block in its original project and conversation.".into());
         }
         assert_cwd(&run.repo, &json!(entry.path))?;
         controller_repo::validate(&run)?;
