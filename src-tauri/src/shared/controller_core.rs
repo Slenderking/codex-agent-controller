@@ -945,14 +945,18 @@ impl Controller {
         if queue_owner(server, &launch).await? != scope.owner {
             return Err("The authenticated workspace changed during review.".into());
         }
-        // Persist the job before the first attach. The previous checkpoint is archived by start_run.
-        if self.run.as_ref().is_some_and(|run| run.phase == RunPhase::Paused) {
-            self.save(|run| run.phase = RunPhase::Blocked)?;
-        }
+        let checkpoint = self.run.as_ref().filter(|run| {
+            run.phase == RunPhase::Stopped && run.workspace_id == entry.id
+                && run.repo == repo && run.spec == spec
+        }).cloned();
+        let checkpoint = match checkpoint {
+            Some(run) => Some(run),
+            None => self.store.stopped_adoption(&entry.id, &repo, &spec)?,
+        };
         let job = ProjectJob {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: checkpoint.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |run| run.id.clone()),
             repo,
-            base,
+            base: checkpoint.as_ref().map_or(base, |run| run.base.clone()),
             spec,
             workspace_id: Some(entry.id.clone()),
             source_revision: None,
@@ -961,11 +965,18 @@ impl Controller {
             recovery_plan: None,
             retry_at: None,
             recovery_attempts: 0,
-            context: Some(scope.owner),
+            context: checkpoint.as_ref().and_then(|run| run.owner.clone()).or(Some(scope.owner)),
             auth_profile: None,
             state: JobState::Pending,
             detail: "Waiting to resume the original conversation.".into(),
         };
+        if let Some(run) = &checkpoint {
+            check_resume(&job, run, job.context.as_deref())?;
+        }
+        // Persist the job before attaching. start_run archives the previous checkpoint.
+        if self.run.as_ref().is_some_and(|run| run.phase == RunPhase::Paused) {
+            self.save(|run| run.phase = RunPhase::Blocked)?;
+        }
         self.save_queue(|queue| {
             queue.enabled = true;
             queue.items.insert(0, job.clone());
@@ -1197,6 +1208,7 @@ impl Controller {
             check_resume(&job, &run, job.context.as_deref())?;
             resume_saved_run(&mut run, job.context, now());
             run.auth_profile = job.auth_profile;
+            run.archived = false;
             self.store.save(&run)?;
             self.run = Some(run.clone());
             self.publish.send_replace(Some(run));
@@ -3786,7 +3798,7 @@ mod tests {
             }),
             existing_thread_id: Some(original_id.into()),
         };
-        controller.apply(RunCommand::Adopt(entry, spec.clone(), launch, server.clone())).await.unwrap();
+        controller.apply(RunCommand::Adopt(entry.clone(), spec.clone(), launch.clone(), server.clone())).await.unwrap();
         controller.attach().await.map_err(AttachError::message).unwrap();
         assert!(Arc::ptr_eq(controller.server.as_ref().unwrap(), &server));
         let run = controller.run().unwrap();
@@ -3921,6 +3933,22 @@ mod tests {
         controller.apply(RunCommand::Quit).await.unwrap();
         assert_eq!(controller.store.load().unwrap().unwrap().intent, RunIntent::Running);
         assert!(matches!(server.child.lock().await.try_wait(), Ok(None)));
+
+        controller.save(|run| run.tokens_used = 1234).unwrap();
+        controller.apply(RunCommand::Stop).await.unwrap();
+        let stopped = controller.run().unwrap().clone();
+        controller.apply(RunCommand::ArchiveFinished(stopped.id.clone())).await.unwrap();
+        controller.run = None;
+        controller.apply(RunCommand::Adopt(entry, spec, launch, server.clone())).await.unwrap();
+        let restored = controller.store.load().unwrap().unwrap();
+        assert_eq!(restored.id, stopped.id);
+        assert_eq!(restored.thread_id, stopped.thread_id);
+        assert_eq!(restored.worktree, stopped.worktree);
+        assert_eq!(restored.owner, stopped.owner);
+        assert_eq!(restored.tokens_used, 1234);
+        assert_eq!(restored.spec, stopped.spec);
+        assert_eq!(restored.phase, RunPhase::Reconnecting);
+        assert_eq!(controller.queue.items[0].id, stopped.id);
         server.close_owned().await;
         drop(controller);
         drop(tree);

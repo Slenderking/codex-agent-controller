@@ -553,6 +553,37 @@ impl RunStore {
         Ok(Some(run))
     }
 
+    pub(crate) fn stopped_adoption(
+        &self, workspace_id: &str, repo: &Path, spec: &RunSpec,
+    ) -> Result<Option<RunRecord>, String> {
+        let entries = match fs::read_dir(self.root.join("runs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(storage_error(error)),
+        };
+        let mut matched = None;
+        for entry in entries {
+            let entry = entry.map_err(storage_error)?;
+            let path = entry.path();
+            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else { continue };
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+                || uuid::Uuid::parse_str(id).is_err()
+            {
+                continue;
+            }
+            let Some(run) = self.load_archived(id)? else { continue };
+            if run.phase == RunPhase::Stopped && run.workspace_id == workspace_id
+                && run.repo == repo && run.spec == *spec && spec.existing_thread_id.is_some()
+            {
+                if matched.is_some() {
+                    return Err("Several stopped checkpoints match this objective. Identify the intended run before resuming.".into());
+                }
+                matched = Some(run);
+            }
+        }
+        Ok(matched)
+    }
+
     pub(crate) fn save(&self, run: &RunRecord) -> Result<(), String> {
         let active = self.root.join("active.json");
         let bytes = serde_json::to_vec(run).map_err(|error| error.to_string())?;
