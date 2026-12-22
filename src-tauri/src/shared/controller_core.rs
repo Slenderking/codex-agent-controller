@@ -2061,9 +2061,9 @@ impl Controller {
             let goal = &saved["goal"];
             let resumable = goal["objective"].as_str() == Some(saved_goal_objective(run).as_str())
                 && matches!(goal["status"].as_str(), Some("paused" | "blocked" | "usageLimited"));
-            let needs_original_writer = run.replaces_goal.as_ref().is_some_and(|replacement|
+            let pending_replacement = run.replaces_goal.as_ref().is_some_and(|replacement|
                 replacement.matches_previous(goal) || replacement.clearing && goal.is_null());
-            if resumable || needs_original_writer
+            if resumable || pending_replacement
             {
                 let source = info["thread"]["path"].as_str().ok_or(AttachError::ScopeChanged)?;
                 let config = rpc(&server, "config/read", json!({
@@ -2974,13 +2974,15 @@ fn validate_follow_up_goal(run: &RunRecord, goal: &Value, same_goal: bool, switc
         // Codex already accepted the follow-up before the last checkpoint write.
         return Ok(());
     }
-    if switched {
-        return Err(AttachError::ScopeChanged);
-    }
     let Some(replacement) = &run.replaces_goal else { return Err(AttachError::ScopeChanged) };
     if replacement.clearing && goal.is_null() {
-        return Ok(());
+        // A missing goal is enough to recover a prior clear only in the
+        // execution scope that recorded the operation.
+        return if switched { Err(AttachError::ScopeChanged) } else { Ok(()) };
     }
+    // Both native reads, resumption and the mutation itself still require
+    // access to the exact thread under the permitted destination workspace.
+    // A changed but readable previous goal must match the saved checkpoint.
     if !replacement.matches_previous(goal) {
         return Err(AttachError::Blocked("The previous native goal changed or is still running. The conversation was kept.".into()));
     }
@@ -4028,10 +4030,11 @@ mod tests {
         assert_eq!(pending.tokens_used, 0);
         assert_eq!(second.queue.items[0].spec, follow_up);
         assert!(validate_follow_up_goal(pending, &json!({"status":"active","objective":old_goal}), false, false).is_err());
-        assert!(validate_follow_up_goal(pending, &json!({"status":"complete","objective":old_goal}), false, true).is_err());
+        assert!(validate_follow_up_goal(pending, &json!({"status":"complete","objective":old_goal}), false, true).is_ok());
 
         // Simulate shutdown after the native clear, before installing the new goal.
         second.save(|run| run.replaces_goal.as_mut().unwrap().clearing = true).unwrap();
+        assert!(validate_follow_up_goal(second.run().unwrap(), &Value::Null, false, true).is_err());
         rpc(&server, "thread/goal/clear", json!({"threadId":original_id,"origin":"user"})).await.unwrap();
         drop(second);
         let (mut third, _) = fixture_controller(state_root);
@@ -4049,6 +4052,31 @@ mod tests {
         let actual = rpc(&server, "thread/goal/get", json!({"threadId":original_id})).await.unwrap();
         assert_eq!(actual["goal"]["objective"], follow_up.goal());
         third.disconnect().await;
+
+        rpc(&server, "thread/goal/set", json!({
+            "threadId": original_id, "status": "complete", "objective": follow_up.goal()
+        })).await.unwrap();
+        third.save(|run| {
+            run.phase = RunPhase::Completed;
+            run.intent = RunIntent::Stopped;
+            run.execution_owner = Some("previously-authorized-workspace".into());
+        }).unwrap();
+        follow_up.objective = "Continue under an eligible workspace".into();
+        let entry = WorkspaceEntry {
+            id: first.workspace_id.clone(), name: "Fixture".into(), path: project.to_string_lossy().into(),
+            kind: WorkspaceKind::Main, parent_id: None, settings: Default::default(), worktree: None,
+        };
+        let launch = third.launch.clone();
+        third.follow_up(entry, &first.id, follow_up.clone(), launch.clone()).await.unwrap();
+        let next = third.run().unwrap().clone();
+        let home = launch.home().unwrap();
+        let authorized = launch.identity(&server, &home).await.map_err(AttachError::message).unwrap();
+        assert_ne!(next.execution_owner(), Some(authorized.owner.as_str()));
+        third.resume_saved_goal(&next, &launch, &home, &server, &original_id, authorized, None)
+            .await.map_err(AttachError::message).unwrap();
+        assert_eq!(third.run().unwrap().thread_id.as_deref(), Some(original_id.as_str()));
+        let actual = rpc(&server, "thread/goal/get", json!({"threadId":original_id})).await.unwrap();
+        assert_eq!(actual["goal"]["objective"], follow_up.goal());
         server.close_owned().await;
         drop(third);
         std::fs::remove_dir_all(root).unwrap();
