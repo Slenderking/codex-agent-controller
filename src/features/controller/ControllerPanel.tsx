@@ -181,7 +181,7 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
   const followUpButton = (item: ControllerRun) => {
     const thread = item.threadId;
     if (!thread || (item.phase !== "completed" &&
-        !(item.phase === "blocked" && item.detail.startsWith("Verification could not finish.")))) return null;
+        !(item.phase === "blocked" && (item.detail.startsWith("Verification could not finish.") || item.detail.startsWith("Codex marked the native goal blocked."))))) return null;
     return <button type="button" className="ghost" disabled={busy || live} onClick={() => void execute(async () => {
       const selected = await pickChatFiles();
       if (!selected.length) return;
