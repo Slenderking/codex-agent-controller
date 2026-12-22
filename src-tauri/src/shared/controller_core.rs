@@ -1072,10 +1072,10 @@ impl Controller {
             return Err("Finish or stop the active objective before starting a follow-up.".into());
         }
         let mut run = self.saved_run(id)?.ok_or("The completed objective could not be found.")?;
+        let paused_at_verification = run.phase == RunPhase::Blocked && run.detail.starts_with("Verification could not finish.");
         if run.archived || run.workspace_id != entry.id || run.thread_id != spec.existing_thread_id
             || run.thread_id.is_none() || run.execution_owner().is_none()
-            || !(run.phase == RunPhase::Completed
-                || (run.phase == RunPhase::Blocked && run.detail.starts_with("Verification could not finish.")))
+            || !(run.phase == RunPhase::Completed || paused_at_verification)
             || run.pending.is_some()
         {
             return Err("A follow-up requires a completed objective or a verification block in its original project and conversation.".into());
@@ -1098,6 +1098,7 @@ impl Controller {
         run.spec = spec;
         run.replaces_goal = Some(super::controller_store::GoalReplacement {
             objective: previous_goal,
+            paused_at_verification,
             clearing: false,
         });
         run.model = None;
@@ -2061,8 +2062,7 @@ impl Controller {
             let resumable = goal["objective"].as_str() == Some(saved_goal_objective(run).as_str())
                 && matches!(goal["status"].as_str(), Some("paused" | "blocked" | "usageLimited"));
             let needs_original_writer = run.replaces_goal.as_ref().is_some_and(|replacement|
-                goal["status"] == "complete" && goal["objective"].as_str() == Some(replacement.objective.as_str())
-                    || replacement.clearing && goal.is_null());
+                replacement.matches_previous(goal) || replacement.clearing && goal.is_null());
             if resumable || needs_original_writer
             {
                 let source = info["thread"]["path"].as_str().ok_or(AttachError::ScopeChanged)?;
@@ -2981,8 +2981,8 @@ fn validate_follow_up_goal(run: &RunRecord, goal: &Value, same_goal: bool, switc
     if replacement.clearing && goal.is_null() {
         return Ok(());
     }
-    if goal["status"] != "complete" || goal["objective"].as_str() != Some(replacement.objective.as_str()) {
-        return Err(AttachError::Blocked("The previous native goal changed or is no longer complete. The conversation was kept.".into()));
+    if !replacement.matches_previous(goal) {
+        return Err(AttachError::Blocked("The previous native goal changed or is still running. The conversation was kept.".into()));
     }
     Ok(())
 }

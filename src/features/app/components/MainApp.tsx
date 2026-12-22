@@ -82,6 +82,7 @@ import { normalizeCodexArgsInput } from "@/utils/codexArgsInput";
 import { subscribeTrayOpenThread } from "@services/events";
 import { getControllerRun, getSavedObjectives, pickChatFiles, readObjectiveZip, stageChatAttachments, startObjective } from "@services/tauri";
 import type { RunSpec } from "@/features/controller/types";
+import { ObjectiveZipReview } from "@/features/controller/ObjectiveZipReview";
 import { withLocalAttachments } from "@/features/composer/utils/localAttachments";
 import { ChatLibrary } from "@/features/chats/ChatLibrary";
 import { objectiveRequest } from "@/features/chats/chatCatalog";
@@ -2055,28 +2056,11 @@ export default function MainApp() {
       </div>}
       {chatActionError && <p className="chat-library-error" role="alert">{chatActionError}</p>}
       {!chatHistory?.viewOnly && activeWorkspace && zipReview && (
-        <section className="controller-panel controller-chat-objective" aria-label="Review ZIP objective">
-          <div className="controller-panel-body">
-            <strong>Review ZIP objective</strong>
-            <div className="controller-path">{zipReview.checkout}</div>
-            <div>{accessMode === "full-access" ? "Full access" : accessMode === "read-only" ? "Read only" : "Use current Codex access settings"}</div>
-            <div>{zipReview.spec.objective}</div>
-            <div>Acceptance criteria</div>
-            <div>{zipReview.spec.criteria}</div>
-            <div>Verification command and arguments</div>
-            <pre className="controller-path">{JSON.stringify(zipReview.spec.verificationCommand, null, 2)}</pre>
-            <div>{zipReview.spec.tokenBudget > 0 ? `Token budget · ${zipReview.spec.tokenBudget.toLocaleString()}` : "Keep the existing objective without a token budget"}</div>
-            {zipReview.spec.modelSettings && <div>
-              {zipReview.spec.modelSettings.model ?? "Workspace model"} · {zipReview.spec.modelSettings.reasoningEffort ?? "Default effort"} · {
-                zipReview.spec.modelSettings.fallback === "requireSelection" ? "Pause if unavailable" : "Eligible fallback allowed"
-              }
-            </div>}
-            <div className="controller-actions">
-              <button type="button" disabled={zipBusy || accessMode === "read-only"} onClick={() => void startZip()}>Authorize and start</button>
-              <button type="button" className="ghost" disabled={zipBusy} onClick={() => setObjectiveZip(null)}>Cancel</button>
-            </div>
-          </div>
-        </section>
+        <div className="controller-panel controller-chat-objective">
+          <ObjectiveZipReview spec={zipReview.spec} checkout={zipReview.checkout}
+            accessMode={accessMode} busy={zipBusy} onStart={() => void startZip()}
+            onCancel={() => setObjectiveZip(null)} />
+        </div>
       )}
       {chatHistory?.error && !layoutSurfaces.primary.messagesProps.items.length &&
         <p className="chat-library-error" role="alert">{chatHistory.error}</p>}
