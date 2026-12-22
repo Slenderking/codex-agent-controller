@@ -1407,7 +1407,7 @@ export default function MainApp() {
       if (currentChatScope.current !== chatScopeKey) return true;
       if (!spec && !required) return false;
       if (!spec) throw new Error("Place objective.json or objective.md at the root of the ZIP.");
-      if (!activeWorkspace || projectlessChat) throw new Error("Choose a project folder before starting an objective from a ZIP.");
+      if (!activeWorkspace || projectlessChat || isChatScratch) throw new Error("Choose a project folder before starting an objective from a ZIP.");
       setObjectiveZip({ scope: chatScopeKey, path, spec });
       return true;
     } catch (failure) {
@@ -1418,7 +1418,7 @@ export default function MainApp() {
     }
   };
   const startZip = async () => {
-    if (!activeWorkspace || !zipReview || zipBusy || chatHistory?.viewOnly) return;
+    if (!activeWorkspace || !zipReview || zipBusy || chatHistory?.viewOnly || projectlessChat || isChatScratch) return;
     if (accessMode !== appSettings.defaultAccessMode) {
       setChatActionError("Match this chat's access level to the default under Settings → Codex before starting.");
       return;
