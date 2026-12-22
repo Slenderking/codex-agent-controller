@@ -32,9 +32,10 @@ pub(crate) fn read(path: &Path) -> Result<Option<RunSpec>, String> {
     let mut markdown_entries = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(|_| "An objective ZIP entry could not be read.")?;
-        let markdown = entry.name().eq_ignore_ascii_case("objective.md");
-        if !markdown && !entry.name().eq_ignore_ascii_case("objective.json") {
-            if entry.name().to_ascii_lowercase().ends_with(".md")
+        let Ok(name) = entry.name() else { continue };
+        let markdown = name.eq_ignore_ascii_case("objective.md");
+        if !markdown && !name.eq_ignore_ascii_case("objective.json") {
+            if name.to_ascii_lowercase().ends_with(".md")
                 && entry.is_file() && entry.enclosed_name().is_some() && entry.size() <= MAX_MANIFEST_BYTES
                 && markdown_entries.len() < 21
             {
