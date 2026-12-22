@@ -8,13 +8,16 @@ import {
   controlObjective,
   getControllerEnvironment,
   getControllerRun,
+  getSavedObjectives,
   pickChatFiles,
+  resumeSavedObjective,
   startObjective,
   switchControllerWorkspace,
 } from "@services/tauri";
 import type { AccessMode, WorkspaceInfo } from "@/types";
 import { SelectedFiles } from "@/features/composer/components/SelectedFiles";
 import type { ControllerEnvironment, ControllerRun, ObjectiveModelOption, ObjectiveModelSettings, RunPhase } from "./types";
+import { useObjectiveDraft } from "./useObjectiveDraft";
 import "./controller.css";
 
 const phaseLabels: Record<RunPhase, string> = {
@@ -32,9 +35,28 @@ const phaseLabels: Record<RunPhase, string> = {
 
 const effortLabel = (effort: string) => effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
 
-function ObjectiveModelFields({ models, defaults }: { models: ObjectiveModelOption[]; defaults?: ObjectiveModelSettings }) {
-  const [model, setModel] = useState(defaults?.model ?? "");
-  const [effort, setEffort] = useState(defaults?.reasoningEffort ?? "");
+type ObjectiveDraft = ReturnType<typeof useObjectiveDraft>;
+
+function SavedSetup({ run }: { run: ControllerRun }) {
+  const { criteria, verificationCommand, tokenBudget, modelSettings, attachmentFolder } = run.spec;
+  return <details>
+    <summary>Saved setup</summary>
+    <div>{criteria}</div>
+    <pre className="controller-path">{verificationCommand.join("\n")}</pre>
+    <div>{tokenBudget > 0 ? `Token budget · ${tokenBudget.toLocaleString()}` : "No objective token budget"}</div>
+    {modelSettings?.model && <div>Preferred model · {modelSettings.model}</div>}
+    {modelSettings?.reasoningEffort && <div>Reasoning effort · {effortLabel(modelSettings.reasoningEffort)}</div>}
+    {modelSettings && <div>{modelSettings.fallback === "requireSelection" ? "Pause if selection is unavailable" : "Eligible fallback allowed"}</div>}
+    {attachmentFolder && <div className="controller-path">Objective files · {attachmentFolder}</div>}
+  </details>;
+}
+
+function ObjectiveModelFields({ models, draft, updateDraft }: {
+  models: ObjectiveModelOption[];
+  draft: ObjectiveDraft["draft"];
+  updateDraft: ObjectiveDraft["updateDraft"];
+}) {
+  const { objectiveModel: model, objectiveEffort: effort, modelFallback } = draft;
   const selected = models.find((option) => option.model === model);
   const efforts = model ? selected?.reasoningEfforts ?? []
     : Array.from(new Set(models.flatMap((option) => option.reasoningEfforts)));
@@ -42,8 +64,8 @@ function ObjectiveModelFields({ models, defaults }: { models: ObjectiveModelOpti
     <label>Preferred model
       <select name="objectiveModel" value={model} onChange={(event) => {
         const next = event.target.value;
-        setModel(next);
-        if (next && !models.find((option) => option.model === next)?.reasoningEfforts.includes(effort)) setEffort("");
+        const supported = !next || models.find((option) => option.model === next)?.reasoningEfforts.includes(effort);
+        updateDraft({ objectiveModel: next, objectiveEffort: supported ? effort : "" });
       }}>
         <option value="">Use workspace preference</option>
         {model && !selected && <option value={model}>{model} (unavailable)</option>}
@@ -54,14 +76,15 @@ function ObjectiveModelFields({ models, defaults }: { models: ObjectiveModelOpti
     </label>
     {!models.length && <div className="settings-help">Connect the project and refresh account and usage to load models.</div>}
     <label>Reasoning effort
-      <select name="objectiveEffort" value={effort} onChange={(event) => setEffort(event.target.value)}>
+      <select name="objectiveEffort" value={effort} onChange={(event) => updateDraft({ objectiveEffort: event.target.value })}>
         <option value="">Use configured/model default</option>
         {effort && !efforts.includes(effort) && <option value={effort}>{effortLabel(effort)} (unavailable)</option>}
         {efforts.map((value) => <option key={value} value={value}>{effortLabel(value)}</option>)}
       </select>
     </label>
     <label>Model fallback
-      <select name="modelFallback" disabled={!model && !effort} defaultValue="eligibleAlternative">
+      <select name="modelFallback" disabled={!model && !effort} value={modelFallback}
+        onChange={(event) => updateDraft({ modelFallback: event.target.value })}>
         <option value="eligibleAlternative">Use an eligible alternative</option>
         <option value="requireSelection">Pause if selection is unavailable</option>
       </select>
@@ -69,16 +92,24 @@ function ObjectiveModelFields({ models, defaults }: { models: ObjectiveModelOpti
   </>;
 }
 
-export function ControllerPanel({ workspace, onOpenConversation, conversation }: {
+type PanelProps = {
   workspace: WorkspaceInfo;
   onOpenConversation?: (workspaceId: string, threadId: string) => void;
   conversation?: { id: string; objective: string; accessMode: AccessMode; modelSettings?: ObjectiveModelSettings };
-}) {
+};
+
+export function ControllerPanel(props: PanelProps) {
+  return <ProjectObjectivePanel key={JSON.stringify([props.workspace.id, props.conversation?.id])} {...props} />;
+}
+
+function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: PanelProps) {
   const [currentRun, setCurrentRun] = useState<ControllerRun | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [files, setFiles] = useState<string[]>([]);
-  const [adopt, setAdopt] = useState(Boolean(conversation));
+  const { draft, draftError, adopt, setAdopt, updateDraft, clearDraft } = useObjectiveDraft(workspace.id, conversation);
+  const { files } = draft;
+  const [savedRuns, setSavedRuns] = useState<ControllerRun[]>([]);
+  const [savedError, setSavedError] = useState("");
   const [expanded, setExpanded] = useState(Boolean(conversation));
   const [error, setError] = useState("");
   const [environment, setEnvironment] = useState<ControllerEnvironment | null>(null);
@@ -103,9 +134,25 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
     });
     return () => { active = false; unsubscribe(); };
   }, []);
+  const currentRunId = currentRun?.id;
+  const currentRunPhase = currentRun?.phase;
+  useEffect(() => {
+    let active = true;
+    void getSavedObjectives(workspace.id).then((runs) => {
+      if (active) {
+        setSavedRuns(runs);
+        setSavedError("");
+      }
+    }).catch((failure) => {
+      if (active) setSavedError(String(failure));
+    });
+    return () => { active = false; };
+  }, [workspace.id, currentRunId, currentRunPhase]);
 
   const run = currentRun?.workspaceId === workspace.id &&
     (!conversation || currentRun.threadId === conversation.id) ? currentRun : null;
+  const saved = savedRuns.filter((item) => item.id !== currentRunId
+    && (!conversation || item.threadId === conversation.id));
   const live = currentRun?.intent === "running";
   const currentRunFinished = !currentRun || currentRun.phase === "completed" || currentRun.phase === "stopped";
   const terminal = !run || currentRunFinished;
@@ -172,13 +219,12 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
       if (files.length) await startObjective(workspace.id, spec, conversation?.accessMode, files);
       else if (conversation) await startObjective(workspace.id, spec, conversation.accessMode);
       else await startObjective(workspace.id, spec);
-      setFiles([]);
-      if (!conversation) setAdopt(false);
+      clearDraft();
     });
   };
 
   return (
-    <details className="controller-panel" open={conversation || (run != null && !terminal) ? true : undefined}
+    <details className="controller-panel" open={conversation || saved.length > 0 || (run != null && !terminal) ? true : undefined}
       onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary onContextMenu={async (event) => {
         if (!run) return;
@@ -204,6 +250,23 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
             {newObjectiveUnavailable && " Finish or stop it before starting a new objective here."}
           </div>
         )}
+        {saved.map((item) => (
+          <section key={item.id} className="controller-status">
+            <strong>{item.spec.objective}</strong>
+            <div>{phaseLabels[item.phase]} · Saved objective</div>
+            <div>{item.detail}</div>
+            <div className="controller-path">{item.worktree}</div>
+            <div>{item.tokensUsed.toLocaleString()} tokens used</div>
+            <SavedSetup run={item} />
+            <div className="controller-actions">
+              {item.threadId && onOpenConversation && <button type="button" className="ghost"
+                onClick={() => item.threadId && onOpenConversation(workspace.id, item.threadId)}>Open conversation</button>}
+              {item.threadId && item.phase !== "completed" && <button type="button" className="ghost"
+                disabled={!ready || busy || live || Boolean(item.pending)}
+                onClick={() => void execute(() => resumeSavedObjective(workspace.id, item.id))}>Resume saved objective</button>}
+            </div>
+          </section>
+        ))}
         {run && (
           <div className="controller-status" aria-live="polite">
             <strong>{run.spec.objective}</strong>
@@ -215,6 +278,7 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
               {run.spec.modelSettings.reasoningEffort && ` · ${effortLabel(run.spec.modelSettings.reasoningEffort)} reasoning`}
               {" · "}{run.spec.modelSettings.fallback === "requireSelection" ? "Pause if unavailable" : "Eligible fallback allowed"}</div>}
             <div>{run.tokensUsed.toLocaleString()}{run.spec.tokenBudget > 0 ? ` of ${run.spec.tokenBudget.toLocaleString()}` : ""} tokens used</div>
+            <SavedSetup run={run} />
             {run.threadId && onOpenConversation && (
               <button type="button" className="ghost"
                 onClick={() => run.threadId && onOpenConversation(workspace.id, run.threadId)}>
@@ -238,35 +302,42 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
           </div>
         )}
         {!conversation && (terminal || !live) && (
-          <button type="button" className="ghost" disabled={busy || !ready || (live && !adopt)} onClick={() => setAdopt(value => !value)}>
+          <button type="button" className="ghost" disabled={busy || !ready || (live && !adopt)} onClick={() => setAdopt(!adopt)}>
             {adopt ? "Cancel conversation adoption" : "Adopt existing conversation"}
           </button>
         )}
         {(!conversation || !live) && (terminal || (adopt && !live && !conversation)) && (
           <form key={`${workspace.id}:${adopt ? "existing" : "new"}`} className="controller-form" onSubmit={start}>
-            {adopt && !conversation && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID" required /></label>}
+            {adopt && !conversation && <label>Native conversation ID<input name="threadId" placeholder="Existing Codex thread ID"
+              value={draft.threadId} onChange={(event) => updateDraft({ threadId: event.target.value })} required /></label>}
 
-            <label>Objective<textarea className="controller-objective-text" name="objective" rows={8} maxLength={2400} defaultValue={conversation?.objective} required /></label>
-            <label>Acceptance criteria<textarea className="controller-objective-text" name="criteria" rows={7} maxLength={1100} required /></label>
+            <label>Objective<textarea className="controller-objective-text" name="objective" rows={8} maxLength={2400}
+              value={draft.objective} onChange={(event) => updateDraft({ objective: event.target.value })} required /></label>
+            <label>Acceptance criteria<textarea className="controller-objective-text" name="criteria" rows={7} maxLength={1100}
+              value={draft.criteria} onChange={(event) => updateDraft({ criteria: event.target.value })} required /></label>
             <label>Verification command
-              <textarea className="controller-objective-text controller-verification-text" name="command" rows={6} placeholder={"Executable on the first line\nOne argument per line"} required />
+              <textarea className="controller-objective-text controller-verification-text" name="command" rows={6}
+                placeholder={"Executable on the first line\nOne argument per line"} value={draft.command}
+                onChange={(event) => updateDraft({ command: event.target.value })} required />
             </label>
             <div className="controller-attachments">
               <button type="button" className="ghost" disabled={busy} onClick={() => void execute(async () => {
                 const selected = await pickChatFiles();
                 const next = [...new Set([...files, ...selected])];
                 if (next.length > 20) throw new Error("An objective can attach up to 20 files.");
-                setFiles(next);
+                updateDraft({ files: next });
               })}>Attach files</button>
               <SelectedFiles files={files} disabled={busy}
-                onRemove={(path) => setFiles((previous) => previous.filter((file) => file !== path))} />
+                onRemove={(path) => updateDraft({ files: files.filter((file) => file !== path) })} />
             </div>
             {session && <div className="settings-help">
               {session.email ?? "ChatGPT"} · {session.workspaces.find((item) =>
                 item.accountId === session.selectedWorkspaceAccountId)?.name || "Selected workspace"}
             </div>}
-            <ObjectiveModelFields models={environment?.models ?? []} defaults={conversation?.modelSettings} />
-            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number" defaultValue={adopt ? undefined : 50000} min={1000} max={1_000_000_000_000} required={!adopt} /></label>
+            <ObjectiveModelFields models={environment?.models ?? []} draft={draft} updateDraft={updateDraft} />
+            <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number"
+              value={draft.budget} onChange={(event) => updateDraft({ budget: event.target.value })}
+              min={1000} max={1_000_000_000_000} required={!adopt} /></label>
             <label className="controller-consent">
               <input type="checkbox" required key={session ? JSON.stringify([session.sessionId, session.selectedWorkspaceAccountId]) : "pending"} />
               {adopt
@@ -312,6 +383,8 @@ export function ControllerPanel({ workspace, onOpenConversation, conversation }:
           )}
         </div>
         {error && <div role="alert" className="controller-error">{error}</div>}
+        {savedError && <div role="alert" className="controller-error">Could not list saved objectives. {savedError}</div>}
+        {draftError && <div role="alert" className="controller-error">{draftError}</div>}
       </div>
     </details>
   );

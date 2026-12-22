@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { controlObjective, getControllerEnvironment, getControllerRun, pickChatFiles, startObjective } from "@services/tauri";
+import { controlObjective, getControllerEnvironment, getControllerRun, getSavedObjectives, pickChatFiles, resumeSavedObjective, startObjective } from "@services/tauri";
 import type { WorkspaceInfo } from "@/types";
 import type { ControllerRun } from "./types";
 import { ControllerPanel } from "./ControllerPanel";
@@ -10,6 +10,8 @@ vi.mock("@services/tauri", () => ({
   controlObjective: vi.fn(),
   getControllerEnvironment: vi.fn(),
   getControllerRun: vi.fn(),
+  getSavedObjectives: vi.fn(),
+  resumeSavedObjective: vi.fn(),
   pickChatFiles: vi.fn(),
   startObjective: vi.fn(),
   switchControllerWorkspace: vi.fn(),
@@ -38,6 +40,8 @@ describe("ControllerPanel", () => {
   afterEach(cleanup);
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
+    vi.mocked(getSavedObjectives).mockResolvedValue([]);
     vi.mocked(getControllerEnvironment).mockResolvedValue({
       accounts: null, usage: null, installedPlugins: null, models: [],
     });
@@ -241,5 +245,49 @@ describe("ControllerPanel", () => {
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     expect(screen.getByLabelText("Objective")).toBeTruthy();
     expect((screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("restores a project draft after remount without carrying over approval or leaking it to another project", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    vi.mocked(pickChatFiles).mockResolvedValue(["C:/attachments/roadmap.md"]);
+    const first = render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
+    await screen.findByRole("button", { name: "Remove roadmap.md" });
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Keep the original draft" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Saved criteria" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    fireEvent.change(screen.getByLabelText("Token budget"), { target: { value: "9000" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    first.unmount();
+
+    const unrelated = render(<ControllerPanel workspace={otherWorkspace} />);
+    expect((screen.getByLabelText("Objective") as HTMLTextAreaElement).value).toBe("");
+    unrelated.unmount();
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    expect((screen.getByLabelText("Objective") as HTMLTextAreaElement).value).toBe("Keep the original draft");
+    expect((screen.getByLabelText("Acceptance criteria") as HTMLTextAreaElement).value).toBe("Saved criteria");
+    expect((screen.getByLabelText("Verification command") as HTMLTextAreaElement).value).toBe("node\ncheck.cjs");
+    expect((screen.getByLabelText("Token budget") as HTMLInputElement).value).toBe("9000");
+    expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Remove roadmap.md" })).toBeTruthy();
+  });
+
+  it("reopens and resumes the original saved checkpoint when a different project occupies the active slot", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue({ ...run, intent: "paused", phase: "blocked" });
+    const savedRun = { ...run, id: "saved", workspaceId: otherWorkspace.id, threadId: "original",
+      intent: "paused", phase: "blocked", spec: { ...run.spec, objective: "Restore the renderer" } } as const;
+    vi.mocked(getSavedObjectives).mockResolvedValue([savedRun]);
+    const open = vi.fn();
+    render(<ControllerPanel workspace={otherWorkspace} onOpenConversation={open} />);
+    expect(await screen.findByText("Restore the renderer")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open conversation" }));
+    expect(open).toHaveBeenCalledWith(otherWorkspace.id, "original");
+    const resume = screen.getByRole("button", { name: "Resume saved objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(resume.disabled).toBe(false));
+    fireEvent.click(resume);
+    expect(resumeSavedObjective).toHaveBeenCalledWith(otherWorkspace.id, "saved");
+    expect(startObjective).not.toHaveBeenCalled();
   });
 });

@@ -12,6 +12,14 @@ export function getControllerRun() {
   return invoke<ControllerRun | null>("controller_state");
 }
 
+export function getSavedObjectives(workspaceId: string) {
+  return invoke<ControllerRun[]>("controller_saved_runs", { workspaceId });
+}
+
+export function resumeSavedObjective(workspaceId: string, runId: string) {
+  return invoke<void>("controller_control", { action: "resumeSaved", workspaceId, runId });
+}
+
 export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode, attachmentSources?: string[]) {
   return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode, attachmentSources });
 }

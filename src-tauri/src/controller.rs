@@ -1015,25 +1015,27 @@ pub(crate) async fn steer_owned_conversation(
     }).await.map(|()| json!({"result":{"turnId":turn_id}})))
 }
 
-pub(crate) fn include_conversation_in_thread_list(app: &AppHandle, response: &mut Value) {
-    let Some(run) = app.try_state::<ControllerState>()
-        .and_then(|state| state.handle.as_ref().ok()?.state())
-        .filter(|run| !run.archived && run.spec.existing_thread_id.is_none())
-    else { return };
-    let Some(thread) = run.thread_id else { return };
+pub(crate) fn include_conversations_in_thread_list(app: &AppHandle, workspace_id: Option<&str>, response: &mut Value) {
+    let Some(controller) = app.try_state::<ControllerState>() else { return };
+    let Ok(handle) = &controller.handle else { return };
     let Some(data) = response.pointer_mut("/result/data").and_then(Value::as_array_mut) else { return };
-    if let Some(row) = data.iter_mut().find(|row| row["id"] == thread) {
-        row["controllerWorkspaceId"] = json!(run.workspace_id);
-    } else {
-        data.insert(0, json!({
-            "id": thread,
-            "cwd": crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()),
-            "controllerWorkspaceId": run.workspace_id,
-            "preview": "Autonomous objective",
-            "updatedAt": run.context_history.last().map(|entry| entry.used_at),
-            "model": run.model,
-            "reasoningEffort": run.reasoning_effort,
-        }));
+    let mut seen = HashSet::new();
+    for run in handle.project_runs(workspace_id) {
+        let Some(thread) = run.thread_id else { continue };
+        if !seen.insert(thread.clone()) { continue; }
+        if let Some(row) = data.iter_mut().find(|row| row["id"] == thread) {
+            row["controllerWorkspaceId"] = json!(run.workspace_id);
+        } else {
+            data.push(json!({
+                "id": thread,
+                "cwd": crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()),
+                "controllerWorkspaceId": run.workspace_id,
+                "preview": "Autonomous objective",
+                "updatedAt": run.context_history.last().map(|entry| entry.used_at),
+                "model": run.model,
+                "reasoningEffort": run.reasoning_effort,
+            }));
+        }
     }
 }
 
@@ -1042,6 +1044,15 @@ pub(crate) fn controller_state(controller: State<'_, ControllerState>) -> Result
     Ok(project_view(
         controller.handle.as_ref().map_err(Clone::clone)?.state(),
     ))
+}
+
+#[tauri::command]
+pub(crate) async fn controller_saved_runs(workspace_id: String, controller: State<'_, ControllerState>) -> Result<Vec<Value>, String> {
+    let handle = controller.handle.as_ref().map_err(Clone::clone)?.clone();
+    tokio::task::spawn_blocking(move || {
+        handle.project_runs(Some(&workspace_id)).into_iter()
+            .map(|run| project_view(Some(run))).collect()
+    }).await.map_err(|_| "Could not read the project's saved objectives.".into())
 }
 
 #[tauri::command]
@@ -1090,13 +1101,14 @@ pub(crate) async fn controller_start(
 pub(crate) async fn controller_control(
     action: String,
     run_id: Option<String>,
+    workspace_id: Option<String>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<(), String> {
     if matches!(action.as_str(), "pause" | "stop") {
         controller.batch_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    let _guard = if matches!(action.as_str(), "resume" | "archive") {
+    let _guard = if matches!(action.as_str(), "resume" | "resumeSaved" | "archive") {
         Some(controller.gate.lock().await)
     } else {
         None
@@ -1105,6 +1117,11 @@ pub(crate) async fn controller_control(
         "pause" => RunCommand::Pause,
         "stop" => RunCommand::Stop,
         "resume" => RunCommand::Resume(launch(&state).await),
+        "resumeSaved" => {
+            let id = workspace_id.ok_or("Select the saved objective's project.")?;
+            let workspace = state.workspaces.lock().await.get(&id).cloned().ok_or("Select the original project.")?;
+            RunCommand::ResumeSaved(run_id.ok_or("Select a saved objective.")?, workspace, launch(&state).await)
+        }
         "archive" => RunCommand::ArchiveFinished(run_id.ok_or("Select the finished run to archive.")?),
         _ => return Err("Unsupported controller action.".into()),
     };

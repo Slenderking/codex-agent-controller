@@ -268,11 +268,12 @@ pub(crate) async fn list_threads(
     let mut response = if local_library == Some(true) {
         codex_core::list_local_chats_core(&state.sessions, &workspace_id, cursor, limit, sort_key, archived.unwrap_or(false)).await?
     } else {
-        codex_core::list_threads_core(&state.sessions, workspace_id, cursor, limit, sort_key).await?
+        codex_core::list_threads_core(&state.sessions, workspace_id.clone(), cursor, limit, sort_key).await?
     };
     #[cfg(desktop)]
     if first_page && archived != Some(true) {
-        crate::controller::include_conversation_in_thread_list(&app, &mut response);
+        let project_id = (local_library != Some(true)).then_some(workspace_id.as_str());
+        crate::controller::include_conversations_in_thread_list(&app, project_id, &mut response);
     }
     Ok(response)
 }
