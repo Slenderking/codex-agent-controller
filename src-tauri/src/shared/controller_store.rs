@@ -402,6 +402,8 @@ pub(crate) struct GoalReplacement {
     pub objective: String,
     #[serde(default)]
     pub paused_at_verification: bool,
+    #[serde(default)]
+    pub blocked_by_codex: bool,
     // Recorded before clearing so a restart can distinguish an interrupted
     // replacement from a goal that disappeared before authorization.
     pub clearing: bool,
@@ -409,7 +411,9 @@ pub(crate) struct GoalReplacement {
 
 impl GoalReplacement {
     pub(crate) fn matches_previous(&self, goal: &serde_json::Value) -> bool {
-        (goal["status"] == "complete" || (self.paused_at_verification && goal["status"] == "paused"))
+        (goal["status"] == "complete"
+            || (self.paused_at_verification && goal["status"] == "paused")
+            || (self.blocked_by_codex && matches!(goal["status"].as_str(), Some("paused" | "blocked"))))
             && goal["objective"].as_str() == Some(self.objective.as_str())
     }
 }

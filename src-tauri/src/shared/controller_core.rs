@@ -1073,12 +1073,13 @@ impl Controller {
         }
         let mut run = self.saved_run(id)?.ok_or("The completed objective could not be found.")?;
         let paused_at_verification = run.phase == RunPhase::Blocked && run.detail.starts_with("Verification could not finish.");
+        let blocked_by_codex = run.phase == RunPhase::Blocked && run.detail.starts_with("Codex marked the native goal blocked.");
         if run.archived || run.workspace_id != entry.id || run.thread_id != spec.existing_thread_id
             || run.thread_id.is_none() || run.execution_owner().is_none()
-            || !(run.phase == RunPhase::Completed || paused_at_verification)
+            || !(run.phase == RunPhase::Completed || paused_at_verification || blocked_by_codex)
             || run.pending.is_some()
         {
-            return Err("A follow-up requires a completed objective or a verification block in its original project and conversation.".into());
+            return Err("A follow-up requires a completed objective or a recorded verification or Codex block in its original project and conversation.".into());
         }
         assert_cwd(&run.repo, &json!(entry.path))?;
         controller_repo::validate(&run)?;
@@ -1099,6 +1100,7 @@ impl Controller {
         run.replaces_goal = Some(super::controller_store::GoalReplacement {
             objective: previous_goal,
             paused_at_verification,
+            blocked_by_codex,
             clearing: false,
         });
         run.model = None;
@@ -4079,6 +4081,30 @@ mod tests {
         assert_eq!(third.run().unwrap().thread_id.as_deref(), Some(original_id.as_str()));
         let actual = rpc(&server, "thread/goal/get", json!({"threadId":original_id})).await.unwrap();
         assert_eq!(actual["goal"]["objective"], follow_up.goal());
+        let blocked_goal = follow_up.goal();
+        rpc(&server, "thread/goal/set", json!({
+            "threadId":original_id, "status":"blocked", "objective":blocked_goal
+        })).await.unwrap();
+        third.save(|run| {
+            run.phase = RunPhase::Blocked;
+            run.intent = RunIntent::Paused;
+            run.detail = "Codex marked the native goal blocked. Review the conversation.".into();
+        }).unwrap();
+        let mut next_spec = follow_up.clone();
+        next_spec.objective = "Continue with the newly approved milestone".into();
+        let entry = WorkspaceEntry {
+            id: first.workspace_id.clone(), name: "Fixture".into(), path: project.to_string_lossy().into(),
+            kind: WorkspaceKind::Main, parent_id: None, settings: Default::default(), worktree: None,
+        };
+        // The fixture owns the server independently of the controller.
+        // Keep it alive while follow_up disconnects the controller's session.
+        third.server.take();
+        third.follow_up(entry, &first.id, next_spec.clone(), launch.clone()).await.unwrap();
+        let next = third.run().unwrap().clone();
+        assert!(validate_follow_up_goal(&next, &json!({"status":"blocked","objective":blocked_goal}), false, false).is_ok());
+        assert!(validate_follow_up_goal(&next, &json!({"status":"paused","objective":blocked_goal}), false, false).is_ok());
+        assert!(validate_follow_up_goal(&next, &json!({"status":"active","objective":blocked_goal}), false, false).is_err());
+        assert!(validate_follow_up_goal(&next, &json!({"status":"blocked","objective":"different"}), false, false).is_err());
         server.close_owned().await;
         drop(third);
         std::fs::remove_dir_all(root).unwrap();
