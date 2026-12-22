@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
 const adopt = process.argv.includes("--adopt-fixture");
@@ -161,7 +162,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "thread/start":
       if (adopt && startInProject) {
-        if (++projectThreadStarts !== 1 || resolve(params.cwd) !== resolve(original.cwd)) {
+        if (++projectThreadStarts !== 1 || realpathSync.native(params.cwd) !== realpathSync.native(original.cwd)) {
           throw new Error("Expected one native conversation in the selected checkout");
         }
         respond(id, { thread: original, cwd: original.cwd });
