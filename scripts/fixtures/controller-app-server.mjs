@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 
 const adopt = process.argv.includes("--adopt-fixture");
+const startInProject = process.argv.includes("--start-in-project");
 const savedWorktree = process.argv.includes("--saved-worktree-fixture");
 let account = "fixture-account";
 let exhausted = false;
@@ -20,6 +21,7 @@ let goal = adopt ? null : "complete";
 let goalObjective = null;
 let steeredMessage = null;
 let verifications = 0;
+let projectThreadStarts = 0;
 const respond = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + "\n");
 const connectedHistory = process.argv.includes("--connected-history-fixture");
 
@@ -158,6 +160,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       break;
     case "thread/start":
+      if (adopt && startInProject) {
+        if (++projectThreadStarts !== 1 || resolve(params.cwd) !== resolve(original.cwd)) {
+          throw new Error("Expected one native conversation in the selected checkout");
+        }
+        respond(id, { thread: original, cwd: original.cwd });
+        break;
+      }
       if (adopt || savedWorktree) throw new Error("Resumption attempted to create a conversation");
       respond(id, { thread: { id: "fixture-recovery" }, modelProvider: "openai", approvalPolicy: params.approvalPolicy, sandbox: { type: "readOnly" } });
       break;

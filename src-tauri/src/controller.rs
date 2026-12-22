@@ -1061,6 +1061,7 @@ pub(crate) async fn controller_start(
     mut spec: RunSpec,
     expected_access_mode: Option<String>,
     attachment_sources: Option<Vec<String>>,
+    use_project_folder: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
@@ -1085,10 +1086,13 @@ pub(crate) async fn controller_start(
         spec.attachment_folder = Some(crate::workspaces::copy_attachments(&app, sources).await?);
         spec.validate()?;
     }
-    if spec.existing_thread_id.is_some() {
+    if spec.existing_thread_id.is_some() || use_project_folder == Some(true) {
         let launch = launch(&state).await;
         if expected_access_mode.is_some_and(|mode| mode != launch.access_mode) {
             return Err("The conversation's access level differs from the controller setting. Review Settings → Codex before starting.".into());
+        }
+        if use_project_folder == Some(true) && spec.existing_thread_id.is_none() {
+            crate::workspaces::connect_workspace(workspace_id.clone(), app.state::<AppState>(), app.clone()).await?;
         }
         let (_, server) = workspace_session(&state, &workspace_id).await?;
         handle.command(RunCommand::Adopt(workspace, spec, launch, server)).await
@@ -1146,8 +1150,8 @@ pub(crate) async fn controller_environment(
         .get(&workspace_id)
         .map(|entry| entry.path.clone())
         .ok_or("Select a repository first.")?;
-    // Match controller_start. An adopted thread belongs to the project session,
-    // while a new worktree runs under the selected execution profile.
+    // Objectives in the selected folder use the project session. A separate
+    // worktree uses the selected execution profile.
     let owned = new_objective == Some(true);
     let launch = if owned {
         execution_launch(&state).await?

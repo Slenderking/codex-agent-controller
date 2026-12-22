@@ -156,7 +156,8 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
   const live = currentRun?.intent === "running";
   const currentRunFinished = !currentRun || currentRun.phase === "completed" || currentRun.phase === "stopped";
   const terminal = !run || currentRunFinished;
-  const newObjective = terminal && !adopt;
+  const isolated = !adopt && draft.isolated === true;
+  const newObjective = terminal && isolated;
   const otherRun = !run && !currentRunFinished ? currentRun : null;
   const newObjectiveUnavailable = otherRun != null && otherRun.phase !== "blocked";
   const submitDisabled = !ready || busy || (adopt ? live : newObjectiveUnavailable);
@@ -216,7 +217,8 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
         ...(modelSettings ? { modelSettings } : {}),
         ...(adopt ? { existingThreadId: conversation?.id ?? String(values.get("threadId") ?? "").trim() } : {}),
       };
-      if (files.length) await startObjective(workspace.id, spec, conversation?.accessMode, files);
+      if (!adopt && !isolated) await startObjective(workspace.id, spec, undefined, files.length ? files : undefined, true);
+      else if (files.length) await startObjective(workspace.id, spec, conversation?.accessMode, files);
       else if (conversation) await startObjective(workspace.id, spec, conversation.accessMode);
       else await startObjective(workspace.id, spec);
       clearDraft();
@@ -338,11 +340,22 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
             <label className="controller-budget">{adopt ? "Token budget (optional)" : "Token budget"}<input name="budget" type="number"
               value={draft.budget} onChange={(event) => updateDraft({ budget: event.target.value })}
               min={1000} max={1_000_000_000_000} required={!adopt} /></label>
+            {!adopt && <>
+              <label>Working folder
+                <select value={isolated ? "isolated" : "project"} onChange={(event) => updateDraft({ isolated: event.target.value === "isolated" })}>
+                  <option value="project">Selected project folder</option>
+                  <option value="isolated">Separate Git worktree</option>
+                </select>
+              </label>
+              {!isolated && <div className="controller-path">{workspace.path}</div>}
+            </>}
             <label className="controller-consent">
-              <input type="checkbox" required key={session ? JSON.stringify([session.sessionId, session.selectedWorkspaceAccountId]) : "pending"} />
+              <input type="checkbox" required key={JSON.stringify([isolated, session?.sessionId, session?.selectedWorkspaceAccountId])} />
               {adopt
                 ? "Authorize the original conversation and checkout."
-                : "Authorize the objective in an isolated worktree and run its verification command."}
+                : isolated
+                  ? "Authorize the objective in an isolated worktree and run its verification command."
+                  : "Authorize edits in the selected project folder and run its verification command."}
               {" "}Settings → Codex controls access. Full access allows commands outside the project without prompts.
             </label>
             <button type="submit" className="primary" disabled={submitDisabled}>{adopt ? "Queue and resume conversation" : "Start objective"}</button>

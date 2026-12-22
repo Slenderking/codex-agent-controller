@@ -65,7 +65,7 @@ describe("ControllerPanel", () => {
       criteria: "The test passes",
       verificationCommand: ["node", "check file.cjs"],
       tokenBudget: 50000,
-    });
+    }, undefined, undefined, true);
   });
 
   it("submits a trillion-token objective budget as an exact number", async () => {
@@ -89,7 +89,7 @@ describe("ControllerPanel", () => {
       criteria: "Tests pass",
       verificationCommand: ["node", "check.cjs"],
       tokenBudget: 1_000_000_000_000,
-    }));
+    }, undefined, undefined, true));
   });
 
   it("submits selected files with the objective and omits removed files", async () => {
@@ -108,7 +108,7 @@ describe("ControllerPanel", () => {
     await waitFor(() => expect(start.disabled).toBe(false));
     fireEvent.click(start);
     await waitFor(() => expect(startObjective).toHaveBeenCalledWith(
-      workspace.id, expect.objectContaining({ objective: "Review the roadmap" }), undefined, ["C:/attachments/roadmap.md"],
+      workspace.id, expect.objectContaining({ objective: "Review the roadmap" }), undefined, ["C:/attachments/roadmap.md"], true,
     ));
   });
 
@@ -139,7 +139,7 @@ describe("ControllerPanel", () => {
     await waitFor(() => expect(startObjective).toHaveBeenCalledWith(workspace.id, {
       objective: "Finish the goal", criteria: "Tests pass", verificationCommand: ["node", "check.cjs"],
       tokenBudget: 50000, modelSettings: { model: "fixture-model", reasoningEffort: "xhigh", fallback: "requireSelection" },
-    }));
+    }, undefined, undefined, true));
   });
 
   it("reloads the execution catalog on account changes and uses the project session for adoption", async () => {
@@ -148,10 +148,13 @@ describe("ControllerPanel", () => {
       accounts: null, usage: null, installedPlugins: null,
       models: [{ model, displayName: model, reasoningEfforts: ["low"], defaultReasoningEffort: "low" }],
     });
-    vi.mocked(getControllerEnvironment).mockResolvedValueOnce(catalog("private"))
+    vi.mocked(getControllerEnvironment).mockResolvedValueOnce(catalog("direct")).mockResolvedValueOnce(catalog("private"))
       .mockResolvedValueOnce(catalog("changed")).mockResolvedValue(catalog("original"));
     render(<ControllerPanel workspace={workspace} />);
     fireEvent.click(screen.getByText("Autonomous objective"));
+    await screen.findByRole("option", { name: "direct" });
+    expect(getControllerEnvironment).toHaveBeenLastCalledWith(workspace.id, false);
+    fireEvent.change(screen.getByLabelText("Working folder"), { target: { value: "isolated" } });
     await screen.findByRole("option", { name: "private" });
     expect(getControllerEnvironment).toHaveBeenLastCalledWith(workspace.id, true);
     act(() => events.changed());
@@ -232,7 +235,7 @@ describe("ControllerPanel", () => {
     expect(startObjective).toHaveBeenCalledWith(otherWorkspace.id, {
       objective: "Fix the programmer", criteria: "The new check passes",
       verificationCommand: ["node", "verify.cjs"], tokenBudget: 50000,
-    });
+    }, undefined, undefined, true);
   });
 
   it("lets a different project draft a goal without controlling the active objective", async () => {
@@ -258,6 +261,7 @@ describe("ControllerPanel", () => {
     fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Saved criteria" } });
     fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
     fireEvent.change(screen.getByLabelText("Token budget"), { target: { value: "9000" } });
+    fireEvent.change(screen.getByLabelText("Working folder"), { target: { value: "isolated" } });
     fireEvent.click(screen.getByRole("checkbox"));
     first.unmount();
 
@@ -270,8 +274,24 @@ describe("ControllerPanel", () => {
     expect((screen.getByLabelText("Acceptance criteria") as HTMLTextAreaElement).value).toBe("Saved criteria");
     expect((screen.getByLabelText("Verification command") as HTMLTextAreaElement).value).toBe("node\ncheck.cjs");
     expect((screen.getByLabelText("Token budget") as HTMLInputElement).value).toBe("9000");
+    expect((screen.getByLabelText("Working folder") as HTMLSelectElement).value).toBe("isolated");
     expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
     expect(screen.getByRole("button", { name: "Remove roadmap.md" })).toBeTruthy();
+  });
+
+  it("uses the isolated start path only when the user chooses a separate worktree", async () => {
+    vi.mocked(getControllerRun).mockResolvedValue(null);
+    render(<ControllerPanel workspace={workspace} />);
+    fireEvent.click(screen.getByText("Autonomous objective"));
+    fireEvent.change(screen.getByLabelText("Working folder"), { target: { value: "isolated" } });
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Use a separate checkout" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Verify the worktree" } });
+    fireEvent.change(screen.getByLabelText("Verification command"), { target: { value: "node\ncheck.cjs" } });
+    const start = screen.getByRole("button", { name: "Start objective" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(start);
+    expect(startObjective).toHaveBeenCalledWith(workspace.id, expect.objectContaining({ objective: "Use a separate checkout" }));
   });
 
   it("reopens and resumes the original saved checkpoint when a different project occupies the active slot", async () => {

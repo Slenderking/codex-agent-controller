@@ -20,8 +20,8 @@ export function resumeSavedObjective(workspaceId: string, runId: string) {
   return invoke<void>("controller_control", { action: "resumeSaved", workspaceId, runId });
 }
 
-export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode, attachmentSources?: string[]) {
-  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode, attachmentSources });
+export function startObjective(workspaceId: string, spec: RunSpec, expectedAccessMode?: AccessMode, attachmentSources?: string[], useProjectFolder?: boolean) {
+  return invoke<void>("controller_start", { workspaceId, spec, expectedAccessMode, attachmentSources, useProjectFolder });
 }
 
 export function controlObjective(action: "pause" | "stop" | "resume") {
