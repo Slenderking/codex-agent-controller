@@ -243,10 +243,15 @@ async fn projects(state: &AppState, controller: &ControllerState) -> BTreeMap<Pa
 pub(crate) async fn controller_accounts(
     app: AppHandle,
     edit: Option<AccountEdit>,
+    saved_only: Option<bool>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<Value, String> {
-    let _guard = controller.gate.lock().await;
+    let saved_only = saved_only.unwrap_or(false);
+    if saved_only && edit.is_some() {
+        return Err("Saved account discovery cannot change preferences.".into());
+    }
+    let _guard = if saved_only { None } else { Some(controller.gate.lock().await) };
     let path = preferences_path(&state);
     let mut launch = execution_launch(&state).await?;
     let mut prefs = read_preferences(&path)?;
@@ -391,10 +396,11 @@ pub(crate) async fn controller_accounts(
     let mut live = Value::Null;
     let mut scope = None;
     let mut membership_verified = false;
-    let mut status = "Unable to verify the current Codex session";
+    let mut status = if saved_only { "Checking Codex sign-in…" } else { "Unable to verify the current Codex session" };
     let mut observations = BTreeMap::new();
     let mut home_sign_ins = BTreeMap::new();
-    if let Ok(server) = account_server(&state, &launch).await {
+    let active_server = if saved_only { None } else { account_server(&state, &launch).await.ok() };
+    if let Some(server) = active_server {
         let (fresh, account_read) = tokio::join!(
             listed_sessions(&server),
             rpc(&server, "account/read", json!({"refreshToken":false})),
@@ -451,7 +457,7 @@ pub(crate) async fn controller_accounts(
         }
         server.close_owned().await;
     }
-    if !login_pending {
+    if !saved_only && !login_pending {
         // Refresh each independently authenticated home without switching its login.
         // A single failing or signed-out home does not invalidate the other profiles.
         let account_state: &AppState = &state;
@@ -550,7 +556,9 @@ pub(crate) async fn controller_accounts(
             _ => unreachable!("Local account settings return before live discovery"),
         }
     }
-    save_account_preferences(&path, &prefs)?;
+    if !saved_only {
+        save_account_preferences(&path, &prefs)?;
+    }
     if activating {
         let _ = app.emit("controller-context-changed", ());
     }

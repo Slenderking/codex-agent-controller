@@ -452,7 +452,7 @@ async fn analysis_turns(
         let (actual, retry) = identity_and_capacity(server, home, launch.args.as_deref())
             .await
             .map_err(|e| match e {
-                AttachError::Retry(_) => RETRY_ANALYSIS,
+                AttachError::Retry(_) | AttachError::WorkspaceCheck(_) => RETRY_ANALYSIS,
                 AttachError::AuthenticationRequired => IDENTITY_WAIT,
                 _ => "Codex could not confirm the authorized workspace or its usage.",
             })?;
@@ -504,7 +504,7 @@ async fn analysis_turns(
         .await
     };
     preference.await.map_err(|error| match error {
-        AttachError::Blocked(message) | AttachError::ModelUnavailable(message) | AttachError::Retry(message) => message,
+        AttachError::Blocked(message) | AttachError::ModelUnavailable(message) | AttachError::Retry(message) | AttachError::WorkspaceCheck(message) => message,
         AttachError::ScopeChanged | AttachError::AuthenticationRequired | AttachError::ContextDisabled(_) => IDENTITY_WAIT.into(),
         AttachError::WriterBusy => RETRY_ANALYSIS.into(),
     })?;

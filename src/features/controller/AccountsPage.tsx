@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { SettingsSection } from "@/features/design-system/components/settings/SettingsPrimitives";
 import { subscribeAppServerEvents, subscribeControllerProfileLogin } from "@services/events";
 import {
-  getControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount, switchControllerWorkspace,
+  getControllerAccounts, getSavedControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount, switchControllerWorkspace,
 } from "@services/tauri";
 import type { AccountEdit, AccountExecutionHistoryEntry, AccountWorkspace, AccountsView, ExecutionContext, HomeSignIn, SignInBrowser, UsageWindow } from "./types";
 import "./controller.css";
@@ -132,6 +132,9 @@ export function AccountsPage() {
 
   useEffect(() => {
     let active = true;
+    void getSavedControllerAccounts().then((saved) => {
+      if (active) setView((current) => current ?? saved);
+    }).catch(() => {});
     void listWorkspaces().then((items) => {
       if (active) setLoginWorkspace((items.find((item) => item.connected) ?? items[0])?.id ?? null);
     }).catch(() => {});
@@ -154,7 +157,9 @@ export function AccountsPage() {
 
   useEffect(() => {
     if (busy || handoff) return;
-    const timer = window.setInterval(() => { void refresh(); }, 60_000);
+    const timer = window.setInterval(() => {
+      if (refreshing.current === null) void refresh();
+    }, 60_000);
     return () => window.clearInterval(timer);
   }, [busy, handoff, refresh]);
 
@@ -356,7 +361,9 @@ export function AccountsPage() {
       {view && accountGroups.filter((group) => group.accounts.length || group.title === "Connected accounts").map((group) =>
         <section key={group.title} className="controller-account-group" aria-label={group.title}>
           <h3>{group.title} <span className="controller-account-count">{group.accounts.length}</span></h3>
-          {group.title === "Remembered accounts" && <p className="settings-help">These entries keep previously seen workspaces and preferences. Codex did not report a usable saved session during the last check.</p>}
+          {group.title === "Remembered accounts" && <p className="settings-help">{view?.status === "Checking Codex sign-in…"
+            ? "Showing saved accounts while Codex verifies sign-in."
+            : "These entries keep previously seen workspaces and preferences. Codex did not report a usable saved session during the last check."}</p>}
           {group === accountGroups[0] && connectedAccounts.some((account) => account.lastSeenConnected) &&
             <p className="settings-help">Showing the last account list while sign-in status is checked.</p>}
           {group.title === "Connected accounts" && !group.accounts.length && <p className="settings-help">No verified Codex sessions are visible. Refresh accounts or add an account.</p>}
