@@ -1,5 +1,5 @@
 export type RunPhase =
-  | "preparing" | "running" | "waitingForUsage" | "waitingForAuthentication" | "reconnecting" | "verifying"
+  | "preparing" | "running" | "waitingForUsage" | "waitingForAuthentication" | "waitingForConversation" | "reconnecting" | "verifying"
   | "paused" | "stopped" | "completed" | "blocked";
 
 export type ObjectiveModelSettings = {

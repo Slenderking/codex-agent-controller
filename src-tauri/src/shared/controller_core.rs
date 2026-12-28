@@ -895,7 +895,7 @@ impl Controller {
                     return Err("Pause the project queue before resuming another objective.".into());
                 }
                 let run = self.run()?;
-                let waiting = matches!(run.phase, RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication);
+                let waiting = matches!(run.phase, RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication | RunPhase::WaitingForConversation);
                 if run.terminal() || (run.intent == RunIntent::Running && !waiting) {
                     return Err("This run cannot be resumed.".into());
                 }
@@ -1467,7 +1467,7 @@ impl Controller {
             run.intent == RunIntent::Running
                 && matches!(
                     run.phase,
-                    RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication
+                    RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication | RunPhase::WaitingForConversation
                 )
                 && run.next_retry_at.is_some()
                 && run.pending.is_none()
@@ -1710,12 +1710,22 @@ impl Controller {
                 Ok(()) => {}
                 Err(AttachError::Blocked(error) | AttachError::ModelUnavailable(error)) => self.block(error).await,
                 Err(AttachError::Retry(error) | AttachError::WorkspaceCheck(error)) => self.retry(error).await,
+                Err(AttachError::ConversationLocked) => {
+                    self.disconnect().await;
+                    if let Err(error) = self.save(|run| {
+                        run.phase = RunPhase::WaitingForConversation;
+                        run.next_retry_at = Some(now() + UNKNOWN_USAGE_RECHECK_SECONDS);
+                        run.detail = AttachError::ConversationLocked.message();
+                    }) {
+                        self.block(error).await;
+                    }
+                }
                 Err(AttachError::WriterBusy) => {
                     self.disconnect().await;
                     if let Err(error) = self.save(|run| {
                         run.phase = RunPhase::Reconnecting;
                         run.next_retry_at = Some(now() + WRITER_RECHECK_SECONDS);
-                        run.detail = "Waiting for the original conversation's active writer to detach gracefully.".into();
+                        run.detail = "Waiting for Codex to finish active work before switching workspaces or resuming this conversation.".into();
                     }) {
                         self.block(error).await;
                     }
@@ -2957,6 +2967,7 @@ pub(crate) enum AttachError {
     Retry(String),
     ScopeChanged,
     WriterBusy,
+    ConversationLocked,
     WorkspaceCheck(String),
     AuthenticationRequired,
     ContextDisabled(&'static str),
@@ -2968,6 +2979,7 @@ impl AttachError {
             Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) | Self::WorkspaceCheck(message) => message,
             Self::ContextDisabled(message) => message.into(),
             Self::WriterBusy => "The conversation has another active writer.".into(),
+            Self::ConversationLocked => "Another Codex session has this conversation open for writing. Close the conversation in that session and check again. If it stays locked, finish any active work and quit that Codex app.".into(),
             Self::ScopeChanged => "The authenticated Codex workspace changed.".into(),
             Self::AuthenticationRequired => "Sign in to the authorized Codex workspace.".into(),
         }
@@ -3036,7 +3048,7 @@ fn native_resume_result(response: Value) -> Result<Value, AttachError> {
     if let Some(error) = response.get("error") {
         let message = error["message"].as_str().unwrap_or_default();
         if message.contains("already has an active writer") {
-            return Err(AttachError::WriterBusy);
+            return Err(AttachError::ConversationLocked);
         }
         if message.contains("different ChatGPT account or workspace") {
             return Err(AttachError::ScopeChanged);
@@ -3304,7 +3316,7 @@ pub(crate) async fn queue_identity(
         .map_err(|error| match error {
             AttachError::Blocked(s) | AttachError::ModelUnavailable(s) | AttachError::Retry(s) | AttachError::WorkspaceCheck(s) => s,
             AttachError::ContextDisabled(reason) => reason.into(),
-            AttachError::WriterBusy => "The conversation has another active writer.".into(),
+            error @ (AttachError::WriterBusy | AttachError::ConversationLocked) => error.message(),
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
             AttachError::AuthenticationRequired => {
                 "Sign in to this Codex profile with ChatGPT first.".into()
@@ -3860,7 +3872,8 @@ mod tests {
         assert_eq!(next_usage_check(Some(&report(50, 100)), at), at + 10000);
         assert_eq!(next_usage_check(Some(&report(100, 100)), at), at + 10000);
         assert_eq!(next_usage_check(Some(&report(100, 100)), at + 10001), at + 10001 + UNKNOWN_USAGE_RECHECK_SECONDS);
-        assert!(matches!(native_resume_result(json!({"error":{"code":-32600,"message":"thread x already has an active writer"}})), Err(AttachError::WriterBusy)));
+        assert!(matches!(native_resume_result(json!({"error":{"code":-32600,"message":"thread x already has an active writer"}})), Err(AttachError::ConversationLocked)));
+        assert!(!can_continue_profile_failover(&AttachError::ConversationLocked));
     }
 
     #[test]
