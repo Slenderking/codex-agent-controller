@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { getControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount } from "@services/tauri";
+import { getControllerAccounts, getSavedControllerAccounts, listWorkspaces, manageControllerProfileLogin, reconnectControllerAccount } from "@services/tauri";
 import { AccountsPage } from "./AccountsPage";
 import type { AccountsView } from "./types";
 
 vi.mock("@services/tauri", () => ({
   getControllerAccounts: vi.fn(),
+  getSavedControllerAccounts: vi.fn().mockResolvedValue(null),
   listWorkspaces: vi.fn().mockResolvedValue([]),
   manageControllerProfileLogin: vi.fn().mockResolvedValue(undefined),
   reconnectControllerAccount: vi.fn().mockResolvedValue(undefined),
@@ -16,6 +17,19 @@ vi.mock("@services/events", () => ({
   subscribeControllerProfileLogin: vi.fn(() => () => {}),
 }));
 afterEach(cleanup);
+
+it("shows saved profiles while the live usage check is pending", async () => {
+  const saved: AccountsView = {
+    status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
+    executionProfile: "local", profiles: [{ id: "local", label: "Saved profile" }],
+    profileLoginPending: false, accounts: [], usage: null, projects: [], models: [],
+  };
+  vi.mocked(getSavedControllerAccounts).mockResolvedValueOnce(saved);
+  vi.mocked(getControllerAccounts).mockImplementationOnce(() => new Promise(() => {}));
+  render(<AccountsPage />);
+  expect(await screen.findByRole("option", { name: "Saved profile" })).toBeTruthy();
+  expect(screen.queryByText(/% remaining/)).toBeNull();
+});
 
 it("reconnects a specific remembered identity and asks before forgetting its entry", async () => {
   const view: AccountsView = {

@@ -322,6 +322,8 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
             {followUpButton(run)}
             {!terminal && (
               <div className="controller-actions">
+                {live && (run.phase === "waitingForUsage" || run.phase === "waitingForAuthentication") &&
+                  <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("resume"))}>Check workspaces and resume now</button>}
                 {live
                   ? <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("pause"))}>Pause</button>
                   : <button className="ghost" disabled={busy || Boolean(run.pending && run.pending !== "createWorktree")} onClick={() => void execute(() => controlObjective("resume"))}>Resume</button>}

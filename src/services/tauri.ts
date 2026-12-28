@@ -48,6 +48,10 @@ export function getControllerAccounts(edit?: AccountEdit) {
   return invoke<AccountsView | null>("controller_accounts", { edit });
 }
 
+export function getSavedControllerAccounts() {
+  return invoke<AccountsView>("controller_accounts", { savedOnly: true });
+}
+
 export function manageControllerProfileLogin(action: "add" | "cancel", isolated = false) {
   return invoke<void>("controller_profile_login", { action, isolated });
 }

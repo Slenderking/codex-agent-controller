@@ -278,6 +278,7 @@ impl ControllerHandle {
         let result = super::codex_core::verified_rate_limits(
             &session.server,
             Some((&session.login, &session.workspace)),
+            true,
         ).await;
         let same_server = self.usage_session.borrow().as_ref()
             .is_some_and(|current| Arc::ptr_eq(&current.server, &session.server));
@@ -894,7 +895,8 @@ impl Controller {
                     return Err("Pause the project queue before resuming another objective.".into());
                 }
                 let run = self.run()?;
-                if run.terminal() || run.intent == RunIntent::Running {
+                let waiting = matches!(run.phase, RunPhase::WaitingForUsage | RunPhase::WaitingForAuthentication);
+                if run.terminal() || (run.intent == RunIntent::Running && !waiting) {
                     return Err("This run cannot be resumed.".into());
                 }
                 if run
@@ -911,6 +913,7 @@ impl Controller {
                     run.generation += 1;
                     run.retries = 0;
                     run.next_retry_at = None;
+                    run.usage_workspaces_checked = false;
                     run.detail = "Checking workspace, permissions and usage.".into();
                 })
             }
@@ -1706,7 +1709,7 @@ impl Controller {
             match self.attach().await {
                 Ok(()) => {}
                 Err(AttachError::Blocked(error) | AttachError::ModelUnavailable(error)) => self.block(error).await,
-                Err(AttachError::Retry(error)) => self.retry(error).await,
+                Err(AttachError::Retry(error) | AttachError::WorkspaceCheck(error)) => self.retry(error).await,
                 Err(AttachError::WriterBusy) => {
                     self.disconnect().await;
                     if let Err(error) = self.save(|run| {
@@ -2033,10 +2036,15 @@ impl Controller {
         let thread = run.thread_id.as_deref().ok_or(AttachError::ScopeChanged)?;
         let mut checked = std::collections::BTreeSet::new();
         let mut unavailable = AttachError::ScopeChanged;
+        let mut resume_error = None;
         let mut next_retry = match self.try_saved_profile(run, launch, server, thread, &mut checked, false).await {
             Ok(AdoptedProfile::Attached) => return Ok(()),
             Ok(AdoptedProfile::Wait(at)) => Some(at),
             Ok(AdoptedProfile::Selected(_)) => return Err(AttachError::ScopeChanged),
+            Err(error @ (AttachError::WorkspaceCheck(_) | AttachError::ModelUnavailable(_) | AttachError::WriterBusy)) => {
+                resume_error = Some(error);
+                None
+            }
             Err(error) if can_continue_profile_failover(&error) => {
                 unavailable = error;
                 None
@@ -2081,35 +2089,46 @@ impl Controller {
                         path: crate::utils::normalize_windows_namespace_path(&private.to_string_lossy()),
                         parent_id: None, kind: WorkspaceKind::Main, settings: Default::default(), worktree: None,
                     };
-                    let Ok(probe) = other.spawn(entry.clone(), recovery_codex::SilentEvents).await else { continue };
-                    let result = self.try_saved_profile(run, &other, &probe, thread, &mut checked, true).await;
-                    probe.close_owned().await;
-                    match result {
-                        Ok(AdoptedProfile::Selected(selected)) => {
-                            match self.attach_profile_writer(run, &other, entry, selected, source, &primary_home, &config).await {
-                                Ok(()) => return Ok(()),
-                                Err(error) if can_continue_profile_failover(&error) => {
-                                    if matches!(&error, AttachError::WriterBusy | AttachError::ModelUnavailable(_)) {
-                                        unavailable = error;
+                    // A profile may have several permitted memberships. If its first
+                    // writer is rejected, continue with its remaining unchecked ones.
+                    loop {
+                        let Ok(probe) = other.spawn(entry.clone(), recovery_codex::SilentEvents).await else { break };
+                        let result = self.try_saved_profile(run, &other, &probe, thread, &mut checked, true).await;
+                        probe.close_owned().await;
+                        match result {
+                            Ok(AdoptedProfile::Selected(selected)) => {
+                                match self.attach_profile_writer(run, &other, entry.clone(), selected, source, &primary_home, &config).await {
+                                    Ok(()) => return Ok(()),
+                                    Err(error) if can_continue_profile_failover(&error) => {
+                                        resume_error = Some(error);
+                                        self.disconnect().await;
                                     }
-                                    self.disconnect().await;
+                                    Err(error) => return Err(error),
                                 }
-                                Err(error) => return Err(error),
                             }
+                            Ok(AdoptedProfile::Wait(reset)) => {
+                                next_retry = Some(next_retry.map_or(reset, |at| at.min(reset)));
+                                break;
+                            }
+                            Err(error @ (AttachError::WriterBusy | AttachError::WorkspaceCheck(_))) => {
+                                resume_error.get_or_insert(error);
+                                break;
+                            }
+                            _ => break,
                         }
-                        Ok(AdoptedProfile::Wait(reset)) => next_retry = Some(next_retry.map_or(reset, |at| at.min(reset))),
-                        _ => continue,
                     }
                 }
+            } else if goal["status"] == "active" {
+                return Err(AttachError::WriterBusy);
             }
         }
-        if let AttachError::ModelUnavailable(_) = unavailable {
-            return Err(unavailable);
+        if let Some(error) = resume_error {
+            return Err(error);
         }
         if let Some(retry) = next_retry {
             self.save(|record| {
                 record.phase = RunPhase::WaitingForUsage;
-                record.next_retry_at = Some(retry.min(now() + 300));
+                record.next_retry_at = Some(retry.min(now() + UNKNOWN_USAGE_RECHECK_SECONDS));
                 record.usage_workspaces_checked = true;
                 record.detail = format!("Checked {} authorized account/workspace combinations. Waiting to resume the original conversation.", checked.len());
             }).map_err(AttachError::Blocked)?;
@@ -2173,7 +2192,7 @@ impl Controller {
         let mut last_error = None;
         let mut fatal_error = None;
         let mut selected = initial.workspace.clone();
-        let mut switch_failed = false;
+        let mut switch_error = None;
         for workspace in candidates {
             let key = (initial.user.clone(), workspace.clone());
             if checked.contains(&key) { continue; }
@@ -2189,13 +2208,11 @@ impl Controller {
                         return Err(AttachError::ScopeChanged);
                     }
                     if matches!(error, AttachError::WriterBusy) {
-                        switch_failed = true;
-                        last_error = Some(error);
+                        switch_error = Some(error);
                         break;
                     }
                     // Codex can reject a reported membership due to a current policy or login requirement.
-                    switch_failed = true;
-                    last_error = Some(error);
+                    switch_error = Some(AttachError::WorkspaceCheck(error.message()));
                     continue;
                 }
                 selected = workspace.clone();
@@ -2206,18 +2223,26 @@ impl Controller {
                     return Err(AttachError::ScopeChanged);
                 }
                 check_project_context(launch, &scope, &run.repo)?;
-                let usage = scoped_usage(server, &scope).await.map_err(AttachError::Retry)?;
+                let usage = scoped_usage(server, &scope).await.map_err(AttachError::WorkspaceCheck)?;
                 Ok::<_, AttachError>((scope, usage))
             }.await;
             let (scope, usage) = match checked_scope {
                 Ok(result) => result,
+                Err(error @ AttachError::WorkspaceCheck(_)) => {
+                    switch_error = Some(error);
+                    continue;
+                }
                 Err(error) => {
                     fatal_error = Some(error);
                     break;
                 }
             };
+            let Some(allowed) = usage.as_ref().and_then(|u| u["ordinaryUsageAllowed"].as_bool()) else {
+                switch_error = Some(AttachError::WorkspaceCheck("Could not verify usage for an authorized workspace.".into()));
+                continue;
+            };
             checked.insert(key);
-            if !usage.as_ref().is_some_and(usage_allowed) {
+            if !allowed {
                 let retry = next_usage_check(usage.as_ref(), now());
                 next_retry = Some(next_retry.map_or(retry, |earliest: i64| earliest.min(retry)));
                 continue;
@@ -2248,19 +2273,15 @@ impl Controller {
         if let Some(error) = fatal_error {
             return Err(error);
         }
-        // Preserve the model error when eligible usage existed, but its catalog
-        // could not satisfy the explicit selection.
-        if matches!(last_error, Some(AttachError::ModelUnavailable(_))) {
-            return Err(last_error.unwrap());
-        }
-        if switch_failed {
-            let retry = now() + UNKNOWN_USAGE_RECHECK_SECONDS;
-            next_retry = Some(next_retry.map_or(retry, |earliest: i64| earliest.min(retry)));
+        // A failed switch or a rejected writer needs its own recovery path.
+        // An exhausted earlier candidate does not explain that failure.
+        if let Some(error) = last_error.or(switch_error) {
+            return Err(error);
         }
         if let Some(retry) = next_retry {
             return Ok(AdoptedProfile::Wait(retry));
         }
-        Err(last_error.unwrap_or(AttachError::ScopeChanged))
+        Err(AttachError::ScopeChanged)
     }
 
     fn profile_events(&self, run: &RunRecord) -> ProfileEvents {
@@ -2936,6 +2957,7 @@ pub(crate) enum AttachError {
     Retry(String),
     ScopeChanged,
     WriterBusy,
+    WorkspaceCheck(String),
     AuthenticationRequired,
     ContextDisabled(&'static str),
 }
@@ -2943,7 +2965,7 @@ pub(crate) enum AttachError {
 impl AttachError {
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) => message,
+            Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) | Self::WorkspaceCheck(message) => message,
             Self::ContextDisabled(message) => message.into(),
             Self::WriterBusy => "The conversation has another active writer.".into(),
             Self::ScopeChanged => "The authenticated Codex workspace changed.".into(),
@@ -3280,7 +3302,7 @@ pub(crate) async fn queue_identity(
         .identity(server, &home)
         .await
         .map_err(|error| match error {
-            AttachError::Blocked(s) | AttachError::ModelUnavailable(s) | AttachError::Retry(s) => s,
+            AttachError::Blocked(s) | AttachError::ModelUnavailable(s) | AttachError::Retry(s) | AttachError::WorkspaceCheck(s) => s,
             AttachError::ContextDisabled(reason) => reason.into(),
             AttachError::WriterBusy => "The conversation has another active writer.".into(),
             AttachError::ScopeChanged => "The selected Codex authorization changed.".into(),
@@ -3301,7 +3323,7 @@ pub(crate) struct WorkspaceIdentity {
 }
 
 pub(crate) async fn scoped_usage(server: &WorkspaceSession, scope: &WorkspaceIdentity) -> Result<Option<Value>, String> {
-    let usage = timeout(Duration::from_secs(30), super::codex_core::verified_rate_limits(server, Some((&scope.login, &scope.workspace))))
+    let usage = timeout(Duration::from_secs(30), super::codex_core::verified_rate_limits(server, Some((&scope.login, &scope.workspace)), false))
         .await.map_err(|_| "Usage refresh did not respond.")??;
     let result = usage.get("result").cloned().unwrap_or(usage);
     Ok((result["accountId"].as_str() == Some(&scope.workspace)).then_some(result))
@@ -4679,7 +4701,7 @@ mod tests {
         rpc(&server, "fixture/deny-workspace-resume", json!({"denied":true})).await.unwrap();
         checked.clear();
         assert!(matches!(controller.try_saved_profile(&saved, &launch, &server, thread, &mut checked, false)
-            .await.map_err(AttachError::message).unwrap(), AdoptedProfile::Wait(_)));
+            .await, Err(AttachError::ScopeChanged)));
         assert_eq!(checked.len(), 2);
         assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, initial.workspace);
         assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
@@ -4688,7 +4710,7 @@ mod tests {
         rpc(&server, "fixture/read-only-workspace", json!({"enabled":true})).await.unwrap();
         checked.clear();
         let result = controller.try_saved_profile(&saved, &launch, &server, thread, &mut checked, false).await;
-        assert!(matches!(result, Ok(AdoptedProfile::Wait(_))));
+        assert!(matches!(result, Err(AttachError::ContextDisabled(_))));
         assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, initial.workspace);
         assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
 

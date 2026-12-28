@@ -772,12 +772,13 @@ pub(crate) async fn account_rate_limits_core(
     workspace_id: String,
 ) -> Result<Value, String> {
     let session = get_session_clone(sessions, &workspace_id).await?;
-    verified_rate_limits(&session, None).await
+    verified_rate_limits(&session, None, true).await
 }
 
 pub(super) async fn verified_rate_limits(
     session: &WorkspaceSession,
     expected: Option<(&str, &str)>,
+    include_workspace_name: bool,
 ) -> Result<Value, String> {
     let active_scope = || async {
         let sessions = session
@@ -807,7 +808,11 @@ pub(super) async fn verified_rate_limits(
         if workspace != account {
             return Err("Codex returned usage for a different workspace.".into());
         }
-        session.usage_workspace_name(login, workspace).await
+        if include_workspace_name {
+            session.usage_workspace_name(login, workspace).await
+        } else {
+            None
+        }
     } else {
         None
     };
