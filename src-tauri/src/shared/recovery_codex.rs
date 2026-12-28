@@ -506,7 +506,7 @@ async fn analysis_turns(
     preference.await.map_err(|error| match error {
         AttachError::Blocked(message) | AttachError::ModelUnavailable(message) | AttachError::Retry(message) | AttachError::WorkspaceCheck(message) => message,
         AttachError::ScopeChanged | AttachError::AuthenticationRequired | AttachError::ContextDisabled(_) => IDENTITY_WAIT.into(),
-        AttachError::WriterBusy => RETRY_ANALYSIS.into(),
+        AttachError::WriterBusy | AttachError::ConversationLocked => RETRY_ANALYSIS.into(),
     })?;
     let root = snapshot.repository.clone();
     let files = tokio::task::spawn_blocking(move || repository_context(&root))

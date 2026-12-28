@@ -231,6 +231,7 @@ pub(crate) enum RunPhase {
     Running,
     WaitingForUsage,
     WaitingForAuthentication,
+    WaitingForConversation,
     Reconnecting,
     Verifying,
     Paused,

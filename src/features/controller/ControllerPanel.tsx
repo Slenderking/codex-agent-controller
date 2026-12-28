@@ -27,6 +27,7 @@ const phaseLabels: Record<RunPhase, string> = {
   running: "Running",
   waitingForUsage: "Waiting for usage",
   waitingForAuthentication: "Waiting for sign-in",
+  waitingForConversation: "Conversation open elsewhere",
   reconnecting: "Reconnecting",
   verifying: "Verifying",
   paused: "Paused",
@@ -324,6 +325,8 @@ function ProjectObjectivePanel({ workspace, onOpenConversation, conversation }: 
               <div className="controller-actions">
                 {live && (run.phase === "waitingForUsage" || run.phase === "waitingForAuthentication") &&
                   <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("resume"))}>Check workspaces and resume now</button>}
+                {live && run.phase === "waitingForConversation" &&
+                  <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("resume"))}>Check conversation and resume now</button>}
                 {live
                   ? <button className="ghost" disabled={busy} onClick={() => void execute(() => controlObjective("pause"))}>Pause</button>
                   : <button className="ghost" disabled={busy || Boolean(run.pending && run.pending !== "createWorktree")} onClick={() => void execute(() => controlObjective("resume"))}>Resume</button>}
