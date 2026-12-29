@@ -61,16 +61,18 @@ export function useThreadRateLimits({
           (response?.result?.rate_limits as Record<string, unknown> | undefined) ??
           (response?.rateLimits as Record<string, unknown> | undefined) ??
           (response?.rate_limits as Record<string, unknown> | undefined);
-        if (rateLimits) {
+        if (rateLimits || response?.controllerWaiting === true) {
           dispatch({
             type: "setRateLimits",
             workspaceId: targetId,
             rateLimits: {
-              ...normalizeRateLimits(rateLimits),
-              refreshedAt: Date.now(),
+              ...normalizeRateLimits(rateLimits ?? {}),
+              refreshedAt: response.controllerWaiting && !rateLimits
+                ? undefined : response.refreshedAt ?? Date.now(),
               workspaceVerified: response.workspaceVerified,
               workspaceName: response.workspaceName,
               controllerScope: response.controllerScope,
+              ...(response.controllerWaiting === true ? { controllerWaiting: true, refreshFailed: true } : {}),
             },
           });
         } else {

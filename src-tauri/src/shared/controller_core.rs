@@ -147,6 +147,7 @@ pub(crate) struct ControllerHandle {
     view: watch::Receiver<Option<RunRecord>>,
     queue: watch::Receiver<ProjectQueue>,
     usage_session: watch::Receiver<Option<UsageSession>>,
+    last_run_usage: Arc<std::sync::Mutex<Option<(String, Value)>>>,
 }
 
 #[derive(Clone)]
@@ -211,6 +212,7 @@ impl ControllerHandle {
             view,
             queue: queue_view,
             usage_session,
+            last_run_usage: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -266,14 +268,16 @@ impl ControllerHandle {
     }
 
     pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
-        if !self.view.borrow().as_ref().is_some_and(|run| {
+        let run_id = self.view.borrow().as_ref().filter(|run| {
             run.intent == RunIntent::Running && !run.terminal()
-        }) {
-            return None;
-        }
-        let session = self.usage_session.borrow().clone();
+        })?.id.clone();
+        let session = self.usage_session.borrow().clone().filter(|session| session.run_id == run_id);
         let Some(session) = session else {
-            return Some(Err("Waiting for the autonomous run's verified Codex session.".into()));
+            let mut snapshot = self.last_run_usage.lock().ok()
+                .and_then(|last| last.as_ref().filter(|(id, _)| id == &run_id).map(|(_, view)| view.clone()))
+                .unwrap_or_else(|| json!({"controllerScope":true}));
+            snapshot["controllerWaiting"] = json!(true);
+            return Some(Ok(snapshot));
         };
         let result = super::codex_core::verified_rate_limits(
             &session.server,
@@ -283,7 +287,15 @@ impl ControllerHandle {
         let same_server = self.usage_session.borrow().as_ref()
             .is_some_and(|current| Arc::ptr_eq(&current.server, &session.server));
         Some(if same_server {
-            result
+            result.map(|mut response| {
+                if response["workspaceVerified"] == true && response.pointer("/result/rateLimits").is_some() {
+                    response["refreshedAt"] = json!(chrono::Utc::now().timestamp_millis());
+                    if let Ok(mut last) = self.last_run_usage.lock() {
+                        *last = Some((run_id, response.clone()));
+                    }
+                }
+                response
+            })
         } else {
             Err("The autonomous Codex session changed during usage refresh.".into())
         })
