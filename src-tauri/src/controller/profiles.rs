@@ -15,8 +15,10 @@ use super::{
 };
 use crate::backend::app_server::WorkspaceSession;
 use crate::backend::events::{AppServerEvent, EventSink, TerminalExit, TerminalOutput};
-use crate::shared::controller_core::{rpc, Launch};
-use crate::shared::controller_store::{read_account_page_preferences, read_preferences, SignInBrowser};
+use crate::shared::controller_core::{rpc, Launch, WorkspaceIdentity};
+use crate::shared::controller_store::{
+    read_account_page_preferences, read_preferences, ControllerPreferences, SignInBrowser,
+};
 use crate::state::AppState;
 
 pub(super) struct ProfileLogin {
@@ -230,7 +232,26 @@ async fn check_new_profile(
     if matches.iter().any(|(_, status)| *status == ExistingLoginStatus::Unverified) {
         return Err("Codex could not verify an existing saved login for this account. Refresh Accounts & Workspaces and try again.");
     }
+    let profile = launch.auth_profile.ok_or("The new isolated profile is missing.")?;
+    let mut prefs = read_preferences(preferences).map_err(|_| "Could not read the saved account settings.")?;
+    remember_verified_profile(&mut prefs, profile, &identity);
+    save_account_preferences(preferences, &prefs)
+        .map_err(|_| "Could not save the verified Codex profile.")?;
     Ok(())
+}
+
+fn remember_verified_profile(
+    prefs: &mut ControllerPreferences,
+    profile: Uuid,
+    identity: &WorkspaceIdentity,
+) {
+    let account = prefs.accounts.entry(identity.user.clone()).or_default();
+    if let Some(email) = &identity.email {
+        account.email = Some(email.clone());
+    }
+    account.workspaces.entry(identity.workspace.clone()).or_default();
+    let label = account.email.clone().unwrap_or_else(|| "ChatGPT profile".into());
+    prefs.profile_labels.insert(profile, label);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -507,5 +528,24 @@ mod tests {
         assert!(existing_login_status("target", &list, Some(&json!({"account":null}))) == ExistingLoginStatus::Absent);
         assert!(existing_login_status("target", &list, None) == ExistingLoginStatus::Unverified);
         assert!(existing_login_status("target", &list, Some(&json!({"account":{"type":"chatgpt"}}))) == ExistingLoginStatus::Authenticated);
+    }
+
+    #[test]
+    fn reconnect_registers_the_profile_without_changing_execution_preferences() {
+        let mut prefs: ControllerPreferences = serde_json::from_value(json!({
+            "target":{"disabled":true,"models":{"business":"preferred"},"workspaces":{"business":{"disabled":true}}}
+        })).unwrap();
+        let profile = Uuid::new_v4();
+        let identity = WorkspaceIdentity {
+            owner: "owner".into(), label: "fixture".into(), login: "login".into(),
+            user: "target".into(), workspace: "business".into(), workspace_name: "Business".into(),
+            email: Some("fixture@example.invalid".into()),
+        };
+        remember_verified_profile(&mut prefs, profile, &identity);
+        assert_eq!(prefs.profile_labels[&profile], "fixture@example.invalid");
+        assert_eq!(prefs.execution_profile, None);
+        assert!(prefs.accounts["target"].disabled);
+        assert!(prefs.accounts["target"].workspaces["business"].disabled);
+        assert_eq!(prefs.accounts["target"].models["business"], "preferred");
     }
 }
