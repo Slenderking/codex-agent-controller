@@ -2181,7 +2181,10 @@ impl Controller {
         probe_only: bool,
     ) -> Result<AdoptedProfile, AttachError> {
         let home = launch.home().map_err(AttachError::Blocked)?;
-        let mut initial = launch.identity(server, &home).await?;
+        let mut initial = launch.identity(server, &home).await.map_err(|error| match error {
+            AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+            error => error,
+        })?;
         let list = match live_memberships(server).await {
             Err(AttachError::AuthenticationRequired) => {
                 // Codex owns credential reload and renewal. A successful account/read
@@ -2195,7 +2198,10 @@ impl Controller {
                 initial = current;
                 live_memberships(server).await?
             }
-            result => result?,
+            result => result.map_err(|error| match error {
+                AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+                error => error,
+            })?,
         };
         let candidates = saved_workspace_candidates(run, launch, &home, &initial, &list, probe_only)?;
         let mut next_retry = None;
@@ -2274,10 +2280,18 @@ impl Controller {
             return Err(AttachError::ScopeChanged);
         }
         if current.workspace != initial.workspace {
-            if probe_only {
-                switch_verified_workspace(server, &initial.login, &initial.workspace).await.map_err(AttachError::Retry)?;
+            let restored = if probe_only {
+                switch_verified_workspace(server, &initial.login, &initial.workspace).await.map_err(AttachError::WorkspaceCheck)
             } else {
-                switch_idle_workspace(server, &initial.login, thread, &initial.workspace).await?;
+                switch_idle_workspace(server, &initial.login, thread, &initial.workspace).await.map_err(|error| match error {
+                    AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+                    error => error,
+                })
+            };
+            if let Err(error) = restored {
+                // A failed switch-back must not prevent the independent profile
+                // scan. Never attach a writer using an unverified scope.
+                switch_error.get_or_insert(error);
             }
         }
         if let Some(error) = fatal_error {
@@ -4718,6 +4732,17 @@ mod tests {
         assert_eq!(checked.len(), 2);
         assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, initial.workspace);
         assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
+
+        rpc(&server, "fixture/fail-switch-back", json!({"enabled":true})).await.unwrap();
+        checked.clear();
+        let result = controller.try_saved_profile(&saved, &launch, &server, thread, &mut checked, false).await;
+        // A rejected restore must not replace the candidate failure and
+        // prevent the outer scheduler from checking independent profiles.
+        assert!(matches!(result, Err(AttachError::ScopeChanged)));
+        assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, "business");
+        assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
+        rpc(&server, "fixture/fail-switch-back", json!({"enabled":false})).await.unwrap();
+        switch_verified_workspace(&server, &initial.login, &initial.workspace).await.unwrap();
 
         rpc(&server, "fixture/deny-workspace-resume", json!({"denied":false})).await.unwrap();
         rpc(&server, "fixture/read-only-workspace", json!({"enabled":true})).await.unwrap();
