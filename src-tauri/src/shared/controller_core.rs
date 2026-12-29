@@ -2047,15 +2047,20 @@ impl Controller {
         let mut checked = std::collections::BTreeSet::new();
         let mut unavailable = AttachError::ScopeChanged;
         let mut resume_error = None;
+        let mut profile_notes = Vec::new();
         let mut next_retry = match self.try_saved_profile(run, launch, server, thread, &mut checked, false).await {
             Ok(AdoptedProfile::Attached) => return Ok(()),
-            Ok(AdoptedProfile::Wait(at)) => Some(at),
+            Ok(AdoptedProfile::Wait(at)) => {
+                profile_notes.push("Original profile: included usage exhausted".to_owned());
+                Some(at)
+            }
             Ok(AdoptedProfile::Selected(_)) => return Err(AttachError::ScopeChanged),
             Err(error @ (AttachError::WorkspaceCheck(_) | AttachError::ModelUnavailable(_) | AttachError::WriterBusy)) => {
                 resume_error = Some(error);
                 None
             }
             Err(error) if can_continue_profile_failover(&error) => {
+                profile_notes.push(format!("Original profile: {}", error.summary()));
                 unavailable = error;
                 None
             }
@@ -2063,14 +2068,14 @@ impl Controller {
         };
         let mut profiles = match launch.preferences.as_deref() {
             Some(path) => super::controller_store::read_preferences(path).map_err(AttachError::Blocked)?
-                .profile_labels.into_keys().map(Some).collect::<Vec<_>>(),
+                .profile_labels.into_iter().map(|(id, label)| (Some(id), label)).collect::<Vec<_>>(),
             None => Vec::new(),
         };
         if launch.auth_profile.is_some() {
-            profiles.push(None);
+            profiles.push((None, "Shared Codex home".into()));
         }
-        profiles.retain(|id| *id != launch.auth_profile);
-        profiles.sort_by_key(|id| *id != run.execution_profile);
+        profiles.retain(|(id, _)| *id != launch.auth_profile);
+        profiles.sort_by_key(|(id, _)| *id != run.execution_profile);
         if !profiles.is_empty() {
             // Only a materialized goal can move to another process. Use the
             // original server's source and config, never paths from the prompt.
@@ -2090,9 +2095,12 @@ impl Controller {
                     "cwd":crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()), "includeLayers":false
                 })).await.map_err(AttachError::Retry)?;
                 self.disconnect().await;
-                for profile in profiles {
+                for (profile, label) in profiles {
                     let other = Launch { auth_profile: profile, ..launch.clone() };
-                    let Ok(private) = other.home() else { continue };
+                    let Ok(private) = other.home() else {
+                        profile_notes.push(format!("{label}: profile unavailable or archived"));
+                        continue;
+                    };
                     // Probe at the private home without project data or the shared index.
                     let entry = WorkspaceEntry {
                         id: run.workspace_id.clone(), name: "Controller profile".into(),
@@ -2102,7 +2110,10 @@ impl Controller {
                     // A profile may have several permitted memberships. If its first
                     // writer is rejected, continue with its remaining unchecked ones.
                     loop {
-                        let Ok(probe) = other.spawn(entry.clone(), recovery_codex::SilentEvents).await else { break };
+                        let Ok(probe) = other.spawn(entry.clone(), recovery_codex::SilentEvents).await else {
+                            profile_notes.push(format!("{label}: Codex could not open this profile"));
+                            break;
+                        };
                         let result = self.try_saved_profile(run, &other, &probe, thread, &mut checked, true).await;
                         probe.close_owned().await;
                         match result {
@@ -2110,6 +2121,7 @@ impl Controller {
                                 match self.attach_profile_writer(run, &other, entry.clone(), selected, source, &primary_home, &config).await {
                                     Ok(()) => return Ok(()),
                                     Err(error) if can_continue_profile_failover(&error) => {
+                                        profile_notes.push(format!("{label}: {}", error.summary()));
                                         resume_error = Some(error);
                                         self.disconnect().await;
                                     }
@@ -2117,14 +2129,20 @@ impl Controller {
                                 }
                             }
                             Ok(AdoptedProfile::Wait(reset)) => {
+                                profile_notes.push(format!("{label}: included usage exhausted"));
                                 next_retry = Some(next_retry.map_or(reset, |at| at.min(reset)));
                                 break;
                             }
                             Err(error @ (AttachError::WriterBusy | AttachError::WorkspaceCheck(_))) => {
+                                profile_notes.push(format!("{label}: {}", error.summary()));
                                 resume_error.get_or_insert(error);
                                 break;
                             }
-                            _ => break,
+                            Err(error) => {
+                                profile_notes.push(format!("{label}: {}", error.summary()));
+                                break;
+                            }
+                            Ok(AdoptedProfile::Attached) => break,
                         }
                     }
                 }
@@ -2133,14 +2151,19 @@ impl Controller {
             }
         }
         if let Some(error) = resume_error {
-            return Err(error);
+            return Err(match error {
+                AttachError::WorkspaceCheck(message) if !profile_notes.is_empty() => {
+                    AttachError::WorkspaceCheck(format!("{message}. {}", profile_notes.join(" · ")))
+                }
+                error => error,
+            });
         }
         if let Some(retry) = next_retry {
             self.save(|record| {
                 record.phase = RunPhase::WaitingForUsage;
                 record.next_retry_at = Some(retry.min(now() + UNKNOWN_USAGE_RECHECK_SECONDS));
                 record.usage_workspaces_checked = true;
-                record.detail = format!("Checked {} authorized account/workspace combinations. Waiting to resume the original conversation.", checked.len());
+                record.detail = format!("Checked {} authorized account/workspace combinations. {}.", checked.len(), profile_notes.join(" · "));
             }).map_err(AttachError::Blocked)?;
             self.disconnect().await;
             return Ok(());
@@ -2988,6 +3011,18 @@ pub(crate) enum AttachError {
 }
 
 impl AttachError {
+    fn summary(&self) -> &str {
+        match self {
+            Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message)
+            | Self::WorkspaceCheck(message) => message,
+            Self::ContextDisabled(message) => message,
+            Self::WriterBusy => "Codex is busy",
+            Self::ConversationLocked => "Conversation open elsewhere",
+            Self::ScopeChanged => "Codex could not confirm access to this conversation or workspace",
+            Self::AuthenticationRequired => "Sign-in required",
+        }
+    }
+
     pub(crate) fn message(self) -> String {
         match self {
             Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) | Self::WorkspaceCheck(message) => message,

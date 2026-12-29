@@ -264,7 +264,10 @@ export function AccountsPage() {
               onChange={(event) => saveLocal({ action: "selectProfile", profile: event.target.value || null })}>
               <option value="">Shared Codex home · {homeSignInLabel(view?.sharedSignIn)}</option>
               {isolatedProfiles.length > 0 && <optgroup label="Isolated profiles">
-                {isolatedProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.label}</option>)}
+                {isolatedProfiles.map((profile) => <option key={profile.id} value={profile.id}>
+                  {profile.label}{profile.signIn && (profile.signIn.status === "signedIn"
+                    ? " · Signed in" : ` · ${homeSignInLabel(profile.signIn)}`)}
+                </option>)}
               </optgroup>}
             </select>
           </label>
@@ -367,13 +370,19 @@ export function AccountsPage() {
           {group === accountGroups[0] && connectedAccounts.some((account) => account.lastSeenConnected) &&
             <p className="settings-help">Showing the last account list while sign-in status is checked.</p>}
           {group.title === "Connected accounts" && !group.accounts.length && <p className="settings-help">No verified Codex sessions are visible. Refresh accounts or add an account.</p>}
-          {group.accounts.map((account) => <section key={account.id} className="controller-account-card" aria-label={account.email ?? "ChatGPT profile"}>
+          {group.accounts.map((account) => {
+            const profiles = account.email ? view.profiles.filter((profile) => !profile.archived
+              && profile.label.toLowerCase() === account.email?.toLowerCase()) : [];
+            const signedOut = profiles.length > 0 && profiles.every((profile) => profile.signIn?.status === "signedOut");
+            return <section key={account.id} className="controller-account-card" aria-label={account.email ?? "ChatGPT profile"}>
             <div className="controller-account-heading">
               <div>
                 <h4>{account.email || "ChatGPT profile"}</h4>
                 <div className="settings-help">
                   {account.active ? "Selected account" : account.authenticated ? "Signed in"
-                    : account.sessionId ? "Saved session · activate to verify" : "Authentication unverified here"}
+                    : account.sessionId ? "Saved session · activate to verify" : signedOut
+                      ? "Saved profile · Signed out" : "Authentication unverified here"}
+                  {!account.enabled && " · Execution disabled"}
                   {(account.sessionId || account.lastSeenConnected) && (account.inSharedHome && account.inIsolatedHome
                     ? " · Shared Codex home and isolated profile"
                     : account.profile ? " · Isolated profile" : " · Shared Codex home")}
@@ -509,7 +518,8 @@ export function AccountsPage() {
                 </form>}
               </div>)}
               </div>}
-          </section>)}
+          </section>;
+          })}
         </section>)}
       {hiddenAccounts.length > 0 && <details className="controller-account-card">
         <summary>Hidden accounts ({hiddenAccounts.length})</summary>
