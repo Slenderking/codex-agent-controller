@@ -36,7 +36,9 @@ export function usageRefreshStatus(snapshot: RateLimitSnapshot | null, now: numb
   });
   const stale = Boolean(snapshot && (snapshot.refreshFailed || !refreshedAt || now - refreshedAt >= 120_000 || resetPassed));
   const verified = snapshot?.workspaceVerified === true;
-  const status = !lastRefresh ? "Usage unavailable" : stale ? "Stale" : !verified ? "Workspace unverified" : "Last refreshed";
+  const status = snapshot?.controllerWaiting
+    ? lastRefresh ? "Checking workspaces · Last known usage" : "Checking workspaces for this run"
+    : !lastRefresh ? "Usage unavailable" : stale ? "Stale" : !verified ? "Workspace unverified" : "Last refreshed";
   return {
     stale,
     verified,

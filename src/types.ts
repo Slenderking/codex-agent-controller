@@ -605,6 +605,7 @@ export type RateLimitSnapshot = {
   workspaceVerified?: boolean;
   workspaceName?: string | null;
   controllerScope?: boolean;
+  controllerWaiting?: boolean;
 };
 
 export type AccountSnapshot = {

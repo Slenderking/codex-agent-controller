@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::backend::app_server::WorkspaceSession;
@@ -13,7 +14,7 @@ use crate::shared::controller_core::{
     model_catalog, queue_identity, queue_owner, rpc, ControllerHandle, Launch, RunCommand,
 };
 use crate::shared::controller_store::{
-    read_preferences, replace, ProjectContext, RunIntent, RunRecord, RunSpec,
+    read_preferences, replace, ProjectContext, RunIntent, RunPhase, RunRecord, RunSpec,
 };
 use crate::shared::integration_registry::{ObservationScope, Registry, RememberedIntegration};
 use crate::shared::project_catalog::{ProjectAsset, ProjectSource, RecoveryDraft, SourceKind};
@@ -100,9 +101,27 @@ pub(crate) fn setup(app: &AppHandle) {
         let mut view = handle.subscribe();
         let run_app = app.clone();
         tauri::async_runtime::spawn(async move {
-            while view.changed().await.is_ok() {
+            let mut last_run = None;
+            let mut notices = HashSet::new();
+            loop {
                 let state = view.borrow_and_update().clone();
+                if let Some(run) = state.as_ref().filter(|run| !run.archived) {
+                    if last_run.as_ref() != Some(&run.id) || (run.phase == RunPhase::Running && run.turn_id.is_some()) {
+                        last_run = Some(run.id.clone());
+                        notices.clear();
+                    }
+                    if let Some((reason, guidance)) = run_attention_notice(run) {
+                        if notices.insert(reason) {
+                            let project = run.repo.file_name().unwrap_or_default().to_string_lossy();
+                            let _ = run_app.notification().builder()
+                                .title(format!("{project} · {reason}"))
+                                .body(guidance)
+                                .show();
+                        }
+                    }
+                }
                 let _ = run_app.emit("controller-run", project_view(state));
+                if view.changed().await.is_err() { break; }
             }
         });
         let mut queue = handle.subscribe_queue();
@@ -125,6 +144,32 @@ pub(crate) fn setup(app: &AppHandle) {
         batch_epoch: AtomicU64::new(0),
         profile_login: Default::default(),
     });
+}
+
+fn run_attention_notice(run: &RunRecord) -> Option<(&'static str, &'static str)> {
+    match run.phase {
+        RunPhase::WaitingForUsage if run.usage_workspaces_checked => Some((
+            "Waiting for usage",
+            "The available execution profiles could not continue. Open the saved objective for usage and sign-in details.",
+        )),
+        RunPhase::WaitingForAuthentication => Some((
+            "Account or workspace unavailable",
+            "Open the saved objective to see which account needs sign-in or permission.",
+        )),
+        RunPhase::WaitingForConversation => Some((
+            "Conversation open elsewhere",
+            "Close this conversation in the other Codex session so the controller can resume.",
+        )),
+        RunPhase::Reconnecting if run.retries >= 2 => Some((
+            "Automatic resume is retrying",
+            "Open the saved objective for the workspace or connection error.",
+        )),
+        RunPhase::Blocked => Some((
+            "Objective needs attention",
+            "Open the saved objective to see what prevented it from continuing.",
+        )),
+        _ => None,
+    }
 }
 
 fn queue_view(queue: ProjectQueue) -> Value {

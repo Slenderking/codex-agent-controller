@@ -15,6 +15,7 @@ const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let originalThreadActive = false;
 let denyWorkspaceResume = false;
+let failSwitchBack = false;
 let readOnlyWorkspace = false;
 let loadedModel = "fixture-model";
 let loadedEffort = "low";
@@ -112,6 +113,12 @@ for await (const line of createInterface({ input: process.stdin })) {
           (params.accountId !== "business" && !(savedWorktree && params.accountId === "fixture-account"))) {
         throw new Error("Invalid workspace handoff");
       }
+      if (failSwitchBack && params.accountId === "fixture-account") {
+        process.stdout.write(JSON.stringify({ id, error: {
+          code: -32600, message: "Workspace switch rejected",
+        } }) + "\n");
+        break;
+      }
       account = params.accountId;
       respond(id, {});
       break;
@@ -121,6 +128,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "fixture/deny-workspace-resume":
       denyWorkspaceResume = params.denied;
+      respond(id, {});
+      break;
+    case "fixture/fail-switch-back":
+      failSwitchBack = params.enabled;
       respond(id, {});
       break;
     case "fixture/read-only-workspace":

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -117,9 +118,12 @@ impl HomeSignIn {
     }
 }
 
+const ACCOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct ProfileObservation {
     launch: Launch,
     sign_in: HomeSignIn,
+    models: Vec<String>,
     verified: Option<(Value, WorkspaceIdentity, bool, Option<Value>)>,
 }
 
@@ -399,85 +403,42 @@ pub(crate) async fn controller_accounts(
     let mut status = if saved_only { "Checking Codex sign-in…" } else { "Unable to verify the current Codex session" };
     let mut observations = BTreeMap::new();
     let mut home_sign_ins = BTreeMap::new();
-    let active_server = if saved_only { None } else { account_server(&state, &launch).await.ok() };
-    if let Some(server) = active_server {
-        let (fresh, account_read) = tokio::join!(
-            listed_sessions(&server),
-            rpc(&server, "account/read", json!({"refreshToken":false})),
-        );
-        let sign_in = HomeSignIn::from_read(account_read);
-        if sign_in.status == HomeSignInStatus::SignedOut {
-            status = "Signed out";
-        }
-        home_sign_ins.insert(launch.auth_profile, sign_in);
-        let fresh_membership = fresh.is_ok();
-        let list = match fresh {
-            Ok(list) => Ok(list),
-            Err(_) => rpc(&server, "accountSession/list", json!({})).await,
+    if !saved_only {
+        let active = observe_profile(&state, launch.clone(), true);
+        let other_profiles = async {
+            if login_pending {
+                return Vec::new();
+            }
+            let account_state: &AppState = &state;
+            let probes = std::iter::once(None)
+                .chain(profiles.iter().copied().map(Some))
+                .filter(|profile| *profile != launch.auth_profile)
+                .map(|profile| observe_profile(account_state, Launch {
+                    auth_profile: profile, ..launch.clone()
+                }, false));
+            stream::iter(probes).buffer_unordered(4).collect::<Vec<_>>().await
         };
-        if let Ok(list) = list {
-            if let Ok(current) = queue_identity(&server, &launch).await {
-                let (limits, models) =
-                    tokio::join!(usage_view(&server, &current), model_catalog(&server));
-                if list["activeSessionId"].as_str() == Some(&current.login)
-                    && sessions(&list).any(|row| {
-                        row["sessionId"].as_str() == Some(&current.login)
-                            && row["selectedWorkspaceAccountId"].as_str()
-                                == Some(&current.workspace)
-                    })
-                    && queue_identity(&server, &launch)
-                        .await
-                        .is_ok_and(|after| after.owner == current.owner)
-                {
-                    usage = limits;
-                    if let Ok(models) = models {
-                        model_ids.extend(
-                            models["data"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|row| row["model"].as_str().map(str::to_owned)),
-                        );
-                    }
+        let (active, others) = tokio::join!(active, other_profiles);
+        // Keep the selected profile first so duplicate identities use its live view.
+        for observation in active.into_iter().chain(others.into_iter().flatten()) {
+            let selected = observation.launch.auth_profile == launch.auth_profile;
+            if selected && observation.sign_in.status == HomeSignInStatus::SignedOut {
+                status = "Signed out";
+            }
+            home_sign_ins.insert(observation.launch.auth_profile, observation.sign_in);
+            if let Some((list, current, verified, limits)) = observation.verified {
+                collect_observations(
+                    &mut observations, &mut prefs, &observation.launch, &list, &current,
+                    verified, limits.clone(),
+                );
+                if selected {
                     status = "Signed in";
-                    membership_verified = fresh_membership;
-                    collect_observations(
-                        &mut observations,
-                        &mut prefs,
-                        &launch,
-                        &list,
-                        &current,
-                        fresh_membership,
-                        usage.clone(),
-                    );
+                    membership_verified = verified;
+                    usage = limits;
+                    model_ids = observation.models;
                     live = list;
                     scope = Some(current);
                 }
-            }
-        }
-        server.close_owned().await;
-    }
-    if !saved_only && !login_pending {
-        // Refresh each independently authenticated home without switching its login.
-        // A single failing or signed-out home does not invalidate the other profiles.
-        let account_state: &AppState = &state;
-        let probes = std::iter::once(None)
-            .chain(profiles.iter().copied().map(Some))
-            .filter(|profile| *profile != launch.auth_profile)
-            .map(|profile| {
-                observe_profile(account_state, Launch { auth_profile: profile, ..launch.clone() })
-            });
-        let others = stream::iter(probes)
-            .buffered(3)
-            .collect::<Vec<_>>()
-            .await;
-        for other in others.into_iter().flatten() {
-            home_sign_ins.insert(other.launch.auth_profile, other.sign_in);
-            if let Some((list, current, membership_verified, limits)) = other.verified {
-                collect_observations(
-                    &mut observations, &mut prefs, &other.launch, &list, &current,
-                    membership_verified, limits,
-                );
             }
         }
     }
@@ -627,37 +588,54 @@ pub(crate) async fn controller_accounts(
 async fn observe_profile(
     state: &AppState,
     launch: Launch,
+    include_models: bool,
 ) -> Option<ProfileObservation> {
-    let server = account_server(state, &launch).await.ok()?;
-    let (fresh, account_read) = tokio::join!(
-        listed_sessions(&server),
-        rpc(&server, "account/read", json!({"refreshToken":false})),
-    );
-    let sign_in = HomeSignIn::from_read(account_read);
-    let observed = async {
-        let membership_verified = fresh.is_ok();
-        let list = match fresh {
-            Ok(list) => list,
-            Err(_) => rpc(&server, "accountSession/list", json!({})).await.ok()?,
-        };
-        let current = queue_identity(&server, &launch).await.ok()?;
-        if list["activeSessionId"].as_str() != Some(&current.login)
-            || !sessions(&list).any(|session| {
-                session["sessionId"].as_str() == Some(&current.login)
-                    && session["selectedWorkspaceAccountId"].as_str() == Some(&current.workspace)
-            })
-        {
-            return None;
+    let server = tokio::time::timeout(ACCOUNT_PROBE_TIMEOUT, account_server(state, &launch))
+        .await.ok()?.ok()?;
+    let mut observation = ProfileObservation {
+        launch, sign_in: HomeSignIn::default(), models: Vec::new(), verified: None,
+    };
+    let _ = tokio::time::timeout(ACCOUNT_PROBE_TIMEOUT, async {
+        observation.sign_in = HomeSignIn::from_read(
+            rpc(&server, "account/read", json!({"refreshToken":false})).await,
+        );
+        if observation.sign_in.status != HomeSignInStatus::SignedIn {
+            return;
         }
-        let limits = usage_view(&server, &current).await;
-        if queue_identity(&server, &launch).await.ok()?.owner != current.owner {
-            return None;
+        let profile = async {
+            let fresh = listed_sessions(&server).await;
+            let membership_verified = fresh.is_ok();
+            let list = match fresh {
+                Ok(list) => list,
+                Err(_) => rpc(&server, "accountSession/list", json!({})).await.ok()?,
+            };
+            let current = queue_identity(&server, &observation.launch).await.ok()?;
+            if list["activeSessionId"].as_str() != Some(&current.login)
+                || !sessions(&list).any(|session| {
+                    session["sessionId"].as_str() == Some(&current.login)
+                        && session["selectedWorkspaceAccountId"].as_str() == Some(&current.workspace)
+                })
+            {
+                return None;
+            }
+            let (limits, models) = tokio::join!(usage_view(&server, &current), async {
+                if include_models { model_catalog(&server).await.ok() } else { None }
+            });
+            if queue_identity(&server, &observation.launch).await.ok()?.owner != current.owner {
+                return None;
+            }
+            Some((list, current, membership_verified, limits, models))
+        }.await;
+        if let Some((list, current, membership_verified, limits, models)) = profile {
+            observation.verified = Some((list, current, membership_verified, limits));
+            observation.models = models.as_ref().and_then(|value| value["data"].as_array())
+                .into_iter().flatten()
+                .filter_map(|row| row["model"].as_str().map(str::to_owned))
+                .collect();
         }
-        Some((list, current, membership_verified, limits))
-    }
-    .await;
+    }).await;
     server.close_owned().await;
-    Some(ProfileObservation { launch, sign_in, verified: observed })
+    Some(observation)
 }
 
 fn remember_sessions(prefs: &mut ControllerPreferences, live: &Value, active_user: &str) {

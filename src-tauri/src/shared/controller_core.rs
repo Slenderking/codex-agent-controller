@@ -147,6 +147,7 @@ pub(crate) struct ControllerHandle {
     view: watch::Receiver<Option<RunRecord>>,
     queue: watch::Receiver<ProjectQueue>,
     usage_session: watch::Receiver<Option<UsageSession>>,
+    last_run_usage: Arc<std::sync::Mutex<Option<(String, Value)>>>,
 }
 
 #[derive(Clone)]
@@ -211,6 +212,7 @@ impl ControllerHandle {
             view,
             queue: queue_view,
             usage_session,
+            last_run_usage: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -266,14 +268,16 @@ impl ControllerHandle {
     }
 
     pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
-        if !self.view.borrow().as_ref().is_some_and(|run| {
+        let run_id = self.view.borrow().as_ref().filter(|run| {
             run.intent == RunIntent::Running && !run.terminal()
-        }) {
-            return None;
-        }
-        let session = self.usage_session.borrow().clone();
+        })?.id.clone();
+        let session = self.usage_session.borrow().clone().filter(|session| session.run_id == run_id);
         let Some(session) = session else {
-            return Some(Err("Waiting for the autonomous run's verified Codex session.".into()));
+            let mut snapshot = self.last_run_usage.lock().ok()
+                .and_then(|last| last.as_ref().filter(|(id, _)| id == &run_id).map(|(_, view)| view.clone()))
+                .unwrap_or_else(|| json!({"controllerScope":true}));
+            snapshot["controllerWaiting"] = json!(true);
+            return Some(Ok(snapshot));
         };
         let result = super::codex_core::verified_rate_limits(
             &session.server,
@@ -283,7 +287,15 @@ impl ControllerHandle {
         let same_server = self.usage_session.borrow().as_ref()
             .is_some_and(|current| Arc::ptr_eq(&current.server, &session.server));
         Some(if same_server {
-            result
+            result.map(|mut response| {
+                if response["workspaceVerified"] == true && response.pointer("/result/rateLimits").is_some() {
+                    response["refreshedAt"] = json!(chrono::Utc::now().timestamp_millis());
+                    if let Ok(mut last) = self.last_run_usage.lock() {
+                        *last = Some((run_id, response.clone()));
+                    }
+                }
+                response
+            })
         } else {
             Err("The autonomous Codex session changed during usage refresh.".into())
         })
@@ -2047,15 +2059,20 @@ impl Controller {
         let mut checked = std::collections::BTreeSet::new();
         let mut unavailable = AttachError::ScopeChanged;
         let mut resume_error = None;
+        let mut profile_notes = Vec::new();
         let mut next_retry = match self.try_saved_profile(run, launch, server, thread, &mut checked, false).await {
             Ok(AdoptedProfile::Attached) => return Ok(()),
-            Ok(AdoptedProfile::Wait(at)) => Some(at),
+            Ok(AdoptedProfile::Wait(at)) => {
+                profile_notes.push("Original profile: included usage exhausted".to_owned());
+                Some(at)
+            }
             Ok(AdoptedProfile::Selected(_)) => return Err(AttachError::ScopeChanged),
             Err(error @ (AttachError::WorkspaceCheck(_) | AttachError::ModelUnavailable(_) | AttachError::WriterBusy)) => {
                 resume_error = Some(error);
                 None
             }
             Err(error) if can_continue_profile_failover(&error) => {
+                profile_notes.push(format!("Original profile: {}", error.summary()));
                 unavailable = error;
                 None
             }
@@ -2063,14 +2080,14 @@ impl Controller {
         };
         let mut profiles = match launch.preferences.as_deref() {
             Some(path) => super::controller_store::read_preferences(path).map_err(AttachError::Blocked)?
-                .profile_labels.into_keys().map(Some).collect::<Vec<_>>(),
+                .profile_labels.into_iter().map(|(id, label)| (Some(id), label)).collect::<Vec<_>>(),
             None => Vec::new(),
         };
         if launch.auth_profile.is_some() {
-            profiles.push(None);
+            profiles.push((None, "Shared Codex home".into()));
         }
-        profiles.retain(|id| *id != launch.auth_profile);
-        profiles.sort_by_key(|id| *id != run.execution_profile);
+        profiles.retain(|(id, _)| *id != launch.auth_profile);
+        profiles.sort_by_key(|(id, _)| *id != run.execution_profile);
         if !profiles.is_empty() {
             // Only a materialized goal can move to another process. Use the
             // original server's source and config, never paths from the prompt.
@@ -2090,9 +2107,12 @@ impl Controller {
                     "cwd":crate::utils::normalize_windows_namespace_path(&run.worktree.to_string_lossy()), "includeLayers":false
                 })).await.map_err(AttachError::Retry)?;
                 self.disconnect().await;
-                for profile in profiles {
+                for (profile, label) in profiles {
                     let other = Launch { auth_profile: profile, ..launch.clone() };
-                    let Ok(private) = other.home() else { continue };
+                    let Ok(private) = other.home() else {
+                        profile_notes.push(format!("{label}: profile unavailable or archived"));
+                        continue;
+                    };
                     // Probe at the private home without project data or the shared index.
                     let entry = WorkspaceEntry {
                         id: run.workspace_id.clone(), name: "Controller profile".into(),
@@ -2102,7 +2122,10 @@ impl Controller {
                     // A profile may have several permitted memberships. If its first
                     // writer is rejected, continue with its remaining unchecked ones.
                     loop {
-                        let Ok(probe) = other.spawn(entry.clone(), recovery_codex::SilentEvents).await else { break };
+                        let Ok(probe) = other.spawn(entry.clone(), recovery_codex::SilentEvents).await else {
+                            profile_notes.push(format!("{label}: Codex could not open this profile"));
+                            break;
+                        };
                         let result = self.try_saved_profile(run, &other, &probe, thread, &mut checked, true).await;
                         probe.close_owned().await;
                         match result {
@@ -2110,6 +2133,7 @@ impl Controller {
                                 match self.attach_profile_writer(run, &other, entry.clone(), selected, source, &primary_home, &config).await {
                                     Ok(()) => return Ok(()),
                                     Err(error) if can_continue_profile_failover(&error) => {
+                                        profile_notes.push(format!("{label}: {}", error.summary()));
                                         resume_error = Some(error);
                                         self.disconnect().await;
                                     }
@@ -2117,14 +2141,20 @@ impl Controller {
                                 }
                             }
                             Ok(AdoptedProfile::Wait(reset)) => {
+                                profile_notes.push(format!("{label}: included usage exhausted"));
                                 next_retry = Some(next_retry.map_or(reset, |at| at.min(reset)));
                                 break;
                             }
                             Err(error @ (AttachError::WriterBusy | AttachError::WorkspaceCheck(_))) => {
+                                profile_notes.push(format!("{label}: {}", error.summary()));
                                 resume_error.get_or_insert(error);
                                 break;
                             }
-                            _ => break,
+                            Err(error) => {
+                                profile_notes.push(format!("{label}: {}", error.summary()));
+                                break;
+                            }
+                            Ok(AdoptedProfile::Attached) => break,
                         }
                     }
                 }
@@ -2133,14 +2163,19 @@ impl Controller {
             }
         }
         if let Some(error) = resume_error {
-            return Err(error);
+            return Err(match error {
+                AttachError::WorkspaceCheck(message) if !profile_notes.is_empty() => {
+                    AttachError::WorkspaceCheck(format!("{message}. {}", profile_notes.join(" · ")))
+                }
+                error => error,
+            });
         }
         if let Some(retry) = next_retry {
             self.save(|record| {
                 record.phase = RunPhase::WaitingForUsage;
                 record.next_retry_at = Some(retry.min(now() + UNKNOWN_USAGE_RECHECK_SECONDS));
                 record.usage_workspaces_checked = true;
-                record.detail = format!("Checked {} authorized account/workspace combinations. Waiting to resume the original conversation.", checked.len());
+                record.detail = format!("Checked {} authorized account/workspace combinations. {}.", checked.len(), profile_notes.join(" · "));
             }).map_err(AttachError::Blocked)?;
             self.disconnect().await;
             return Ok(());
@@ -2181,7 +2216,10 @@ impl Controller {
         probe_only: bool,
     ) -> Result<AdoptedProfile, AttachError> {
         let home = launch.home().map_err(AttachError::Blocked)?;
-        let mut initial = launch.identity(server, &home).await?;
+        let mut initial = launch.identity(server, &home).await.map_err(|error| match error {
+            AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+            error => error,
+        })?;
         let list = match live_memberships(server).await {
             Err(AttachError::AuthenticationRequired) => {
                 // Codex owns credential reload and renewal. A successful account/read
@@ -2195,7 +2233,10 @@ impl Controller {
                 initial = current;
                 live_memberships(server).await?
             }
-            result => result?,
+            result => result.map_err(|error| match error {
+                AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+                error => error,
+            })?,
         };
         let candidates = saved_workspace_candidates(run, launch, &home, &initial, &list, probe_only)?;
         let mut next_retry = None;
@@ -2274,10 +2315,18 @@ impl Controller {
             return Err(AttachError::ScopeChanged);
         }
         if current.workspace != initial.workspace {
-            if probe_only {
-                switch_verified_workspace(server, &initial.login, &initial.workspace).await.map_err(AttachError::Retry)?;
+            let restored = if probe_only {
+                switch_verified_workspace(server, &initial.login, &initial.workspace).await.map_err(AttachError::WorkspaceCheck)
             } else {
-                switch_idle_workspace(server, &initial.login, thread, &initial.workspace).await?;
+                switch_idle_workspace(server, &initial.login, thread, &initial.workspace).await.map_err(|error| match error {
+                    AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+                    error => error,
+                })
+            };
+            if let Err(error) = restored {
+                // A failed switch-back must not prevent the independent profile
+                // scan. Never attach a writer using an unverified scope.
+                switch_error.get_or_insert(error);
             }
         }
         if let Some(error) = fatal_error {
@@ -2974,6 +3023,18 @@ pub(crate) enum AttachError {
 }
 
 impl AttachError {
+    fn summary(&self) -> &str {
+        match self {
+            Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message)
+            | Self::WorkspaceCheck(message) => message,
+            Self::ContextDisabled(message) => message,
+            Self::WriterBusy => "Codex is busy",
+            Self::ConversationLocked => "Conversation open elsewhere",
+            Self::ScopeChanged => "Codex could not confirm access to this conversation or workspace",
+            Self::AuthenticationRequired => "Sign-in required",
+        }
+    }
+
     pub(crate) fn message(self) -> String {
         match self {
             Self::Blocked(message) | Self::ModelUnavailable(message) | Self::Retry(message) | Self::WorkspaceCheck(message) => message,
@@ -4408,6 +4469,7 @@ mod tests {
             view: controller.publish.subscribe(),
             queue: controller.publish_queue.subscribe(),
             usage_session: controller.publish_usage_session.subscribe(),
+            last_run_usage: Arc::default(),
         };
         assert!(handle.project_runs(Some("unrelated-project")).is_empty());
         assert_eq!(handle.conversation_run(&entry.id, original_id).unwrap().id, blocked.id);
@@ -4719,6 +4781,17 @@ mod tests {
         assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, initial.workspace);
         assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
 
+        rpc(&server, "fixture/fail-switch-back", json!({"enabled":true})).await.unwrap();
+        checked.clear();
+        let result = controller.try_saved_profile(&saved, &launch, &server, thread, &mut checked, false).await;
+        // A rejected restore must not replace the candidate failure and
+        // prevent the outer scheduler from checking independent profiles.
+        assert!(matches!(result, Err(AttachError::ScopeChanged)));
+        assert_eq!(queue_identity(&server, &launch).await.unwrap().workspace, "business");
+        assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":thread})).await.unwrap()["goal"]["status"], "paused");
+        rpc(&server, "fixture/fail-switch-back", json!({"enabled":false})).await.unwrap();
+        switch_verified_workspace(&server, &initial.login, &initial.workspace).await.unwrap();
+
         rpc(&server, "fixture/deny-workspace-resume", json!({"denied":false})).await.unwrap();
         rpc(&server, "fixture/read-only-workspace", json!({"enabled":true})).await.unwrap();
         checked.clear();
@@ -4757,6 +4830,7 @@ mod tests {
             view: controller.publish.subscribe(),
             queue: controller.publish_queue.subscribe(),
             usage_session: controller.publish_usage_session.subscribe(),
+            last_run_usage: Arc::default(),
         };
         assert!(handle.conversation_run("unrelated-project", thread).is_none());
         let selected = handle.conversation_run(&before.workspace_id, thread).unwrap();
