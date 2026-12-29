@@ -4469,6 +4469,7 @@ mod tests {
             view: controller.publish.subscribe(),
             queue: controller.publish_queue.subscribe(),
             usage_session: controller.publish_usage_session.subscribe(),
+            last_run_usage: Arc::default(),
         };
         assert!(handle.project_runs(Some("unrelated-project")).is_empty());
         assert_eq!(handle.conversation_run(&entry.id, original_id).unwrap().id, blocked.id);
@@ -4829,6 +4830,7 @@ mod tests {
             view: controller.publish.subscribe(),
             queue: controller.publish_queue.subscribe(),
             usage_session: controller.publish_usage_session.subscribe(),
+            last_run_usage: Arc::default(),
         };
         assert!(handle.conversation_run("unrelated-project", thread).is_none());
         let selected = handle.conversation_run(&before.workspace_id, thread).unwrap();
