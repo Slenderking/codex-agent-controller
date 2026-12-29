@@ -179,7 +179,7 @@ pub(crate) async fn controller_profile_login(
         let mut outcome = result.unwrap_or(Err("Codex sign-in timed out."));
         if launch.auth_profile.is_some() && outcome.is_ok() {
             let state = app.state::<AppState>();
-            outcome = check_new_profile(&state, &launch, &login.server, expected_user.as_deref()).await;
+            outcome = check_new_profile(&state, &launch, &login.server, expected_user.as_deref(), &path).await;
         }
         end_login(login, timed_out).await;
         if outcome.is_err() {
@@ -196,6 +196,7 @@ async fn check_new_profile(
     launch: &Launch,
     server: &WorkspaceSession,
     expected_user: Option<&str>,
+    preferences: &Path,
 ) -> Result<(), &'static str> {
     let identity = crate::shared::controller_core::queue_identity(server, launch)
         .await.map_err(|_| "Codex could not verify the new account.")?;
@@ -208,17 +209,48 @@ async fn check_new_profile(
         .filter(|profile| *profile != launch.auth_profile)
         .map(|auth_profile| Launch { auth_profile, preferences: None, ..launch.clone() });
     let matches = stream::iter(probes.map(|other| async move {
-        let Ok(server) = account_server(state, &other).await else { return false };
-        let result = rpc(&server, "accountSession/list", json!({})).await;
+        let Ok(server) = account_server(state, &other).await else { return None };
+        let (sessions, account) = tokio::join!(
+            rpc(&server, "accountSession/list", json!({})),
+            rpc(&server, "account/read", json!({"refreshToken":false})),
+        );
         server.close_owned().await;
-        result.is_ok_and(|list| list["sessions"].as_array().is_some_and(|sessions| {
-            sessions.iter().any(|session| session["userId"].as_str() == Some(user))
-        }))
+        let result = existing_login_status(user, &sessions.ok()?, account.as_ref().ok());
+        (result != ExistingLoginStatus::Absent).then_some((other.auth_profile, result))
     })).buffered(3).collect::<Vec<_>>().await;
-    if matches.into_iter().any(|duplicate| duplicate) {
-        return Err("That account is already signed in. Use the existing account or restore its archived profile.");
+    let page = read_account_page_preferences(preferences).map_err(|_| "Could not read the saved profile settings.")?;
+    let matches: Vec<_> = matches.into_iter().flatten().collect();
+    if let Some((profile, _)) = matches.iter().find(|(_, status)| *status == ExistingLoginStatus::Authenticated) {
+        return Err(if profile.is_some_and(|id| page.archived_profiles.contains(&id)) {
+            "This account is signed in to an archived profile. Restore it under Manage isolated profiles."
+        } else {
+            "This account is already signed in. Select its existing profile in Accounts & Workspaces."
+        });
+    }
+    if matches.iter().any(|(_, status)| *status == ExistingLoginStatus::Unverified) {
+        return Err("Codex could not verify an existing saved login for this account. Refresh Accounts & Workspaces and try again.");
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingLoginStatus {
+    Absent,
+    Authenticated,
+    Unverified,
+}
+
+fn existing_login_status(user: &str, list: &Value, read: Option<&Value>) -> ExistingLoginStatus {
+    let Some(sessions) = list["sessions"].as_array() else { return ExistingLoginStatus::Absent };
+    let mut matching = sessions.iter().filter(|session| session["userId"].as_str() == Some(user));
+    let Some(first) = matching.next() else { return ExistingLoginStatus::Absent };
+    match read.and_then(|read| read.get("account")) {
+        Some(Value::Null) => ExistingLoginStatus::Absent,
+        Some(account) if account["type"] == "chatgpt" && std::iter::once(first).chain(matching).any(|session| {
+            session["sessionId"].as_str().is_some_and(|id| list["activeSessionId"].as_str() == Some(id))
+        }) => ExistingLoginStatus::Authenticated,
+        _ => ExistingLoginStatus::Unverified,
+    }
 }
 
 async fn discard_new_profile(state: &AppState, launch: &Launch, preferences: &Path) {
@@ -460,4 +492,20 @@ pub(super) fn local_profiles(launch: &Launch) -> Vec<Uuid> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| Uuid::parse_str(&entry.file_name().to_string_lossy()).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_saved_session_does_not_reject_a_successful_reconnect() {
+        let list = json!({
+            "activeSessionId":"cached",
+            "sessions":[{"sessionId":"cached","userId":"target"}],
+        });
+        assert!(existing_login_status("target", &list, Some(&json!({"account":null}))) == ExistingLoginStatus::Absent);
+        assert!(existing_login_status("target", &list, None) == ExistingLoginStatus::Unverified);
+        assert!(existing_login_status("target", &list, Some(&json!({"account":{"type":"chatgpt"}}))) == ExistingLoginStatus::Authenticated);
+    }
 }
