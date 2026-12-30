@@ -381,7 +381,7 @@ export function AccountsPage() {
                 <div className="settings-help">
                   {account.active ? "Selected account" : account.authenticated ? "Signed in"
                     : account.sessionId ? "Saved session · activate to verify" : signedOut
-                      ? "Saved profile · Signed out" : "Authentication unverified here"}
+                      ? "Saved profile · Sign-in required" : "Authentication unverified here"}
                   {!account.enabled && " · Execution disabled"}
                   {(account.sessionId || account.lastSeenConnected) && (account.inSharedHome && account.inIsolatedHome
                     ? " · Shared Codex home and isolated profile"
@@ -411,7 +411,7 @@ export function AccountsPage() {
                 <p className="settings-help">{rememberedAction.kind === "reconnect"
                   ? handoff
                     ? <>Finish signing in as {account.email || "the same ChatGPT account"} in the browser.</>
-                    : <>Choose {account.email || "the same ChatGPT account"} in the browser. Reconnecting creates an isolated Codex profile so the Controller can verify the login before keeping it. Existing conversations stay in their original home.</>
+                    : <>Choose {account.email || "the same ChatGPT account"} in the browser. The Controller verifies the sign-in in an isolated Codex profile. Existing conversations stay in their original profiles.</>
                   : "Remove this remembered entry and its workspace preferences. Conversations and sign-ins stay where they are."}</p>
                 {rememberedAction.kind === "reconnect" && loginResult && <div role="status">{loginResult}</div>}
                 {error && <div role="alert" className="controller-error">{error}</div>}
