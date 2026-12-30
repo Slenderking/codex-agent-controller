@@ -1030,11 +1030,12 @@ pub(crate) async fn open_owned_conversation(
     workspace_id: &str,
     thread_id: &str,
     include_turns: bool,
+    cursor: Option<String>,
 ) -> Option<Result<Value, String>> {
     let controller = app.try_state::<ControllerState>()?;
     let handle = controller.handle.as_ref().ok()?;
     let run = handle.conversation_run(workspace_id, thread_id)?;
-    Some(handle.conversation(run, launch(state).await, include_turns).await)
+    Some(handle.conversation(run, launch(state).await, include_turns, cursor).await)
 }
 
 pub(crate) async fn steer_owned_conversation(

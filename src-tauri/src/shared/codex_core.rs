@@ -290,20 +290,39 @@ pub(crate) async fn thread_history_page(
     thread_id: &str,
     cursor: Option<String>,
 ) -> Result<Value, String> {
-    let response = server.send_request("thread/turns/list", json!({
-        "threadId":thread_id,"cursor":cursor,"limit":35,"sortDirection":"desc","itemsView":"full"
-    })).await?;
-    if let Some(rows) = response.pointer("/result/data").and_then(Value::as_array) {
-        let turns: Vec<_> = rows.iter().rev()
-            .map(|row| row.get("turn").unwrap_or(row)).collect();
-        return Ok(json!({"turns":turns,"nextCursor":response["result"]["nextCursor"]}));
+    let legacy_cursor = cursor.as_deref().and_then(|value| value.strip_prefix("legacy:"));
+    if legacy_cursor.is_none() {
+        let response = server.send_request("thread/turns/list", json!({
+            "threadId":thread_id,"cursor":cursor,"limit":HISTORY_PAGE_TURNS,
+            "sortDirection":"desc","itemsView":"full"
+        })).await?;
+        if let Some(rows) = response.pointer("/result/data").and_then(Value::as_array) {
+            let turns: Vec<_> = rows.iter().rev()
+                .map(|row| row.get("turn").unwrap_or(row)).collect();
+            return Ok(json!({"turns":turns,"nextCursor":response["result"]["nextCursor"]}));
+        }
+        if cursor.is_some() || response.pointer("/error/code").and_then(Value::as_i64) != Some(-32601) {
+            return Err(response.pointer("/error/message").and_then(Value::as_str)
+                .unwrap_or("Codex did not return this conversation's history.").to_owned());
+        }
     }
-    if cursor.is_none() && response.pointer("/error/code").and_then(Value::as_i64) == Some(-32601) {
-        let result = server.request_result("thread/read", json!({"threadId":thread_id,"includeTurns":true})).await?;
-        return Ok(json!({"turns":result["thread"]["turns"],"nextCursor":null}));
-    }
-    Err(response.pointer("/error/message").and_then(Value::as_str)
-        .unwrap_or("Codex did not return this conversation's history.").to_owned())
+    let before = legacy_cursor.map(|value| value.parse::<usize>())
+        .transpose().map_err(|_| "Invalid conversation history cursor.")?;
+    let result = server.request_result("thread/read", json!({"threadId":thread_id,"includeTurns":true})).await?;
+    let turns = result.pointer("/thread/turns").and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    Ok(legacy_history_page(turns, before))
+}
+
+const HISTORY_PAGE_TURNS: usize = 10;
+
+fn legacy_history_page(turns: &[Value], before: Option<usize>) -> Value {
+    let end = before.unwrap_or(turns.len()).min(turns.len());
+    let start = end.saturating_sub(HISTORY_PAGE_TURNS);
+    json!({
+        "turns": &turns[start..end],
+        "nextCursor": (start > 0).then(|| format!("legacy:{start}")),
+    })
 }
 
 pub(crate) async fn thread_live_subscribe_core(
@@ -1073,6 +1092,22 @@ pub(crate) async fn get_config_model_core(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_conversation_history_returns_bounded_adjacent_pages() {
+        let turns: Vec<_> = (0..23).map(serde_json::Value::from).collect();
+        let latest = super::legacy_history_page(&turns, None);
+        assert_eq!(latest["nextCursor"], "legacy:13");
+        assert_eq!(latest["turns"], serde_json::json!(&turns[13..]));
+
+        let older = super::legacy_history_page(&turns, Some(13));
+        assert_eq!(older["nextCursor"], "legacy:3");
+        assert_eq!(older["turns"], serde_json::json!(&turns[3..13]));
+
+        let oldest = super::legacy_history_page(&turns, Some(3));
+        assert!(oldest["nextCursor"].is_null());
+        assert_eq!(oldest["turns"], serde_json::json!(&turns[..3]));
+    }
+
     use super::*;
     use serde_json::Value;
 

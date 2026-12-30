@@ -98,7 +98,7 @@ pub(crate) async fn resume_thread(
     app: AppHandle,
 ) -> Result<Value, String> {
     #[cfg(desktop)]
-    if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, true).await {
+    if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, true, None).await {
         return result;
     }
     #[cfg(desktop)]
@@ -124,7 +124,7 @@ pub(crate) async fn read_thread(
     app: AppHandle,
 ) -> Result<Value, String> {
     #[cfg(desktop)]
-    if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, false).await {
+    if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, false, None).await {
         return result;
     }
     if remote_backend::is_remote_mode(&*state).await {

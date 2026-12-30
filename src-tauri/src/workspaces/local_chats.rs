@@ -84,11 +84,14 @@ pub(crate) async fn local_chat_history(
         return Err("Local Codex chats are available in local mode.".into());
     }
     #[cfg(desktop)]
-    if cursor.is_none() {
-        if let Some(result) = crate::controller::open_owned_conversation(&app, &state, &workspace_id, &thread_id, true).await {
-            let thread = result?;
-            return Ok(json!({"turns":thread["result"]["thread"]["turns"],"nextCursor":null}));
-        }
+    if let Some(result) = crate::controller::open_owned_conversation(
+        &app, &state, &workspace_id, &thread_id, true, cursor.clone(),
+    ).await {
+        let mut response = result?;
+        return Ok(json!({
+            "turns": response["result"]["thread"]["turns"].take(),
+            "nextCursor": response["result"]["historyNextCursor"].take(),
+        }));
     }
     let server = get_session_clone(&state.sessions, &workspace_id).await?;
     crate::shared::codex_core::thread_history_page(&server, &thread_id, cursor).await
