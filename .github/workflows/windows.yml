@@ -87,17 +87,14 @@ jobs:
           $binary = if ($env:SAVED_ACCOUNTS_PREVIEW -eq 'true') { 'codex-agent-controller-preview' } else { 'codex-monitor' }
           $title = if ($env:SAVED_ACCOUNTS_PREVIEW -eq 'true') { 'Codex Agent Controller Preview' } else { 'Codex Agent Controller' }
           $exe = Join-Path $installDir "$binary.exe"
-          # A file-only fixture exercises the compatibility check without
-          # installing or injecting an overlay on the CI runner.
-          $programFilesFixture = Join-Path $env:RUNNER_TEMP 'Controller Program Files'
-          $rtssFixture = Join-Path $programFilesFixture 'RivaTuner Statistics Server'
-          New-Item -ItemType Directory -Path $rtssFixture -Force | Out-Null
-          New-Item -ItemType File -Path (Join-Path $rtssFixture 'RTSSHooks64.dll') | Out-Null
+          $webviewData = Join-Path $env:RUNNER_TEMP 'controller-smoke-webview'
           $watchdog = Start-Process -FilePath $exe -ArgumentList '--watchdog' -PassThru -WindowStyle Hidden -Environment @{
-            'ProgramFiles(x86)' = $programFilesFixture
+            WEBVIEW2_USER_DATA_FOLDER = $webviewData
+            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-gpu'
           }
-          function Test-WebViewRunning([int]$hostPid) {
-            $browser = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$hostPid"
+          function Test-WebViewRunning {
+            $browser = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+              Where-Object { $_.CommandLine -like "*$webviewData*" -and $_.CommandLine -notmatch '(?:^|\s)--type=' }
             foreach ($process in $browser) {
               $children = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($process.ProcessId)"
               if ($process.CommandLine -match '(?:^|\s)--disable-gpu(?:\s|$)' -and
@@ -113,13 +110,15 @@ jobs:
               $found = Get-Process -Name $binary -ErrorAction SilentlyContinue |
                 Where-Object { $_.Id -ne $watchdog.Id -and $_.Id -ne $previousPid -and $_.Path -eq $exe -and $_.MainWindowTitle -eq $title } |
                 Select-Object -First 1
-              if ($found -and $found.WaitForInputIdle(1000) -and (Test-WebViewRunning $found.Id)) {
+              if ($found -and $found.WaitForInputIdle(1000) -and (Test-WebViewRunning)) {
                 # The host can stay alive after its WebView process exits.
                 Start-Sleep -Seconds 4
-                if (!$found.HasExited -and (Test-WebViewRunning $found.Id)) { return $found }
+                if (!$found.HasExited -and (Test-WebViewRunning)) { return $found }
               }
             } while ((Get-Date) -lt $deadline)
-            throw 'Application did not maintain a window with a running software-rendered WebView2'
+            $webview = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+              Where-Object { $_.CommandLine -like "*$webviewData*" }
+            throw "Application did not maintain a window with a running software-rendered WebView2 ($(@($webview).Count) WebView2 processes in the test profile)."
           }
           try {
             $first = Wait-ControllerWindow 0
