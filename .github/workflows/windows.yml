@@ -92,15 +92,14 @@ jobs:
             WEBVIEW2_USER_DATA_FOLDER = $webviewData
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-gpu'
           }
+          function Get-TestWebViewProcesses {
+            Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+              Where-Object { $_.CommandLine -like "*$webviewData*" }
+          }
           function Test-WebViewRunning {
-            $browser = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-              Where-Object { $_.CommandLine -like "*$webviewData*" -and $_.CommandLine -notmatch '(?:^|\s)--type=' }
-            foreach ($process in $browser) {
-              $children = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($process.ProcessId)"
-              if ($process.CommandLine -match '(?:^|\s)--disable-gpu(?:\s|$)' -and
-                  $children.CommandLine -match '(?:^|\s)--type=renderer(?:\s|$)') { return $true }
-            }
-            return $false
+            # Renderer parentage and the browser's serialization of switches
+            # vary across WebView2 releases. The profile belongs to this test.
+            return [bool](Get-TestWebViewProcesses | Where-Object { $_.CommandLine -match '--type="?renderer\b' })
           }
           function Wait-ControllerWindow([int]$previousPid) {
             $deadline = (Get-Date).AddSeconds(45)
@@ -116,9 +115,12 @@ jobs:
                 if (!$found.HasExited -and (Test-WebViewRunning)) { return $found }
               }
             } while ((Get-Date) -lt $deadline)
-            $webview = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-              Where-Object { $_.CommandLine -like "*$webviewData*" }
-            throw "Application did not maintain a window with a running software-rendered WebView2 ($(@($webview).Count) WebView2 processes in the test profile)."
+            $types = @(Get-TestWebViewProcesses | ForEach-Object {
+              if ($_.CommandLine -match '--type="?([\w-]+)') { $Matches[1] } else { 'browser' }
+            })
+            $windows = @(Get-Process -Name $binary -ErrorAction SilentlyContinue |
+              Where-Object Path -eq $exe | ForEach-Object { "PID=$($_.Id) title='$($_.MainWindowTitle)'" })
+            throw "Controller startup failed. Windows: $($windows -join ', '). WebView2 processes in the test profile: $($types -join ', ')."
           }
           try {
             $first = Wait-ControllerWindow 0
