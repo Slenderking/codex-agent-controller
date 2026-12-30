@@ -270,15 +270,16 @@ impl ControllerHandle {
     }
 
     pub(crate) async fn active_run_usage(&self) -> Option<Result<Value, String>> {
-        let run_id = self.view.borrow().as_ref().filter(|run| {
+        let (run_id, phase) = self.view.borrow().as_ref().filter(|run| {
             run.intent == RunIntent::Running && !run.terminal()
-        })?.id.clone();
+        }).map(|run| (run.id.clone(), run.phase))?;
         let session = self.usage_session.borrow().clone().filter(|session| session.run_id == run_id);
         let Some(session) = session else {
             let mut snapshot = self.last_run_usage.lock().ok()
                 .and_then(|last| last.as_ref().filter(|(id, _)| id == &run_id).map(|(_, view)| view.clone()))
                 .unwrap_or_else(|| json!({"controllerScope":true}));
             snapshot["controllerWaiting"] = json!(true);
+            snapshot["controllerWaitPhase"] = json!(phase);
             return Some(Ok(snapshot));
         };
         let result = super::codex_core::verified_rate_limits(

@@ -809,11 +809,15 @@ pub(super) async fn verified_rate_limits(
             .as_array()?
             .iter()
             .find(|row| row["sessionId"].as_str() == Some(active))?;
-        Some((active.to_owned(), account["selectedWorkspaceAccountId"].as_str()?.to_owned()))
+        Some((
+            active.to_owned(),
+            account["selectedWorkspaceAccountId"].as_str()?.to_owned(),
+            account["email"].as_str().map(str::to_owned),
+        ))
     };
     let before = active_scope().await;
     if let Some((login, workspace)) = expected {
-        if !before.as_ref().is_some_and(|(active, id)| active == login && id == workspace) {
+        if !before.as_ref().is_some_and(|(active, id, _)| active == login && id == workspace) {
             return Err("The Codex session no longer matches the autonomous run.".into());
         }
     }
@@ -823,7 +827,7 @@ pub(super) async fn verified_rate_limits(
     let account = response.pointer("/result/accountId")
         .or_else(|| response.get("accountId"))
         .and_then(Value::as_str);
-    let workspace_name = if let (Some((login, workspace)), Some(account)) = (&before, account) {
+    let workspace_name = if let (Some((login, workspace, _)), Some(account)) = (&before, account) {
         if workspace != account {
             return Err("Codex returned usage for a different workspace.".into());
         }
@@ -840,6 +844,7 @@ pub(super) async fn verified_rate_limits(
         return Err("The Codex workspace changed during usage refresh.".into());
     }
     let verified = after.is_some() && account.is_some();
+    response["accountEmail"] = json!(after.and_then(|(_, _, email)| email).filter(|_| verified));
     response["workspaceVerified"] = json!(verified);
     response["workspaceName"] = json!(workspace_name);
     response["controllerScope"] = json!(expected.is_some());

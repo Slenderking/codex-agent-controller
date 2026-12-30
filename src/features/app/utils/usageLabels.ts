@@ -36,15 +36,22 @@ export function usageRefreshStatus(snapshot: RateLimitSnapshot | null, now: numb
   });
   const stale = Boolean(snapshot && (snapshot.refreshFailed || !refreshedAt || now - refreshedAt >= 120_000 || resetPassed));
   const verified = snapshot?.workspaceVerified === true;
-  const status = snapshot?.controllerWaiting
-    ? lastRefresh ? "Checking workspaces · Last known usage" : "Checking workspaces for this run"
-    : !lastRefresh ? "Usage unavailable" : stale ? "Stale" : !verified ? "Workspace unverified" : "Last refreshed";
+  const status = !lastRefresh ? "Usage unavailable" : stale ? "Stale" : !verified ? "Workspace unverified" : "Last refreshed";
   return {
     stale,
     verified,
     status: lastRefresh ? `${status} · ${lastRefresh.toLocaleTimeString()}` : status,
     lastRefresh,
   };
+}
+
+export function controllerUsageStatus(snapshot: RateLimitSnapshot | null) {
+  if (!snapshot?.controllerWaiting) return null;
+  const phase = snapshot.controllerWaitPhase;
+  if (phase === "waitingForConversation") return "Run waiting for conversation access";
+  if (phase === "waitingForAuthentication") return "Run waiting for sign-in";
+  if (phase === "waitingForUsage") return "Run waiting for usage";
+  return "Run checking execution workspace";
 }
 
 function formatCreditsLabel(accountRateLimits: RateLimitSnapshot | null) {
