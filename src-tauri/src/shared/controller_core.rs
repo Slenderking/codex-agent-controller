@@ -4844,7 +4844,7 @@ mod tests {
         let input = vec![json!({"type":"text","text":"Check the saved work"})];
         assert!(controller.steer(&before.id, "old-turn", input.clone()).await.is_err());
         controller.steer(&before.id, "adopted-turn", input).await.unwrap();
-        let chat = handle.conversation(selected, launch, true).await.unwrap();
+        let chat = handle.conversation(selected, launch, true, None).await.unwrap();
         assert_eq!(chat["result"]["thread"]["id"], thread);
         assert_eq!(chat["result"]["thread"]["activeTurnId"], "adopted-turn");
         assert_eq!(chat["result"]["thread"]["turns"][0]["items"][0]["content"][0]["text"], "Check the saved work");
