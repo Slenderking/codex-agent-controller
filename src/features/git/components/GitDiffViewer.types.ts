@@ -11,6 +11,7 @@ export type GitDiffViewerItem = {
   displayPath?: string;
   status: string;
   diff: string;
+  previewOmitted?: boolean;
   oldLines?: string[];
   newLines?: string[];
   isImage?: boolean;

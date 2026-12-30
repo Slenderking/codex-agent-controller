@@ -153,11 +153,14 @@ export const DiffCard = memo(function DiffCard({
     if (isLoading) {
       return "Loading diff...";
     }
+    if (entry.previewOmitted) {
+      return "Diff preview omitted because the changes are too large.";
+    }
     if (ignoreWhitespaceChanges && !entry.diff.trim()) {
       return "No non-whitespace changes.";
     }
     return "Diff unavailable.";
-  }, [entry.diff, ignoreWhitespaceChanges, isLoading]);
+  }, [entry.diff, entry.previewOmitted, ignoreWhitespaceChanges, isLoading]);
 
   const parsedLines = useMemo(() => {
     const parsed = parseDiff(entry.diff);

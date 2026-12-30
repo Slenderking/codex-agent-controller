@@ -227,6 +227,45 @@ fn get_git_diffs_omits_global_ignored_paths() {
 }
 
 #[test]
+fn get_git_diffs_bounds_large_workspaces_without_hiding_changed_files() {
+    let (root, _repo) = create_temp_repo();
+    fs::write(root.join("a-small.txt"), "small text\n").expect("write small file");
+    let line = format!("{}\n", "audit fixture ".repeat(20));
+    let medium = line.repeat(5_000);
+    for index in 0..12 {
+        fs::write(root.join(format!("medium-{index:02}.txt")), &medium)
+            .expect("write medium file");
+    }
+    let oversized = root.join("z-large.txt");
+    fs::write(&oversized, line.repeat(10_000)).expect("write large file");
+
+    let workspaces = Mutex::new(HashMap::from([("w1".into(), WorkspaceEntry {
+        id: "w1".into(),
+        name: "w1".into(),
+        path: root.to_string_lossy().into_owned(),
+        kind: WorkspaceKind::Main,
+        parent_id: None,
+        worktree: None,
+        settings: WorkspaceSettings::default(),
+    })]));
+    let runtime = Runtime::new().expect("create tokio runtime");
+    let previews = runtime.block_on(diff::get_git_diffs_inner(
+        &workspaces,
+        &Mutex::new(AppSettings::default()),
+        "w1".into(),
+    )).expect("get diff previews");
+
+    assert_eq!(previews.len(), 14);
+    assert!(previews.iter().any(|entry| entry.path == "a-small.txt"
+        && !entry.preview_omitted && entry.diff.contains("+small text")));
+    assert!(previews.iter().any(|entry| entry.path.starts_with("medium-")
+        && entry.preview_omitted && entry.diff.is_empty() && entry.new_lines.is_none()));
+    assert!(previews.iter().any(|entry| entry.path == "z-large.txt"
+        && entry.preview_omitted && entry.diff.is_empty()));
+    assert!(fs::metadata(&oversized).expect("large file remains").len() > 2_000_000);
+}
+
+#[test]
 fn check_ignore_with_git_respects_negated_rule_for_specific_file() {
     let (root, repo) = create_temp_repo();
 

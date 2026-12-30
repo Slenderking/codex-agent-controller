@@ -111,6 +111,7 @@ export function useGitDiffs(
         path: file.path,
         status: file.status,
         diff: entry?.diff ?? "",
+        previewOmitted: entry?.previewOmitted,
         oldLines: entry?.oldLines,
         newLines: entry?.newLines,
         isImage: entry?.isImage,

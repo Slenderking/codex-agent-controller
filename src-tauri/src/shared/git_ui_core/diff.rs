@@ -21,6 +21,48 @@ use super::context::workspace_entry_for_id;
 const INDEX_SKIP_WORKTREE_FLAG: u16 = 0x4000;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TEXT_DIFF_BYTES: usize = 2 * 1024 * 1024;
+// This result is embedded in an evaluated script by WebView2. Leave room for
+// JSON and JavaScript escaping and for the structured diff objects in the UI.
+const MAX_DIFF_PREVIEW_BATCH_BYTES: usize = 24 * 1024 * 1024;
+
+fn omitted_diff_preview(path: String) -> GitFileDiff {
+    GitFileDiff {
+        path,
+        preview_omitted: true,
+        ..Default::default()
+    }
+}
+
+fn budget_diff_preview(entry: GitFileDiff, remaining: &mut usize) -> GitFileDiff {
+    let lines = entry.old_lines.iter().chain(entry.new_lines.iter())
+        .flatten().map(|line| line.len().saturating_add(3));
+    let images = entry.old_image_data.iter().chain(entry.new_image_data.iter()).map(String::len);
+    let size = lines.chain(images).fold(entry.diff.len(), usize::saturating_add);
+    match remaining.checked_sub(size) {
+        Some(next) => {
+            *remaining = next;
+            entry
+        }
+        None => omitted_diff_preview(entry.path),
+    }
+}
+
+fn commit_preview(status: &str, preview: GitFileDiff) -> GitCommitDiff {
+    GitCommitDiff {
+        path: preview.path,
+        status: status.to_string(),
+        diff: preview.diff,
+        preview_omitted: preview.preview_omitted,
+        old_lines: preview.old_lines,
+        new_lines: preview.new_lines,
+        is_binary: preview.is_binary,
+        is_image: preview.is_image,
+        old_image_data: preview.old_image_data,
+        new_image_data: preview.new_image_data,
+        old_image_mime: preview.old_image_mime,
+        new_image_mime: preview.new_image_mime,
+    }
+}
 
 fn encode_image_base64(data: &[u8]) -> Option<String> {
     if data.len() > MAX_IMAGE_BYTES {
@@ -482,7 +524,8 @@ pub(super) async fn get_git_diffs_inner(
         options
             .include_untracked(true)
             .recurse_untracked_dirs(true)
-            .show_untracked_content(true);
+            .show_untracked_content(true)
+            .max_size(MAX_TEXT_DIFF_BYTES as i64);
         options.ignore_whitespace_change(ignore_whitespace_changes);
 
         let diff = match head_tree.as_ref() {
@@ -501,6 +544,7 @@ pub(super) async fn get_git_diffs_inner(
         let ignored_paths = collect_ignored_paths_with_git(&repo, &diff_paths);
 
         let mut results = Vec::new();
+        let mut preview_bytes = MAX_DIFF_PREVIEW_BATCH_BYTES;
         for (index, delta) in diff.deltas().enumerate() {
             let old_path = delta.old_file().path();
             let new_path = delta.new_file().path();
@@ -520,6 +564,15 @@ pub(super) async fn get_git_diffs_inner(
             let is_image = old_image_mime.is_some() || new_image_mime.is_some();
             let is_deleted = delta.status() == git2::Delta::Deleted;
             let is_added = delta.status() == git2::Delta::Added;
+            let worktree_size = new_path
+                .and_then(|path| fs::metadata(repo_root.join(path)).ok())
+                .map_or(0, |metadata| metadata.len());
+            let file_size = worktree_size.max(delta.old_file().size()).max(delta.new_file().size());
+            if preview_bytes == 0 || (!is_image && file_size > MAX_TEXT_DIFF_BYTES as u64)
+            {
+                results.push(omitted_diff_preview(normalized_path));
+                continue;
+            }
 
             let old_lines = if !is_added {
                 head_tree
@@ -566,18 +619,19 @@ pub(super) async fn get_git_diffs_inner(
                     None
                 };
 
-                results.push(GitFileDiff {
+                results.push(budget_diff_preview(GitFileDiff {
                     path: normalized_path,
                     diff: String::new(),
                     old_lines: None,
                     new_lines: None,
-                    is_binary: true,
-                    is_image: true,
                     old_image_data,
                     new_image_data,
                     old_image_mime: old_image_mime.map(str::to_string),
                     new_image_mime: new_image_mime.map(str::to_string),
-                });
+                    is_binary: true,
+                    is_image: true,
+                    ..Default::default()
+                }, &mut preview_bytes));
                 continue;
             }
 
@@ -595,18 +649,13 @@ pub(super) async fn get_git_diffs_inner(
             if content.trim().is_empty() {
                 continue;
             }
-            results.push(GitFileDiff {
+            results.push(budget_diff_preview(GitFileDiff {
                 path: normalized_path,
                 diff: content,
                 old_lines,
                 new_lines,
-                is_binary: false,
-                is_image: false,
-                old_image_data: None,
-                new_image_data: None,
-                old_image_mime: None,
-                new_image_mime: None,
-            });
+                ..Default::default()
+            }, &mut preview_bytes));
         }
 
         Ok(results)
@@ -636,12 +685,15 @@ pub(super) async fn get_git_commit_diff_inner(
     let parent_tree = commit.parent(0).ok().and_then(|parent| parent.tree().ok());
 
     let mut options = DiffOptions::new();
-    options.ignore_whitespace_change(ignore_whitespace_changes);
+    options
+        .ignore_whitespace_change(ignore_whitespace_changes)
+        .max_size(MAX_TEXT_DIFF_BYTES as i64);
     let diff = repo
         .diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut options))
         .map_err(|e| e.to_string())?;
 
     let mut results = Vec::new();
+    let mut preview_bytes = MAX_DIFF_PREVIEW_BATCH_BYTES;
     for (index, delta) in diff.deltas().enumerate() {
         let old_path = delta.old_file().path();
         let new_path = delta.new_file().path();
@@ -658,6 +710,13 @@ pub(super) async fn get_git_commit_diff_inner(
         let is_image = old_image_mime.is_some() || new_image_mime.is_some();
         let is_deleted = delta.status() == git2::Delta::Deleted;
         let is_added = delta.status() == git2::Delta::Added;
+        let status = status_for_delta(delta.status());
+        let file_size = delta.old_file().size().max(delta.new_file().size());
+        if preview_bytes == 0 || (!is_image && file_size > MAX_TEXT_DIFF_BYTES as u64)
+        {
+            results.push(commit_preview(status, omitted_diff_preview(normalized_path)));
+            continue;
+        }
 
         let old_lines = if !is_added {
             parent_tree
@@ -698,19 +757,17 @@ pub(super) async fn get_git_commit_diff_inner(
                 None
             };
 
-            results.push(GitCommitDiff {
+            let preview = budget_diff_preview(GitFileDiff {
                 path: normalized_path,
-                status: status_for_delta(delta.status()).to_string(),
-                diff: String::new(),
-                old_lines: None,
-                new_lines: None,
                 is_binary: true,
                 is_image: true,
                 old_image_data,
                 new_image_data,
                 old_image_mime: old_image_mime.map(str::to_string),
                 new_image_mime: new_image_mime.map(str::to_string),
-            });
+                ..Default::default()
+            }, &mut preview_bytes);
+            results.push(commit_preview(status, preview));
             continue;
         }
 
@@ -728,19 +785,14 @@ pub(super) async fn get_git_commit_diff_inner(
         if content.trim().is_empty() {
             continue;
         }
-        results.push(GitCommitDiff {
+        let preview = budget_diff_preview(GitFileDiff {
             path: normalized_path,
-            status: status_for_delta(delta.status()).to_string(),
             diff: content,
             old_lines,
             new_lines,
-            is_binary: false,
-            is_image: false,
-            old_image_data: None,
-            new_image_data: None,
-            old_image_mime: None,
-            new_image_mime: None,
-        });
+            ..Default::default()
+        }, &mut preview_bytes);
+        results.push(commit_preview(status, preview));
     }
 
     Ok(results)

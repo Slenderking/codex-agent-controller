@@ -8,10 +8,12 @@ pub(crate) struct GitFileStatus {
     pub(crate) deletions: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct GitFileDiff {
     pub(crate) path: String,
     pub(crate) diff: String,
+    #[serde(default, rename = "previewOmitted")]
+    pub(crate) preview_omitted: bool,
     #[serde(default, rename = "oldLines")]
     pub(crate) old_lines: Option<Vec<String>>,
     #[serde(default, rename = "newLines")]
@@ -35,6 +37,8 @@ pub(crate) struct GitCommitDiff {
     pub(crate) path: String,
     pub(crate) status: String,
     pub(crate) diff: String,
+    #[serde(default, rename = "previewOmitted")]
+    pub(crate) preview_omitted: bool,
     #[serde(default, rename = "oldLines")]
     pub(crate) old_lines: Option<Vec<String>>,
     #[serde(default, rename = "newLines")]
