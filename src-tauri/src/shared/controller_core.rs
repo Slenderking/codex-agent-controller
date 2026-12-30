@@ -240,11 +240,13 @@ impl ControllerHandle {
         active.into_iter().filter(matches).chain(saved).collect()
     }
 
-    pub(crate) async fn conversation(&self, run: RunRecord, launch: Launch, include_turns: bool) -> Result<Value, String> {
+    pub(crate) async fn conversation(
+        &self, run: RunRecord, launch: Launch, include_turns: bool, cursor: Option<String>,
+    ) -> Result<Value, String> {
         let session = self.usage_session.borrow().clone().filter(|session| session.run_id == run.id);
         let response = if let Some(session) = session {
             session.confirm_scope().await?;
-            let result = read_saved_conversation(&session.server, &run, include_turns).await?;
+            let result = read_saved_conversation(&session.server, &run, include_turns, cursor).await?;
             session.confirm_scope().await?;
             let unchanged = self.usage_session.borrow().as_ref().is_some_and(|current| {
                 current.run_id == session.run_id && current.login == session.login
@@ -255,7 +257,7 @@ impl ControllerHandle {
             }
             result
         } else {
-            read_disconnected_conversation(&run, launch, include_turns).await?
+            read_disconnected_conversation(&run, launch, include_turns, cursor).await?
         };
         let latest = run.thread_id.as_deref().and_then(|thread| self.conversation_run(&run.workspace_id, thread))
             .filter(|latest| {
@@ -330,20 +332,25 @@ impl ControllerHandle {
     }
 }
 
-async fn read_saved_conversation(server: &WorkspaceSession, run: &RunRecord, include_turns: bool) -> Result<Value, String> {
+async fn read_saved_conversation(
+    server: &WorkspaceSession, run: &RunRecord, include_turns: bool, cursor: Option<String>,
+) -> Result<Value, String> {
     let thread_id = run.thread_id.as_deref().ok_or("This objective does not have a conversation yet.")?;
     let mut result = rpc(server, "thread/read", json!({
-        "threadId":thread_id,"includeTurns":include_turns,
+        "threadId":thread_id,"includeTurns":false,
     })).await?;
     validate_adopted_thread(&run.worktree, thread_id, &result)?;
-    if include_turns && result["thread"]["turns"].as_array().is_none_or(|turns| turns.is_empty()) {
-        let page = super::codex_core::thread_history_page(server, thread_id, None).await?;
-        result["thread"]["turns"] = page["turns"].clone();
+    if include_turns {
+        let mut page = super::codex_core::thread_history_page(server, thread_id, cursor).await?;
+        result["thread"]["turns"] = page["turns"].take();
+        result["historyNextCursor"] = page["nextCursor"].take();
     }
     Ok(json!({"result":result}))
 }
 
-async fn read_disconnected_conversation(run: &RunRecord, mut launch: Launch, include_turns: bool) -> Result<Value, String> {
+async fn read_disconnected_conversation(
+    run: &RunRecord, mut launch: Launch, include_turns: bool, cursor: Option<String>,
+) -> Result<Value, String> {
     // A disconnected background goal has no writer. Open a short-lived reader
     // under the last verified execution account, using its original index.
     launch.access_mode = "current".into();
@@ -373,7 +380,7 @@ async fn read_disconnected_conversation(run: &RunRecord, mut launch: Launch, inc
             return Err("The saved conversation belongs to a different Codex account or workspace.".into());
         }
         check_project_context(&launch, &before, &run.repo).map_err(AttachError::message)?;
-        let result = read_saved_conversation(&server, run, include_turns).await?;
+        let result = read_saved_conversation(&server, run, include_turns, cursor).await?;
         let after = launch.identity(&server, &home).await.map_err(AttachError::message)?;
         if after.owner != before.owner {
             return Err("The authorized Codex session changed while opening the conversation.".into());
@@ -4837,7 +4844,7 @@ mod tests {
         let input = vec![json!({"type":"text","text":"Check the saved work"})];
         assert!(controller.steer(&before.id, "old-turn", input.clone()).await.is_err());
         controller.steer(&before.id, "adopted-turn", input).await.unwrap();
-        let chat = handle.conversation(selected, launch, true).await.unwrap();
+        let chat = handle.conversation(selected, launch, true, None).await.unwrap();
         assert_eq!(chat["result"]["thread"]["id"], thread);
         assert_eq!(chat["result"]["thread"]["activeTurnId"], "adopted-turn");
         assert_eq!(chat["result"]["thread"]["turns"][0]["items"][0]["content"][0]["text"], "Check the saved work");

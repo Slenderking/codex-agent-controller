@@ -435,6 +435,7 @@ export type GitFileStatus = {
 export type GitFileDiff = {
   path: string;
   diff: string;
+  previewOmitted?: boolean;
   oldLines?: string[];
   newLines?: string[];
   isBinary?: boolean;
@@ -449,6 +450,7 @@ export type GitCommitDiff = {
   path: string;
   status: string;
   diff: string;
+  previewOmitted?: boolean;
   oldLines?: string[];
   newLines?: string[];
   isBinary?: boolean;
