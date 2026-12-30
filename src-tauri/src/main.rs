@@ -10,7 +10,43 @@ fn main() {
     if let Err(err) = fix_path_env::fix() {
         eprintln!("Failed to sync PATH from shell: {err}");
     }
+    #[cfg(windows)]
+    configure_windows_webview();
     codex_monitor_lib::run()
+}
+
+#[cfg(windows)]
+fn configure_windows_webview() {
+    use std::{env, path::PathBuf};
+
+    // RivaTuner can crash WebView2's graphics startup while the native
+    // controller keeps running. Apply the compatibility flag to this process
+    // before Tauri launches WebView2.
+    let rtss_installed = ["ProgramFiles(x86)", "ProgramFiles"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .filter(|root| !root.is_empty())
+        .any(|root| {
+            PathBuf::from(root)
+                .join("RivaTuner Statistics Server")
+                .join("RTSSHooks64.dll")
+                .is_file()
+        });
+    if rtss_installed {
+        const WEBVIEW_ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+        let mut args = env::var_os(WEBVIEW_ARGUMENTS).unwrap_or_default();
+        if !args
+            .to_string_lossy()
+            .split_ascii_whitespace()
+            .any(|arg| arg == "--disable-gpu")
+        {
+            if !args.is_empty() {
+                args.push(" ");
+            }
+            args.push("--disable-gpu");
+            env::set_var(WEBVIEW_ARGUMENTS, args);
+        }
+    }
 }
 
 #[cfg(windows)]
