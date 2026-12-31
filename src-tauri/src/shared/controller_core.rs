@@ -25,6 +25,9 @@ use super::recovery_codex::RecoveryPlan;
 use super::{recovery_codex, recovery_history};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+const TURN_MODEL_CHECK_DELAYED: &str =
+    "Codex is running. The model check did not respond and will be retried.";
+const THREAD_METADATA_TIMEOUT: &str = "thread/read did not respond.";
 const MAX_RETRIES: u8 = 5;
 const MAX_REPAIRS: u8 = 1;
 // Only used when Codex has not supplied a future reset (e.g. unavailable authentication).
@@ -187,6 +190,7 @@ impl ControllerHandle {
         let (publish_queue, queue_view) = watch::channel(queue.clone());
         let (events, notices) = mpsc::channel(128);
         let (publish_usage_session, usage_session) = watch::channel(None);
+        store.diagnostic("controller_started", None, run.as_ref());
         let controller = Controller {
             run,
             queue,
@@ -203,6 +207,7 @@ impl ControllerHandle {
             goal_attached: false,
             publish_usage_session,
             verification: None,
+            turn_model_check: None,
             recovery: None,
         };
         tauri::async_runtime::spawn(controller.serve(inbox, notices));
@@ -437,6 +442,10 @@ enum Notice {
         quota: bool,
         model_unavailable: bool,
     },
+    TurnModel {
+        id: String,
+        result: Option<Result<Value, String>>,
+    },
     Activity(&'static str),
     Interaction,
     ToolApproval,
@@ -531,6 +540,7 @@ struct Controller {
     goal_attached: bool,
     publish_usage_session: watch::Sender<Option<UsageSession>>,
     verification: Option<tokio::task::JoinHandle<()>>,
+    turn_model_check: Option<tokio::task::JoinHandle<()>>,
     recovery: Option<(String, Option<oneshot::Sender<()>>)>,
 }
 
@@ -684,11 +694,17 @@ impl Controller {
             tokio::select! {
                 biased;
                 command = commands.recv() => {
-                    let Some((command, reply)) = command else { break };
+                    let Some((command, reply)) = command else {
+                        self.store.diagnostic("controller_stopped", Some("command channel closed"), self.run.as_ref());
+                        break;
+                    };
                     let quit = matches!(command, RunCommand::Quit);
                     let result = self.apply(command).await;
                     let _ = reply.send(result);
-                    if quit { break; }
+                    if quit {
+                        self.store.diagnostic("controller_stopped", Some("quit requested"), self.run.as_ref());
+                        break;
+                    }
                 }
                 Some((connection, notice)) = notices.recv() => {
                     if connection != self.connection { continue; }
@@ -708,9 +724,15 @@ impl Controller {
     }
 
     fn save(&mut self, apply: impl FnOnce(&mut RunRecord)) -> Result<(), String> {
-        let mut candidate = self.run()?.clone();
+        let previous = self.run()?;
+        let mut candidate = previous.clone();
         apply(&mut candidate);
         self.store.save(&candidate)?;
+        if previous.phase != candidate.phase || previous.intent != candidate.intent
+            || previous.turn_id != candidate.turn_id
+        {
+            self.store.diagnostic("checkpoint_changed", None, Some(&candidate));
+        }
         self.run = Some(candidate.clone());
         self.publish.send_replace(Some(candidate));
         Ok(())
@@ -1725,11 +1747,17 @@ impl Controller {
             return;
         }
         if self.server.is_none() {
+            self.store.diagnostic("attach_attempt", None, Some(run));
             match self.attach().await {
-                Ok(()) => {}
+                Ok(()) => {
+                    if self.goal_attached {
+                        self.store.diagnostic("goal_attached", None, self.run.as_ref());
+                    }
+                }
                 Err(AttachError::Blocked(error) | AttachError::ModelUnavailable(error)) => self.block(error).await,
                 Err(AttachError::Retry(error) | AttachError::WorkspaceCheck(error)) => self.retry(error).await,
                 Err(AttachError::ConversationLocked) => {
+                    self.store.diagnostic("attach_wait", Some("another Codex writer holds the conversation"), self.run.as_ref());
                     self.disconnect().await;
                     if let Err(error) = self.save(|run| {
                         run.phase = RunPhase::WaitingForConversation;
@@ -2641,7 +2669,7 @@ impl Controller {
             self.save(|run| run.tokens_used = tokens)?;
         }
         match goal["status"].as_str() {
-            Some("active") => {}
+            Some("active") => self.check_turn_model(),
             Some("complete") if run.turn_id.is_none() => {
                 let info = rpc(
                     &server,
@@ -2719,6 +2747,34 @@ impl Controller {
         self.retry(detail.into()).await;
     }
 
+    fn check_turn_model(&mut self) {
+        if self.turn_model_check.is_some() {
+            return;
+        }
+        let Some(run) = self.run.as_ref().filter(|run| run.spec.model_settings.is_some()) else {
+            return;
+        };
+        let (Some(thread), Some(id), Some(server)) =
+            (run.thread_id.clone(), run.turn_id.clone(), self.server.clone())
+        else {
+            return;
+        };
+        let events = self.events.clone();
+        let connection = self.connection;
+        self.turn_model_check = Some(tokio::spawn(async move {
+            let result = timeout(RPC_TIMEOUT, server.request_result("thread/read", json!({
+                "threadId": thread, "includeTurns": false,
+            }))).await.ok();
+            let _ = events.send((connection, Notice::TurnModel { id, result })).await;
+        }));
+    }
+
+    fn cancel_turn_model_check(&mut self) {
+        if let Some(check) = self.turn_model_check.take() {
+            check.abort();
+        }
+    }
+
     async fn notice(&mut self, notice: Notice) -> Result<(), String> {
         let notice = match notice {
             Notice::Recovery { id, result } => return self.finish_recovery(&id, result),
@@ -2730,33 +2786,47 @@ impl Controller {
         }
         match notice {
             Notice::TurnStarted { thread, id } if run.thread_id.as_deref() == Some(thread.as_str()) => {
+                self.cancel_turn_model_check();
                 self.save(|run| {
                     run.turn_id = Some(id);
+                    run.retries = 0;
                     run.detail = "Codex started a goal turn.".into();
                 })?;
-                let run = self.run()?;
-                if run.spec.model_settings.is_some() {
-                    // A loaded conversation can be changed by another client
-                    // between attachment and the next native goal turn.
-                    let server = self.server.as_ref().ok_or("Codex session closed.")?;
-                    let read = rpc(server, "thread/read", json!({
-                        "threadId": thread, "includeTurns": false,
-                    })).await?;
-                    let current = &read["thread"];
-                    if current["id"] != thread || current["model"].as_str() != run.model.as_deref()
-                        || current["reasoningEffort"].as_str() != run.reasoning_effort.as_deref()
-                    {
-                        self.save(|run| {
-                            run.model = None;
-                            run.reasoning_effort = None;
-                        })?;
-                        return Err("The active conversation no longer confirms the selected model and reasoning effort. Resume to reapply the objective preferences.".into());
+                self.check_turn_model();
+            }
+            Notice::TurnModel { id, result } if run.turn_id.as_deref() == Some(id.as_str()) => {
+                let Some(read) = result else {
+                    // A delayed metadata read does not prove that the model
+                    // changed. Keep reading lifecycle events while the next
+                    // successful goal heartbeat schedules another check.
+                    let show_delay = run.detail != TURN_MODEL_CHECK_DELAYED;
+                    self.store.diagnostic("model_check_delayed", Some("thread/read timeout"), Some(run));
+                    self.cancel_turn_model_check();
+                    if show_delay {
+                        self.save(|run| run.detail = TURN_MODEL_CHECK_DELAYED.into())?;
                     }
+                    return Ok(());
+                };
+                let read = read?;
+                let current = &read["thread"];
+                if current["id"].as_str() != run.thread_id.as_deref()
+                    || current["model"].as_str() != run.model.as_deref()
+                    || current["reasoningEffort"].as_str() != run.reasoning_effort.as_deref()
+                {
+                    self.save(|run| {
+                        run.model = None;
+                        run.reasoning_effort = None;
+                    })?;
+                    return Err("The active conversation no longer confirms the selected model and reasoning effort. Resume to reapply the objective preferences.".into());
+                }
+                if run.detail == TURN_MODEL_CHECK_DELAYED {
+                    self.save(|run| run.detail = "Codex is working toward the objective.".into())?;
                 }
             }
             Notice::TurnEnded { thread, id, status, quota, model_unavailable }
                 if run.thread_id.as_deref() == Some(thread.as_str())
                     && run.turn_id.as_deref().is_none_or(|active| active == id) => {
+                self.cancel_turn_model_check();
                 self.save(|run| run.turn_id = None)?;
                 if quota {
                     self.refresh_usage_wait().await?;
@@ -2870,6 +2940,14 @@ impl Controller {
     }
 
     async fn retry(&mut self, detail: String) {
+        let reason = match detail.as_str() {
+            THREAD_METADATA_TIMEOUT => "thread/read timeout",
+            "thread/goal/get did not respond." => "thread/goal/get timeout",
+            "account/read did not respond." => "account/read timeout",
+            "The Codex child process exited." => "Codex process exited",
+            _ => "Codex request or turn needs recovery",
+        };
+        let fresh_session = self.recover_stalled_shared_session(&detail).await;
         self.quiesce().await;
         let Ok(run) = self.run() else { return };
         if run.pending.is_some() {
@@ -2879,13 +2957,64 @@ impl Controller {
         let result = self.save(|run| {
             run.retries = run.retries.saturating_add(1).min(MAX_RETRIES);
             let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0] % 5);
-            run.next_retry_at = Some(now() + (10 << (run.retries - 1)) + jitter);
+            let delay = if fresh_session { 1 } else { (10 << (run.retries - 1)) + jitter };
+            run.next_retry_at = Some(now() + delay);
             run.phase = RunPhase::Reconnecting;
-            run.detail = detail;
+            run.detail = if fresh_session {
+                run.turn_id = None;
+                "The controller restarted its stalled Codex session and will reopen the original conversation.".into()
+            } else {
+                detail
+            };
         });
         if let Err(error) = result {
             self.block(error).await;
+        } else {
+            self.store.diagnostic("retry_scheduled", Some(reason), self.run.as_ref());
         }
+    }
+
+    async fn recover_stalled_shared_session(&self, detail: &str) -> bool {
+        let (Some(server), Ok(run)) = (&self.server, self.run()) else {
+            return false;
+        };
+        let Some(thread) = run.thread_id.as_deref() else {
+            return false;
+        };
+        if self.borrowed_events.is_none() || run.pending.is_some() || run.retries < 2
+            || detail != THREAD_METADATA_TIMEOUT || run.detail != THREAD_METADATA_TIMEOUT
+        {
+            return false;
+        }
+        let mut launch = self.launch.clone();
+        launch.auth_profile = None;
+        let Ok(home) = launch.home() else { return false };
+        let Ok(scope) = launch.identity(server, &home).await else { return false };
+        if run.execution_owner() != Some(scope.owner.as_str())
+            || check_project_context(&launch, &scope, &run.repo).is_err()
+        {
+            self.store.diagnostic("session_retained", Some("execution context did not match"), Some(run));
+            return false;
+        }
+        let Ok(turns) = rpc(server, "thread/turns/list", json!({
+            "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
+        })).await else {
+            self.store.diagnostic("session_retained", Some("latest native turn could not be verified"), Some(run));
+            return false;
+        };
+        let Ok(loaded) = rpc(server, "thread/loaded/list", json!({"limit": 2})).await else {
+            self.store.diagnostic("session_retained", Some("loaded conversations could not be verified"), Some(run));
+            return false;
+        };
+        // This is the controller's own app-server. Only recycle it if the
+        // exact objective is its sole loaded thread and the latest turn ended.
+        if !can_recycle_shared_session(thread, &turns, &loaded) {
+            self.store.diagnostic("session_retained", Some("the objective was active or was not confirmed to be the only loaded conversation"), Some(run));
+            return false;
+        }
+        server.close_owned().await;
+        self.store.diagnostic("session_restarted", Some("repeated thread/read timeout with no active turn"), Some(run));
+        true
     }
 
     async fn refresh_usage_wait(&mut self) -> Result<(), String> {
@@ -2980,6 +3109,7 @@ impl Controller {
     }
 
     async fn disconnect(&mut self) {
+        self.cancel_turn_model_check();
         self.publish_usage_session.send_replace(None);
         if let Some(verification) = self.verification.take() {
             verification.abort();
@@ -2998,6 +3128,18 @@ impl Controller {
         self.goal_attached = false;
         self.connection = self.connection.wrapping_add(1);
     }
+}
+
+fn can_recycle_shared_session(thread: &str, turns: &Value, loaded: &Value) -> bool {
+    let only_objective = loaded.get("nextCursor").is_some_and(Value::is_null)
+        && loaded["data"].as_array().is_some_and(|ids| {
+            ids.len() == 1 && ids[0].as_str() == Some(thread)
+        });
+    let turn = &turns["data"][0];
+    let turn = turn.get("turn").unwrap_or(turn);
+    only_objective
+        && turn["id"].as_str().is_some_and(|id| !id.is_empty())
+        && matches!(turn["status"].as_str(), Some("completed" | "interrupted" | "failed"))
 }
 
 fn is_tool_approval(message: &Value) -> bool {
@@ -3930,6 +4072,18 @@ mod tests {
     use crate::shared::git_core::run_git_command;
 
     #[test]
+    fn shared_session_recovery_requires_a_finished_turn_and_no_other_loaded_thread() {
+        let loaded = json!({"data":["audit"],"nextCursor":null});
+        let idle = json!({"data":[{"id":"turn-1","status":"completed"}]});
+        let busy = json!({"data":[{"id":"turn-2","status":"inProgress"}]});
+        assert!(can_recycle_shared_session("audit", &idle, &loaded));
+        assert!(!can_recycle_shared_session("audit", &busy, &loaded));
+        assert!(!can_recycle_shared_session("audit", &json!({"data":[]}), &loaded));
+        assert!(!can_recycle_shared_session("audit", &idle, &json!({"data":["audit","chat"],"nextCursor":null})));
+        assert!(!can_recycle_shared_session("audit", &idle, &json!({"data":["audit"],"nextCursor":"more"})));
+    }
+
+    #[test]
     fn usage_checks_wait_for_both_exhausted_windows_and_use_provider_reset() {
         let at = 1000;
         let report = |five, week| json!({"rateLimits": {
@@ -4103,6 +4257,7 @@ mod tests {
                 goal_attached: false,
                 publish_usage_session: watch::channel(None).0,
                 verification: None,
+                turn_model_check: None,
                 recovery: None,
             },
             rx,
@@ -4329,8 +4484,32 @@ mod tests {
             }
             panic!("The adopted native goal did not start a turn");
         }).await.unwrap();
+        rpc(&server, "fixture/thread-read-unavailable", json!({"enabled":true})).await.unwrap();
         controller.notice(notice).await.unwrap();
         assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
+        async fn next_model_check(receiver: &mut mpsc::Receiver<(u64, Notice)>) -> Notice {
+            while let Some((_, notice)) = receiver.recv().await {
+                if matches!(notice, Notice::TurnModel { .. }) {
+                    return notice;
+                }
+            }
+            panic!("The turn model check did not publish its result");
+        }
+        let failed_check = timeout(RPC_TIMEOUT + Duration::from_secs(5), next_model_check(&mut notices)).await.unwrap();
+        assert!(matches!(failed_check, Notice::TurnModel { result: None, .. }));
+        controller.notice(failed_check).await.unwrap();
+        let waiting = controller.store.load().unwrap().unwrap();
+        assert_eq!(waiting.intent, RunIntent::Running);
+        assert_eq!(waiting.phase, RunPhase::Running);
+        assert_eq!(waiting.detail, TURN_MODEL_CHECK_DELAYED);
+        assert_eq!(waiting.thread_id.as_deref(), Some(original_id));
+        assert_eq!(waiting.turn_id.as_deref(), Some("adopted-turn"));
+        rpc(&server, "fixture/thread-read-unavailable", json!({"enabled":false})).await.unwrap();
+        controller.observe().await.unwrap();
+        let fresh_check = timeout(Duration::from_secs(5), next_model_check(&mut notices)).await.unwrap();
+        controller.notice(fresh_check).await.unwrap();
+        assert_eq!(controller.run().unwrap().model.as_deref(), Some("project-model"));
+        assert_ne!(controller.run().unwrap().detail, TURN_MODEL_CHECK_DELAYED);
         let approved_owner = controller.run().unwrap().owner.clone();
         let params = thread_params(controller.run().unwrap(), true);
         assert_eq!(params["approvalPolicy"], "never");

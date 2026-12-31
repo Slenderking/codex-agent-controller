@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::project_queue::ProjectQueue;
 
+const RECOVERY_LOG_BYTES: u64 = 256 * 1024;
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspacePreferences {
@@ -530,6 +532,40 @@ impl RunStore {
         Ok(Self { root, _lock: lock })
     }
 
+    pub(crate) fn diagnostic(
+        &self,
+        event: &'static str,
+        reason: Option<&'static str>,
+        run: Option<&RunRecord>,
+    ) {
+        let entry = serde_json::json!({
+            "at": chrono::Utc::now().to_rfc3339(),
+            "controllerPid": std::process::id(),
+            "event": event,
+            "reason": reason,
+            "runId": run.map(|run| &run.id),
+            "threadId": run.and_then(|run| diagnostic_id(run.thread_id.as_deref())),
+            "turnId": run.and_then(|run| diagnostic_id(run.turn_id.as_deref())),
+            "phase": run.map(|run| run.phase),
+            "intent": run.map(|run| &run.intent),
+            "retry": run.map(|run| run.retries),
+            "nextRetryAt": run.and_then(|run| run.next_retry_at),
+        });
+        let log = self.root.join("recovery.jsonl");
+        let line = format!("{entry}\n");
+        let result = (|| -> std::io::Result<()> {
+            if fs::metadata(&log).is_ok_and(|info| {
+                info.len().saturating_add(line.len() as u64) > RECOVERY_LOG_BYTES
+            }) {
+                fs::rename(&log, self.root.join("recovery.previous.jsonl"))?;
+            }
+            OpenOptions::new().create(true).append(true).open(log)?.write_all(line.as_bytes())
+        })();
+        if result.is_err() {
+            eprintln!("Could not write the controller's local recovery log.");
+        }
+    }
+
     pub(crate) fn load(&self) -> Result<Option<RunRecord>, String> {
         let active = self.root.join("active.json");
         let bytes = match fs::read(&active) {
@@ -678,6 +714,10 @@ impl RunStore {
     }
 }
 
+fn diagnostic_id(value: Option<&str>) -> Option<&str> {
+    value.filter(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
 pub(crate) fn read_account_execution_history(
     root: &std::path::Path,
 ) -> Vec<AccountExecutionHistoryEntry> {
@@ -797,6 +837,24 @@ fn storage_error(error: std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_log_rotates_and_keeps_structured_events() {
+        let root = std::env::temp_dir().join(format!("controller-log-{}", uuid::Uuid::new_v4()));
+        let store = RunStore::open(root.clone()).unwrap();
+        let path = root.join("recovery.jsonl");
+        let previous = root.join("recovery.previous.jsonl");
+        fs::write(&previous, "older log").unwrap();
+        fs::write(&path, vec![b'x'; RECOVERY_LOG_BYTES as usize]).unwrap();
+        store.diagnostic("retry_scheduled", Some("thread/read timeout"), None);
+        assert_eq!(fs::metadata(previous).unwrap().len(), RECOVERY_LOG_BYTES);
+        let line: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(line["event"], "retry_scheduled");
+        assert_eq!(line["reason"], "thread/read timeout");
+        assert_eq!(line["controllerPid"], std::process::id());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn goal_includes_the_exact_verification_arguments() {

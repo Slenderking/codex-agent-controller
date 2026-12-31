@@ -14,6 +14,7 @@ let user = "fixture-user";
 const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let originalThreadActive = false;
+let threadReadUnavailable = false;
 let denyWorkspaceResume = false;
 let failSwitchBack = false;
 let readOnlyWorkspace = false;
@@ -35,6 +36,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { userAgent: "controller fixture" });
       break;
     case "thread/read":
+      if (threadReadUnavailable) break;
       original.status.type = originalThreadActive ? "active" : "idle";
       original.model = loadedModel;
       original.reasoningEffort = loadedEffort;
@@ -47,6 +49,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "thread/loaded/list":
       respond(id, { data: [], nextCursor: null });
+      break;
+    case "fixture/thread-read-unavailable":
+      threadReadUnavailable = params.enabled;
+      respond(id, {});
       break;
     case "thread/settings/update":
       if (!adopt || params.threadId !== originalThread || params.sandboxPolicy || params.approvalPolicy || originalThreadActive) {
