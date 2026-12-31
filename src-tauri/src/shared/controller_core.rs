@@ -25,6 +25,8 @@ use super::recovery_codex::RecoveryPlan;
 use super::{recovery_codex, recovery_history};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+const TURN_MODEL_CHECK_DELAYED: &str =
+    "Codex is running. The model check did not respond and will be retried.";
 const MAX_RETRIES: u8 = 5;
 const MAX_REPAIRS: u8 = 1;
 // Only used when Codex has not supplied a future reset (e.g. unavailable authentication).
@@ -203,6 +205,7 @@ impl ControllerHandle {
             goal_attached: false,
             publish_usage_session,
             verification: None,
+            turn_model_check: None,
             recovery: None,
         };
         tauri::async_runtime::spawn(controller.serve(inbox, notices));
@@ -437,6 +440,10 @@ enum Notice {
         quota: bool,
         model_unavailable: bool,
     },
+    TurnModel {
+        id: String,
+        result: Option<Result<Value, String>>,
+    },
     Activity(&'static str),
     Interaction,
     ToolApproval,
@@ -531,6 +538,7 @@ struct Controller {
     goal_attached: bool,
     publish_usage_session: watch::Sender<Option<UsageSession>>,
     verification: Option<tokio::task::JoinHandle<()>>,
+    turn_model_check: Option<tokio::task::JoinHandle<()>>,
     recovery: Option<(String, Option<oneshot::Sender<()>>)>,
 }
 
@@ -2641,7 +2649,7 @@ impl Controller {
             self.save(|run| run.tokens_used = tokens)?;
         }
         match goal["status"].as_str() {
-            Some("active") => {}
+            Some("active") => self.check_turn_model(),
             Some("complete") if run.turn_id.is_none() => {
                 let info = rpc(
                     &server,
@@ -2719,6 +2727,34 @@ impl Controller {
         self.retry(detail.into()).await;
     }
 
+    fn check_turn_model(&mut self) {
+        if self.turn_model_check.is_some() {
+            return;
+        }
+        let Some(run) = self.run.as_ref().filter(|run| run.spec.model_settings.is_some()) else {
+            return;
+        };
+        let (Some(thread), Some(id), Some(server)) =
+            (run.thread_id.clone(), run.turn_id.clone(), self.server.clone())
+        else {
+            return;
+        };
+        let events = self.events.clone();
+        let connection = self.connection;
+        self.turn_model_check = Some(tokio::spawn(async move {
+            let result = timeout(RPC_TIMEOUT, server.request_result("thread/read", json!({
+                "threadId": thread, "includeTurns": false,
+            }))).await.ok();
+            let _ = events.send((connection, Notice::TurnModel { id, result })).await;
+        }));
+    }
+
+    fn cancel_turn_model_check(&mut self) {
+        if let Some(check) = self.turn_model_check.take() {
+            check.abort();
+        }
+    }
+
     async fn notice(&mut self, notice: Notice) -> Result<(), String> {
         let notice = match notice {
             Notice::Recovery { id, result } => return self.finish_recovery(&id, result),
@@ -2730,33 +2766,46 @@ impl Controller {
         }
         match notice {
             Notice::TurnStarted { thread, id } if run.thread_id.as_deref() == Some(thread.as_str()) => {
+                self.cancel_turn_model_check();
                 self.save(|run| {
                     run.turn_id = Some(id);
+                    run.retries = 0;
                     run.detail = "Codex started a goal turn.".into();
                 })?;
-                let run = self.run()?;
-                if run.spec.model_settings.is_some() {
-                    // A loaded conversation can be changed by another client
-                    // between attachment and the next native goal turn.
-                    let server = self.server.as_ref().ok_or("Codex session closed.")?;
-                    let read = rpc(server, "thread/read", json!({
-                        "threadId": thread, "includeTurns": false,
-                    })).await?;
-                    let current = &read["thread"];
-                    if current["id"] != thread || current["model"].as_str() != run.model.as_deref()
-                        || current["reasoningEffort"].as_str() != run.reasoning_effort.as_deref()
-                    {
-                        self.save(|run| {
-                            run.model = None;
-                            run.reasoning_effort = None;
-                        })?;
-                        return Err("The active conversation no longer confirms the selected model and reasoning effort. Resume to reapply the objective preferences.".into());
+                self.check_turn_model();
+            }
+            Notice::TurnModel { id, result } if run.turn_id.as_deref() == Some(id.as_str()) => {
+                let Some(read) = result else {
+                    // A delayed metadata read does not prove that the model
+                    // changed. Keep reading lifecycle events while the next
+                    // successful goal heartbeat schedules another check.
+                    let show_delay = run.detail != TURN_MODEL_CHECK_DELAYED;
+                    self.cancel_turn_model_check();
+                    if show_delay {
+                        self.save(|run| run.detail = TURN_MODEL_CHECK_DELAYED.into())?;
                     }
+                    return Ok(());
+                };
+                let read = read?;
+                let current = &read["thread"];
+                if current["id"].as_str() != run.thread_id.as_deref()
+                    || current["model"].as_str() != run.model.as_deref()
+                    || current["reasoningEffort"].as_str() != run.reasoning_effort.as_deref()
+                {
+                    self.save(|run| {
+                        run.model = None;
+                        run.reasoning_effort = None;
+                    })?;
+                    return Err("The active conversation no longer confirms the selected model and reasoning effort. Resume to reapply the objective preferences.".into());
+                }
+                if run.detail == TURN_MODEL_CHECK_DELAYED {
+                    self.save(|run| run.detail = "Codex is working toward the objective.".into())?;
                 }
             }
             Notice::TurnEnded { thread, id, status, quota, model_unavailable }
                 if run.thread_id.as_deref() == Some(thread.as_str())
                     && run.turn_id.as_deref().is_none_or(|active| active == id) => {
+                self.cancel_turn_model_check();
                 self.save(|run| run.turn_id = None)?;
                 if quota {
                     self.refresh_usage_wait().await?;
@@ -2980,6 +3029,7 @@ impl Controller {
     }
 
     async fn disconnect(&mut self) {
+        self.cancel_turn_model_check();
         self.publish_usage_session.send_replace(None);
         if let Some(verification) = self.verification.take() {
             verification.abort();
@@ -4103,6 +4153,7 @@ mod tests {
                 goal_attached: false,
                 publish_usage_session: watch::channel(None).0,
                 verification: None,
+                turn_model_check: None,
                 recovery: None,
             },
             rx,
@@ -4329,8 +4380,32 @@ mod tests {
             }
             panic!("The adopted native goal did not start a turn");
         }).await.unwrap();
+        rpc(&server, "fixture/thread-read-unavailable", json!({"enabled":true})).await.unwrap();
         controller.notice(notice).await.unwrap();
         assert_eq!(controller.run().unwrap().turn_id.as_deref(), Some("adopted-turn"));
+        async fn next_model_check(receiver: &mut mpsc::Receiver<(u64, Notice)>) -> Notice {
+            while let Some((_, notice)) = receiver.recv().await {
+                if matches!(notice, Notice::TurnModel { .. }) {
+                    return notice;
+                }
+            }
+            panic!("The turn model check did not publish its result");
+        }
+        let failed_check = timeout(RPC_TIMEOUT + Duration::from_secs(5), next_model_check(&mut notices)).await.unwrap();
+        assert!(matches!(failed_check, Notice::TurnModel { result: None, .. }));
+        controller.notice(failed_check).await.unwrap();
+        let waiting = controller.store.load().unwrap().unwrap();
+        assert_eq!(waiting.intent, RunIntent::Running);
+        assert_eq!(waiting.phase, RunPhase::Running);
+        assert_eq!(waiting.detail, TURN_MODEL_CHECK_DELAYED);
+        assert_eq!(waiting.thread_id.as_deref(), Some(original_id));
+        assert_eq!(waiting.turn_id.as_deref(), Some("adopted-turn"));
+        rpc(&server, "fixture/thread-read-unavailable", json!({"enabled":false})).await.unwrap();
+        controller.observe().await.unwrap();
+        let fresh_check = timeout(Duration::from_secs(5), next_model_check(&mut notices)).await.unwrap();
+        controller.notice(fresh_check).await.unwrap();
+        assert_eq!(controller.run().unwrap().model.as_deref(), Some("project-model"));
+        assert_ne!(controller.run().unwrap().detail, TURN_MODEL_CHECK_DELAYED);
         let approved_owner = controller.run().unwrap().owner.clone();
         let params = thread_params(controller.run().unwrap(), true);
         assert_eq!(params["approvalPolicy"], "never");
