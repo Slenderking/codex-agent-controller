@@ -27,6 +27,7 @@ use super::{recovery_codex, recovery_history};
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const TURN_MODEL_CHECK_DELAYED: &str =
     "Codex is running. The model check did not respond and will be retried.";
+const THREAD_METADATA_TIMEOUT: &str = "thread/read did not respond.";
 const MAX_RETRIES: u8 = 5;
 const MAX_REPAIRS: u8 = 1;
 // Only used when Codex has not supplied a future reset (e.g. unavailable authentication).
@@ -2919,6 +2920,7 @@ impl Controller {
     }
 
     async fn retry(&mut self, detail: String) {
+        let fresh_session = self.recover_stalled_shared_session(&detail).await;
         self.quiesce().await;
         let Ok(run) = self.run() else { return };
         if run.pending.is_some() {
@@ -2928,13 +2930,55 @@ impl Controller {
         let result = self.save(|run| {
             run.retries = run.retries.saturating_add(1).min(MAX_RETRIES);
             let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0] % 5);
-            run.next_retry_at = Some(now() + (10 << (run.retries - 1)) + jitter);
+            let delay = if fresh_session { 1 } else { (10 << (run.retries - 1)) + jitter };
+            run.next_retry_at = Some(now() + delay);
             run.phase = RunPhase::Reconnecting;
-            run.detail = detail;
+            run.detail = if fresh_session {
+                run.turn_id = None;
+                "The controller restarted its stalled Codex session and will reopen the original conversation.".into()
+            } else {
+                detail
+            };
         });
         if let Err(error) = result {
             self.block(error).await;
         }
+    }
+
+    async fn recover_stalled_shared_session(&self, detail: &str) -> bool {
+        let (Some(server), Ok(run)) = (&self.server, self.run()) else {
+            return false;
+        };
+        let Some(thread) = run.thread_id.as_deref() else {
+            return false;
+        };
+        if self.borrowed_events.is_none() || run.pending.is_some() || run.retries < 2
+            || detail != THREAD_METADATA_TIMEOUT || run.detail != THREAD_METADATA_TIMEOUT
+        {
+            return false;
+        }
+        let mut launch = self.launch.clone();
+        launch.auth_profile = None;
+        let Ok(home) = launch.home() else { return false };
+        let Ok(scope) = launch.identity(server, &home).await else { return false };
+        if run.execution_owner() != Some(scope.owner.as_str())
+            || check_project_context(&launch, &scope, &run.repo).is_err()
+        {
+            return false;
+        }
+        let Ok(turns) = rpc(server, "thread/turns/list", json!({
+            "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
+        })).await else { return false };
+        let Ok(loaded) = rpc(server, "thread/loaded/list", json!({"limit": 2})).await else {
+            return false;
+        };
+        // This is the controller's own app-server. Only recycle it if the
+        // exact objective is its sole loaded thread and the latest turn ended.
+        if !can_recycle_shared_session(thread, &turns, &loaded) {
+            return false;
+        }
+        server.close_owned().await;
+        true
     }
 
     async fn refresh_usage_wait(&mut self) -> Result<(), String> {
@@ -3048,6 +3092,18 @@ impl Controller {
         self.goal_attached = false;
         self.connection = self.connection.wrapping_add(1);
     }
+}
+
+fn can_recycle_shared_session(thread: &str, turns: &Value, loaded: &Value) -> bool {
+    let only_objective = loaded.get("nextCursor").is_some_and(Value::is_null)
+        && loaded["data"].as_array().is_some_and(|ids| {
+            ids.len() == 1 && ids[0].as_str() == Some(thread)
+        });
+    let turn = &turns["data"][0];
+    let turn = turn.get("turn").unwrap_or(turn);
+    only_objective
+        && turn["id"].as_str().is_some_and(|id| !id.is_empty())
+        && matches!(turn["status"].as_str(), Some("completed" | "interrupted" | "failed"))
 }
 
 fn is_tool_approval(message: &Value) -> bool {
@@ -3978,6 +4034,18 @@ async fn verify(server: &WorkspaceSession, run: &RunRecord) -> Result<CheckEvide
 mod tests {
     use super::*;
     use crate::shared::git_core::run_git_command;
+
+    #[test]
+    fn shared_session_recovery_requires_a_finished_turn_and_no_other_loaded_thread() {
+        let loaded = json!({"data":["audit"],"nextCursor":null});
+        let idle = json!({"data":[{"id":"turn-1","status":"completed"}]});
+        let busy = json!({"data":[{"id":"turn-2","status":"inProgress"}]});
+        assert!(can_recycle_shared_session("audit", &idle, &loaded));
+        assert!(!can_recycle_shared_session("audit", &busy, &loaded));
+        assert!(!can_recycle_shared_session("audit", &json!({"data":[]}), &loaded));
+        assert!(!can_recycle_shared_session("audit", &idle, &json!({"data":["audit","chat"],"nextCursor":null})));
+        assert!(!can_recycle_shared_session("audit", &idle, &json!({"data":["audit"],"nextCursor":"more"})));
+    }
 
     #[test]
     fn usage_checks_wait_for_both_exhausted_windows_and_use_provider_reset() {
