@@ -104,13 +104,15 @@ export function AccountsPage() {
   const refreshing = useRef<number | null>(null);
   const pendingWrites = useRef(Promise.resolve());
   const invalidateRequest = useCallback(() => { revision.current++; }, []);
-  const refresh = useCallback(async (edit?: AccountEdit) => {
+  const refresh = useCallback(async (edit?: AccountEdit, selectedOnly = false) => {
     const request = ++revision.current;
     try {
       await pendingWrites.current;
       if (request !== revision.current) return;
       refreshing.current = request;
-      const current = await getControllerAccounts(edit);
+      const current = selectedOnly
+        ? await getControllerAccounts(undefined, true)
+        : await getControllerAccounts(edit);
       if (request === revision.current && current) {
         setView(current);
         setHandoff(current.profileLoginPending);
@@ -194,7 +196,7 @@ export function AccountsPage() {
     pendingWrites.current = pendingWrites.current.then(async () => {
       try {
         await getControllerAccounts(change);
-        if (refreshAfterSave) void refresh();
+        if (refreshAfterSave) void refresh(undefined, change.action === "selectProfile");
       } catch (failure) {
         void refresh().then(() => setError(String(failure)));
       }

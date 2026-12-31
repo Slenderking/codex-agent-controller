@@ -31,6 +31,32 @@ it("shows saved profiles while the live usage check is pending", async () => {
   expect(screen.queryByText(/% remaining/)).toBeNull();
 });
 
+it("reports the selected profile while other profile probes are still pending", async () => {
+  const saved: AccountsView = {
+    status: "Checking Codex sign-in…", supportsSavedSwitch: null, membershipVerified: false,
+    executionProfile: null, profiles: [{ id: "local", label: "Saved profile" }],
+    profileLoginPending: false, accounts: [], usage: null, projects: [], models: [],
+  };
+  vi.mocked(getSavedControllerAccounts).mockResolvedValueOnce(saved);
+  vi.mocked(getControllerAccounts).mockClear().mockImplementation((change, selectedOnly) => {
+    if (change) return Promise.resolve(null);
+    if (selectedOnly) return Promise.resolve({
+      ...saved, executionProfile: "local", status: "Signed out",
+    });
+    return new Promise(() => {});
+  });
+  render(<AccountsPage />);
+
+  const selector = await screen.findByRole<HTMLSelectElement>("combobox", { name: /Codex profile for/ });
+  await within(selector).findByRole("option", { name: "Saved profile" });
+  await waitFor(() => expect(getControllerAccounts).toHaveBeenCalledWith(undefined));
+  fireEvent.change(selector, { target: { value: "local" } });
+
+  expect(await screen.findByText("Signed out")).toBeTruthy();
+  expect(selector.value).toBe("local");
+  expect(getControllerAccounts).toHaveBeenCalledWith(undefined, true);
+});
+
 it("reconnects a specific remembered identity and asks before forgetting its entry", async () => {
   const view: AccountsView = {
     status: "Signed out", supportsSavedSwitch: false, membershipVerified: false, models: [],
