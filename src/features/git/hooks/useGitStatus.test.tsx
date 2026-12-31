@@ -103,6 +103,25 @@ describe("useGitStatus", () => {
     unmount();
   });
 
+  it("does not queue more Git scans while the previous scan is pending", async () => {
+    let finish!: (value: ReturnType<typeof makeStatus>) => void;
+    const scan = new Promise<ReturnType<typeof makeStatus>>((resolve) => {
+      finish = resolve;
+    });
+    const getGitStatusMock = vi.mocked(getGitStatus).mockReturnValueOnce(scan)
+      .mockResolvedValueOnce(makeStatus("next"));
+    const { result } = renderHook(() => useGitStatus(workspace));
+
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(getGitStatusMock).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(makeStatus("main", 4000)); });
+    expect(result.current.status.totalAdditions).toBe(4000);
+
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    expect(getGitStatusMock).toHaveBeenCalledTimes(2);
+    expect(result.current.status.branchName).toBe("next");
+  });
+
   it("refreshes on workspace changes and ignores stale results", async () => {
     const getGitStatusMock = vi.mocked(getGitStatus);
     let resolveFirst: (value: ReturnType<typeof makeStatus>) => void;

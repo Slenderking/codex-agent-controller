@@ -9,9 +9,7 @@ use git2::{DiffOptions, Repository, Status, StatusOptions};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::git_utils::{
-    diff_patch_to_string, diff_stats_for_path, image_mime_type, resolve_git_root,
-};
+use crate::git_utils::{diff_patch_to_string, image_mime_type, resolve_git_root};
 use crate::shared::process_core::std_command;
 use crate::types::{AppSettings, GitCommitDiff, GitFileDiff, GitFileStatus, WorkspaceEntry};
 use crate::utils::{git_env_path, normalize_git_path, resolve_git_binary};
@@ -378,7 +376,24 @@ pub(super) async fn get_git_status_inner(
     workspace_id: String,
 ) -> Result<Value, String> {
     let entry = workspace_entry_for_id(workspaces, &workspace_id).await?;
-    let repo_root = resolve_git_root(&entry)?;
+    // Repository scans and patch extraction are synchronous. Keep them off
+    // the runtime that reads Codex events and schedules autonomous work.
+    tokio::task::spawn_blocking(move || git_status_for_entry(&entry))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn diff_line_counts(diff: &git2::Diff<'_>) -> HashMap<PathBuf, (i64, i64)> {
+    diff.deltas().enumerate().filter_map(|(index, delta)| {
+        let path = delta.new_file().path().or_else(|| delta.old_file().path())?;
+        let patch = git2::Patch::from_diff(diff, index).ok()??;
+        let (_, added, removed) = patch.line_stats().ok()?;
+        Some((path.to_owned(), (added as i64, removed as i64)))
+    }).collect()
+}
+
+fn git_status_for_entry(entry: &WorkspaceEntry) -> Result<Value, String> {
+    let repo_root = resolve_git_root(entry)?;
     let repo = Repository::open(&repo_root).map_err(|e| e.to_string())?;
 
     let branch_name = repo
@@ -407,6 +422,13 @@ pub(super) async fn get_git_status_inner(
 
     let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
     let index = repo.index().ok();
+    let mut index_options = DiffOptions::new();
+    let index_counts = repo.diff_tree_to_index(head_tree.as_ref(), index.as_ref(), Some(&mut index_options))
+        .map(|diff| diff_line_counts(&diff)).unwrap_or_default();
+    let mut workdir_options = DiffOptions::new();
+    workdir_options.include_untracked(true).recurse_untracked_dirs(true).show_untracked_content(true);
+    let workdir_counts = repo.diff_index_to_workdir(index.as_ref(), Some(&mut workdir_options))
+        .map(|diff| diff_line_counts(&diff)).unwrap_or_default();
 
     let mut files = Vec::new();
     let mut staged_files = Vec::new();
@@ -448,8 +470,7 @@ pub(super) async fn get_git_status_inner(
         let mut combined_deletions = 0i64;
 
         if include_index {
-            let (additions, deletions) =
-                diff_stats_for_path(&repo, head_tree.as_ref(), path, true, false).unwrap_or((0, 0));
+            let (additions, deletions) = index_counts.get(Path::new(path)).copied().unwrap_or_default();
             if let Some(status_str) = status_for_index(status) {
                 staged_files.push(GitFileStatus {
                     path: normalized_path.clone(),
@@ -465,8 +486,7 @@ pub(super) async fn get_git_status_inner(
         }
 
         if include_workdir {
-            let (additions, deletions) =
-                diff_stats_for_path(&repo, head_tree.as_ref(), path, false, true).unwrap_or((0, 0));
+            let (additions, deletions) = workdir_counts.get(Path::new(path)).copied().unwrap_or_default();
             if let Some(status_str) = status_for_workdir(status) {
                 unstaged_files.push(GitFileStatus {
                     path: normalized_path.clone(),

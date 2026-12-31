@@ -140,6 +140,16 @@ fn get_git_status_omits_global_ignored_paths() {
     fs::create_dir_all(ignored_path.parent().expect("parent")).expect("create ignored dir");
     fs::write(&ignored_path, "ignored\n").expect("write ignored file");
 
+    fs::write(root.join("tracked.txt"), "staged\n").unwrap();
+    index.add_path(Path::new("tracked.txt")).unwrap();
+    index.write().unwrap();
+    fs::write(root.join("tracked.txt"), "staged\nunstaged\n").unwrap();
+    let generated = root.join("generated");
+    fs::create_dir(&generated).unwrap();
+    for file in 0..1000 {
+        fs::write(generated.join(format!("{file}.txt")), "generated\n").unwrap();
+    }
+
     let workspace = WorkspaceEntry {
         id: "w1".to_string(),
         name: "w1".to_string(),
@@ -169,6 +179,10 @@ fn get_git_status_omits_global_ignored_paths() {
         !has_ignored,
         "ignored files should not appear in unstagedFiles"
     );
+    assert_eq!(status["stagedFiles"][0]["additions"], 1);
+    assert_eq!(status["stagedFiles"][0]["deletions"], 1);
+    assert_eq!(status["totalAdditions"], 1003);
+    assert_eq!(status["totalDeletions"], 1);
 }
 
 #[test]

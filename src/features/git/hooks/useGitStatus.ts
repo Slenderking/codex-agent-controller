@@ -28,6 +28,7 @@ export function useGitStatus(activeWorkspace: WorkspaceInfo | null) {
   const requestIdRef = useRef(0);
   const workspaceIdRef = useRef<string | null>(activeWorkspace?.id ?? null);
   const cachedStatusRef = useRef<Map<string, GitStatusState>>(new Map());
+  const inFlightRef = useRef(new Map<string, Promise<void>>());
   const workspaceId = activeWorkspace?.id ?? null;
 
   const resolveBranchName = useCallback(
@@ -49,9 +50,11 @@ export function useGitStatus(activeWorkspace: WorkspaceInfo | null) {
       setStatus(emptyStatus);
       return;
     }
+    const inFlight = inFlightRef.current.get(workspaceId);
+    if (inFlight) return inFlight;
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
-    return getGitStatus(workspaceId)
+    const request = getGitStatus(workspaceId)
       .then((data) => {
         if (
           requestIdRef.current !== requestId ||
@@ -83,7 +86,10 @@ export function useGitStatus(activeWorkspace: WorkspaceInfo | null) {
           ? { ...cached, error: message }
           : { ...emptyStatus, branchName: "unknown", error: message };
         setStatus(nextStatus);
-      });
+      })
+      .finally(() => inFlightRef.current.delete(workspaceId));
+    inFlightRef.current.set(workspaceId, request);
+    return request;
   }, [resolveBranchName, workspaceId]);
 
   useEffect(() => {
