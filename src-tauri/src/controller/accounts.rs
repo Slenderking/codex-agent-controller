@@ -248,14 +248,16 @@ pub(crate) async fn controller_accounts(
     app: AppHandle,
     edit: Option<AccountEdit>,
     saved_only: Option<bool>,
+    selected_only: Option<bool>,
     state: State<'_, AppState>,
     controller: State<'_, ControllerState>,
 ) -> Result<Value, String> {
     let saved_only = saved_only.unwrap_or(false);
+    let selected_only = selected_only.unwrap_or(false);
     if saved_only && edit.is_some() {
         return Err("Saved account discovery cannot change preferences.".into());
     }
-    let _guard = if saved_only { None } else { Some(controller.gate.lock().await) };
+    let mut _guard = if edit.is_some() { Some(controller.gate.lock().await) } else { None };
     let path = preferences_path(&state);
     let mut launch = execution_launch(&state).await?;
     let mut prefs = read_preferences(&path)?;
@@ -406,7 +408,7 @@ pub(crate) async fn controller_accounts(
     if !saved_only {
         let active = observe_profile(&state, launch.clone(), true);
         let other_profiles = async {
-            if login_pending {
+            if login_pending || selected_only {
                 return Vec::new();
             }
             let account_state: &AppState = &state;
@@ -419,8 +421,25 @@ pub(crate) async fn controller_accounts(
             stream::iter(probes).buffer_unordered(4).collect::<Vec<_>>().await
         };
         let (active, others) = tokio::join!(active, other_profiles);
+        if _guard.is_none() {
+            // Read-only probes must not delay Resume or local preference edits.
+            // Merge discovery into the latest preferences while holding the gate.
+            _guard = Some(controller.gate.lock().await);
+            prefs = read_preferences(&path)?;
+            if prefs.execution_profile != launch.auth_profile {
+                return Ok(Value::Null);
+            }
+            page_prefs = read_account_page_preferences(&path)?;
+            local_profiles = super::profiles::local_profiles(&launch);
+            local_profiles.sort_unstable();
+        }
         // Keep the selected profile first so duplicate identities use its live view.
         for observation in active.into_iter().chain(others.into_iter().flatten()) {
+            if observation.launch.auth_profile.is_some_and(|id|
+                !local_profiles.contains(&id) || page_prefs.archived_profiles.contains(&id))
+            {
+                continue;
+            }
             let selected = observation.launch.auth_profile == launch.auth_profile;
             if selected && observation.sign_in.status == HomeSignInStatus::SignedOut {
                 status = "Signed out";

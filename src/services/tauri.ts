@@ -44,8 +44,8 @@ export function switchControllerWorkspace(workspaceId: string | null, sessionId:
   return invoke<void>("controller_switch_workspace", { workspaceId, sessionId, accountId });
 }
 
-export function getControllerAccounts(edit?: AccountEdit) {
-  return invoke<AccountsView | null>("controller_accounts", { edit });
+export function getControllerAccounts(edit?: AccountEdit, selectedOnly = false) {
+  return invoke<AccountsView | null>("controller_accounts", { edit, selectedOnly });
 }
 
 export function getSavedControllerAccounts() {
