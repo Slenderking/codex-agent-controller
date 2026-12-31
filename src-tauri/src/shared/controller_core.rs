@@ -2262,7 +2262,10 @@ impl Controller {
                 // alone does not prove that the workspace service accepts the login.
                 let current = read_identity(
                     server, &home, launch.args.as_deref(), launch.auth_profile.is_some(), true,
-                ).await?;
+                ).await.map_err(|error| match error {
+                    AttachError::Retry(message) => AttachError::WorkspaceCheck(message),
+                    error => error,
+                })?;
                 if current.user != initial.user || current.workspace != initial.workspace {
                     return Err(AttachError::ScopeChanged);
                 }
@@ -2330,6 +2333,9 @@ impl Controller {
             };
             checked.insert(key);
             if !allowed {
+                if !probe_only && run.execution_owner() == Some(scope.owner.as_str()) {
+                    pause_exhausted_saved_goal(server, run, launch, &home, thread, &scope).await?;
+                }
                 let retry = next_usage_check(usage.as_ref(), now());
                 next_retry = Some(next_retry.map_or(retry, |earliest: i64| earliest.min(retry)));
                 continue;
@@ -2641,11 +2647,24 @@ impl Controller {
         if !matches!(server.child.lock().await.try_wait(), Ok(None)) {
             return Err("The Codex child process exited.".into());
         }
-        if run.spec.existing_thread_id.is_some() || run.execution_owner.is_some() {
+        let scope = if run.spec.existing_thread_id.is_some()
+            || run.execution_owner.is_some()
+            || (run.turn_id.is_none() && run.owner.is_some())
+        {
             let mut launch = self.launch.clone();
             launch.auth_profile = run.execution_profile;
             let home = launch.home()?;
-            let scope = launch.identity(&server, &home).await.map_err(AttachError::message)?;
+            let scope = match launch.identity(&server, &home).await {
+                Ok(scope) => scope,
+                Err(AttachError::Retry(error)) if is_identity_timeout(&error) => {
+                    if run.detail != error {
+                        self.store.diagnostic("identity_check_delayed", Some("Codex identity request timed out"), Some(&run));
+                        self.save(|record| record.detail = error)?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error.message()),
+            };
             if run.execution_owner() != Some(scope.owner.as_str()) {
                 self.wait_for_context("Waiting for the original authorized Codex workspace.").await;
                 return Ok(());
@@ -2654,7 +2673,10 @@ impl Controller {
                 self.wait_for_context(&error.message()).await;
                 return Ok(());
             }
-        }
+            Some(scope)
+        } else {
+            None
+        };
         if self.verification.is_some() {
             return Ok(());
         }
@@ -2670,6 +2692,28 @@ impl Controller {
             self.save(|run| run.tokens_used = tokens)?;
         }
         match goal["status"].as_str() {
+            Some("active") if run.turn_id.is_none() => {
+                // A finished turn can reach its allowance without returning a
+                // structured quota error or changing the native goal status.
+                if let Some(scope) = scope {
+                    if let Ok(Some(usage)) = scoped_usage(&server, &scope).await {
+                        if usage["ordinaryUsageAllowed"].as_bool() == Some(false) {
+                            let mut launch = self.launch.clone();
+                            launch.auth_profile = run.execution_profile;
+                            let home = launch.home()?;
+                            match pause_exhausted_saved_goal(&server, &run, &launch, &home, thread, &scope).await {
+                                Ok(true) => {
+                                    self.store.diagnostic("usage_confirmed", Some("allowance exhausted after turn completion"), Some(&run));
+                                    self.save_usage_wait(Some(&usage))?;
+                                    self.disconnect().await;
+                                }
+                                Ok(false) | Err(AttachError::WriterBusy) => {}
+                                Err(error) => return Err(error.message()),
+                            }
+                        }
+                    }
+                }
+            }
             Some("active") => self.check_turn_model(),
             Some("complete") if run.turn_id.is_none() => {
                 let info = rpc(
@@ -3034,6 +3078,12 @@ impl Controller {
     }
 
     async fn wait_for_usage(&mut self, usage: Option<&Value>) -> Result<(), String> {
+        self.save_usage_wait(usage)?;
+        self.quiesce().await;
+        Ok(())
+    }
+
+    fn save_usage_wait(&mut self, usage: Option<&Value>) -> Result<(), String> {
         let retry = next_usage_check(usage, now());
         self.save(|run| {
             run.phase = RunPhase::WaitingForUsage;
@@ -3044,9 +3094,7 @@ impl Controller {
             } else {
                 "Waiting for confirmed usage capacity in the same Codex workspace."
             }.into();
-        })?;
-        self.quiesce().await;
-        Ok(())
+        })
     }
 
     async fn wait_for_context(&mut self, detail: &str) {
@@ -3217,6 +3265,35 @@ fn saved_goal_objective(run: &RunRecord) -> String {
         .map_or_else(|| run.spec.goal(), |evidence| repair_goal(run, evidence.exit_code))
 }
 
+// A lost completion or pause acknowledgement can leave an exhausted goal
+// marked active. Confirm the original idle conversation and goal before
+// pausing it. The workspace switch still checks all loaded conversations.
+async fn pause_exhausted_saved_goal(
+    server: &WorkspaceSession,
+    run: &RunRecord,
+    launch: &Launch,
+    home: &Path,
+    thread: &str,
+    scope: &WorkspaceIdentity,
+) -> Result<bool, AttachError> {
+    let result = adopted_thread_request(server, "thread/goal/get", json!({"threadId":thread})).await?;
+    let goal = &result["goal"];
+    if goal["status"] != "active" || goal["objective"].as_str() != Some(saved_goal_objective(run).as_str()) {
+        return Ok(false);
+    }
+    let info = adopted_thread_request(server, "thread/read", json!({"threadId":thread,"includeTurns":false})).await?;
+    validate_adopted_thread(&run.worktree, thread, &info).map_err(AttachError::Blocked)?;
+    if !matches!(info.pointer("/thread/status/type").and_then(Value::as_str), Some("idle" | "notLoaded" | "systemError")) {
+        return Err(AttachError::WriterBusy);
+    }
+    if launch.identity(server, home).await?.owner != scope.owner {
+        return Err(AttachError::ScopeChanged);
+    }
+    check_project_context(launch, scope, &run.repo)?;
+    goal_status(server, thread, "paused", "automatic").await.map_err(AttachError::WorkspaceCheck)?;
+    Ok(true)
+}
+
 fn validate_follow_up_goal(run: &RunRecord, goal: &Value, same_goal: bool, switched: bool) -> Result<(), AttachError> {
     if same_goal {
         // Codex already accepted the follow-up before the last checkpoint write.
@@ -3358,6 +3435,10 @@ fn requires_sign_in(error: &str) -> bool {
     ]
     .iter()
     .any(|message| error.contains(message))
+}
+
+fn is_identity_timeout(error: &str) -> bool {
+    matches!(error, "account/read did not respond." | "accountSession/list did not respond.")
 }
 
 pub(crate) async fn rpc(
@@ -3630,7 +3711,7 @@ async fn read_identity(
     let account = rpc(server, "account/read", json!({"refreshToken": refresh_token}))
         .await
         .map_err(|error| {
-            if refresh_token || requires_sign_in(&error) {
+            if requires_sign_in(&error) {
                 AttachError::AuthenticationRequired
             } else {
                 AttachError::Retry(error)
@@ -3641,8 +3722,10 @@ async fn read_identity(
     }
     let sessions = rpc(server, "accountSession/list", json!({}))
         .await
-        .map_err(|error| if refresh_token {
+        .map_err(|error| if requires_sign_in(&error) {
             AttachError::AuthenticationRequired
+        } else if is_identity_timeout(&error) {
+            AttachError::Retry(error)
         } else {
             AttachError::Blocked(error)
         })?;
@@ -4531,9 +4614,24 @@ mod tests {
         let mut challenge = prompt;
         challenge["params"]["mode"] = json!("openai/userVerification");
         assert!(!is_tool_approval(&challenge));
-        rpc(&server, "fixture/exhaust", json!({})).await.unwrap();
+        rpc(&server, "fixture/finish-turn-at-limit", json!({})).await.unwrap();
+        let completed = timeout(Duration::from_secs(5), async {
+            while let Some((connection, notice)) = notices.recv().await {
+                if connection == controller.connection && matches!(notice, Notice::TurnEnded { quota: false, .. }) {
+                    return notice;
+                }
+            }
+            panic!("The controller did not receive the completed turn");
+        }).await.unwrap();
+        controller.notice(completed).await.unwrap();
+        rpc(&server, "fixture/account-read-unavailable", json!({"enabled":true})).await.unwrap();
+        controller.observe().await.unwrap();
+        assert_eq!(controller.run().unwrap().phase, RunPhase::Running);
+        assert_eq!(controller.run().unwrap().detail, "account/read did not respond.");
+        assert_eq!(rpc(&server, "thread/goal/get", json!({"threadId":original_id})).await.unwrap()["goal"]["status"], "active");
+        rpc(&server, "fixture/account-read-unavailable", json!({"enabled":false})).await.unwrap();
         rpc(&server, "fixture/membership-failure", json!({"kind":"stale"})).await.unwrap();
-        controller.refresh_usage_wait().await.unwrap();
+        controller.observe().await.unwrap();
         let checkpoint = controller.store.load().unwrap().unwrap();
         assert!(checkpoint.workspace_check_due());
         assert!(checkpoint.next_retry_at.unwrap() > now());
@@ -4942,7 +5040,7 @@ mod tests {
         }).unwrap();
         let before = controller.run().unwrap().clone();
         rpc(&server, "thread/goal/set", json!({
-            "threadId":thread,"objective":before.spec.goal(),"status":"paused","origin":"user",
+            "threadId":thread,"objective":before.spec.goal(),"status":"active","origin":"user",
         })).await.unwrap();
         rpc(&server, "fixture/exhaust", json!({})).await.unwrap();
         controller.wait_for_usage(Some(&json!({"rateLimits":{"primary":{"usedPercent":100,"resetsAt":now()+3600}}}))).await.unwrap();
