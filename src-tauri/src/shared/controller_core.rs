@@ -190,6 +190,7 @@ impl ControllerHandle {
         let (publish_queue, queue_view) = watch::channel(queue.clone());
         let (events, notices) = mpsc::channel(128);
         let (publish_usage_session, usage_session) = watch::channel(None);
+        store.diagnostic("controller_started", None, run.as_ref());
         let controller = Controller {
             run,
             queue,
@@ -693,11 +694,17 @@ impl Controller {
             tokio::select! {
                 biased;
                 command = commands.recv() => {
-                    let Some((command, reply)) = command else { break };
+                    let Some((command, reply)) = command else {
+                        self.store.diagnostic("controller_stopped", Some("command channel closed"), self.run.as_ref());
+                        break;
+                    };
                     let quit = matches!(command, RunCommand::Quit);
                     let result = self.apply(command).await;
                     let _ = reply.send(result);
-                    if quit { break; }
+                    if quit {
+                        self.store.diagnostic("controller_stopped", Some("quit requested"), self.run.as_ref());
+                        break;
+                    }
                 }
                 Some((connection, notice)) = notices.recv() => {
                     if connection != self.connection { continue; }
@@ -717,9 +724,15 @@ impl Controller {
     }
 
     fn save(&mut self, apply: impl FnOnce(&mut RunRecord)) -> Result<(), String> {
-        let mut candidate = self.run()?.clone();
+        let previous = self.run()?;
+        let mut candidate = previous.clone();
         apply(&mut candidate);
         self.store.save(&candidate)?;
+        if previous.phase != candidate.phase || previous.intent != candidate.intent
+            || previous.turn_id != candidate.turn_id
+        {
+            self.store.diagnostic("checkpoint_changed", None, Some(&candidate));
+        }
         self.run = Some(candidate.clone());
         self.publish.send_replace(Some(candidate));
         Ok(())
@@ -1734,11 +1747,17 @@ impl Controller {
             return;
         }
         if self.server.is_none() {
+            self.store.diagnostic("attach_attempt", None, Some(run));
             match self.attach().await {
-                Ok(()) => {}
+                Ok(()) => {
+                    if self.goal_attached {
+                        self.store.diagnostic("goal_attached", None, self.run.as_ref());
+                    }
+                }
                 Err(AttachError::Blocked(error) | AttachError::ModelUnavailable(error)) => self.block(error).await,
                 Err(AttachError::Retry(error) | AttachError::WorkspaceCheck(error)) => self.retry(error).await,
                 Err(AttachError::ConversationLocked) => {
+                    self.store.diagnostic("attach_wait", Some("another Codex writer holds the conversation"), self.run.as_ref());
                     self.disconnect().await;
                     if let Err(error) = self.save(|run| {
                         run.phase = RunPhase::WaitingForConversation;
@@ -2781,6 +2800,7 @@ impl Controller {
                     // changed. Keep reading lifecycle events while the next
                     // successful goal heartbeat schedules another check.
                     let show_delay = run.detail != TURN_MODEL_CHECK_DELAYED;
+                    self.store.diagnostic("model_check_delayed", Some("thread/read timeout"), Some(run));
                     self.cancel_turn_model_check();
                     if show_delay {
                         self.save(|run| run.detail = TURN_MODEL_CHECK_DELAYED.into())?;
@@ -2920,6 +2940,13 @@ impl Controller {
     }
 
     async fn retry(&mut self, detail: String) {
+        let reason = match detail.as_str() {
+            THREAD_METADATA_TIMEOUT => "thread/read timeout",
+            "thread/goal/get did not respond." => "thread/goal/get timeout",
+            "account/read did not respond." => "account/read timeout",
+            "The Codex child process exited." => "Codex process exited",
+            _ => "Codex request or turn needs recovery",
+        };
         let fresh_session = self.recover_stalled_shared_session(&detail).await;
         self.quiesce().await;
         let Ok(run) = self.run() else { return };
@@ -2942,6 +2969,8 @@ impl Controller {
         });
         if let Err(error) = result {
             self.block(error).await;
+        } else {
+            self.store.diagnostic("retry_scheduled", Some(reason), self.run.as_ref());
         }
     }
 
@@ -2964,20 +2993,27 @@ impl Controller {
         if run.execution_owner() != Some(scope.owner.as_str())
             || check_project_context(&launch, &scope, &run.repo).is_err()
         {
+            self.store.diagnostic("session_retained", Some("execution context did not match"), Some(run));
             return false;
         }
         let Ok(turns) = rpc(server, "thread/turns/list", json!({
             "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
-        })).await else { return false };
+        })).await else {
+            self.store.diagnostic("session_retained", Some("latest native turn could not be verified"), Some(run));
+            return false;
+        };
         let Ok(loaded) = rpc(server, "thread/loaded/list", json!({"limit": 2})).await else {
+            self.store.diagnostic("session_retained", Some("loaded conversations could not be verified"), Some(run));
             return false;
         };
         // This is the controller's own app-server. Only recycle it if the
         // exact objective is its sole loaded thread and the latest turn ended.
         if !can_recycle_shared_session(thread, &turns, &loaded) {
+            self.store.diagnostic("session_retained", Some("the objective was active or was not confirmed to be the only loaded conversation"), Some(run));
             return false;
         }
         server.close_owned().await;
+        self.store.diagnostic("session_restarted", Some("repeated thread/read timeout with no active turn"), Some(run));
         true
     }
 

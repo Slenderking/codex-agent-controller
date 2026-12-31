@@ -64,3 +64,5 @@ The [restart helper](scripts/windows-restart.ps1) registers a Task Scheduler ent
 Use `-Action Status` to see the task and `-Action Disable` after quitting to remove it. Worktrees and checkpoints are independent of this task. [Windows Task Scheduler restart settings](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-restartcount)
 
 On Windows, the controller uses software rendering for its WebView2 window when it detects the RivaTuner Statistics Server overlay in Program Files. This avoids an overlay crash that can leave the controller running with a blank window.
+
+The local recovery log is at `%LOCALAPPDATA%\io.github.slenderking.codex-agent-controller\controller\recovery.jsonl`. It records checkpoint transitions, retry times, conversation locks and managed Codex session restarts. It keeps one previous file and excludes credentials, prompts, tool output and account details.
