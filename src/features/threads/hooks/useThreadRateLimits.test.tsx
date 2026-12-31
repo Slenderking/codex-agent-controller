@@ -237,6 +237,14 @@ describe("useThreadRateLimits", () => {
       } },
     });
     vi.mocked(getAccountRateLimits)
+      .mockResolvedValueOnce({
+        ...usage(7, 32),
+        accountEmail: "browsing@example.test",
+        workspaceName: "Browsing Business",
+        controllerScope: false,
+        controllerWaiting: true,
+        controllerWaitPhase: "waitingForConversation",
+      })
       .mockResolvedValueOnce(usage(23, 31))
       .mockResolvedValueOnce(usage(73, 39))
       .mockRejectedValueOnce(new Error("Offline"));
@@ -271,10 +279,19 @@ describe("useThreadRateLimits", () => {
     const { rerender } = render(<UsageSidebar />);
     const refresh = screen.getByRole("button", { name: "Refresh Codex usage" });
     fireEvent.click(refresh);
+    await screen.findByText("7%");
+    expect(screen.getByText("Browsing Business · Browsing workspace")).toBeTruthy();
+    expect(screen.getByText("Run waiting for conversation access")).toBeTruthy();
+    expect(screen.getByText("browsing@example.test")).toBeTruthy();
+    expect(screen.getByText(/^Last refreshed · /)).toBeTruthy();
+
+    fireEvent.click(refresh);
     await screen.findByText("23%");
     const short = screen.getByRole("progressbar", { name: "Session usage used" });
     expect(short.firstElementChild?.getAttribute("style")).toContain("width: 23%");
     expect(screen.getByText("Business · Autonomous run")).toBeTruthy();
+    expect(screen.queryByText("Run waiting for conversation access")).toBeNull();
+    expect(screen.queryByText("browsing@example.test")).toBeNull();
     expect(screen.getByText("Resets in 1m")).toBeTruthy();
 
     fireEvent.click(refresh);

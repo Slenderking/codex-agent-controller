@@ -167,9 +167,11 @@ describe("Sidebar", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    const accountButton = screen.getByRole("button", { name: "Account" });
+    expect(accountButton.textContent).toContain("dimillian@example.com");
+    fireEvent.click(accountButton);
 
-    expect(screen.getByText("dimillian@example.com")).toBeTruthy();
+    expect(screen.getByRole("dialog").textContent).toContain("dimillian@example.com");
     expect(screen.getByRole("button", { name: "Switch account" })).toBeTruthy();
   });
 

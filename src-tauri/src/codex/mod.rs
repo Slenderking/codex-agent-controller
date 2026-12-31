@@ -772,22 +772,41 @@ pub(crate) async fn account_rate_limits(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Value, String> {
-    if let Some(controller) = app.try_state::<crate::controller::ControllerState>() {
+    let waiting = if let Some(controller) = app.try_state::<crate::controller::ControllerState>() {
         if let Some(usage) = controller.active_run_usage().await {
-            return usage;
+            let usage = usage?;
+            if usage["controllerWaiting"] != true || usage.pointer("/result/rateLimits").is_some() {
+                return Ok(usage);
+            }
+            Some(usage)
+        } else {
+            None
         }
-    }
-    if remote_backend::is_remote_mode(&*state).await {
-        return remote_backend::call_remote(
+    } else {
+        None
+    };
+    let browsing_usage = if remote_backend::is_remote_mode(&*state).await {
+        remote_backend::call_remote(
             &*state,
             app,
             "account_rate_limits",
             json!({ "workspaceId": workspace_id }),
         )
-        .await;
+        .await
+    } else {
+        codex_core::account_rate_limits_core(&state.sessions, workspace_id).await
+    };
+    if let Some(waiting) = waiting {
+        let Ok(mut usage) = browsing_usage else { return Ok(waiting) };
+        if usage["workspaceVerified"] != true || usage.pointer("/result/rateLimits").is_none() {
+            return Ok(waiting);
+        }
+        usage["controllerScope"] = json!(false);
+        usage["controllerWaiting"] = json!(true);
+        usage["controllerWaitPhase"] = waiting["controllerWaitPhase"].clone();
+        return Ok(usage);
     }
-
-    codex_core::account_rate_limits_core(&state.sessions, workspace_id).await
+    browsing_usage
 }
 
 #[tauri::command]

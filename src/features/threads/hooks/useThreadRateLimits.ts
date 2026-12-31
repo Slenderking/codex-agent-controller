@@ -71,8 +71,13 @@ export function useThreadRateLimits({
                 ? undefined : response.refreshedAt ?? Date.now(),
               workspaceVerified: response.workspaceVerified,
               workspaceName: response.workspaceName,
+              ...(response.accountEmail ? { accountEmail: response.accountEmail } : {}),
               controllerScope: response.controllerScope,
-              ...(response.controllerWaiting === true ? { controllerWaiting: true, refreshFailed: true } : {}),
+              ...(response.controllerWaiting === true ? {
+                controllerWaiting: true,
+                controllerWaitPhase: response.controllerWaitPhase,
+                refreshFailed: response.controllerScope === true,
+              } : {}),
             },
           });
         } else {

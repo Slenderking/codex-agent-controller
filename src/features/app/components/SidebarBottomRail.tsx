@@ -10,7 +10,7 @@ import {
   PopoverSurface,
 } from "../../design-system/components/popover/PopoverPrimitives";
 import { useMenuController } from "../hooks/useMenuController";
-import { getUsageLabels, usageRefreshStatus, usageResetTime } from "../utils/usageLabels";
+import { controllerUsageStatus, getUsageLabels, usageRefreshStatus, usageResetTime } from "../utils/usageLabels";
 
 type SidebarBottomRailProps = {
   rateLimits: RateLimitSnapshot | null;
@@ -87,6 +87,7 @@ export function SidebarBottomRail({
   const { sessionPercent, weeklyPercent, creditsLabel, showWeekly } =
     getUsageLabels(rateLimits, usageShowRemaining);
   const { status, stale, verified, lastRefresh } = usageRefreshStatus(rateLimits, now);
+  const runStatus = controllerUsageStatus(rateLimits);
   const mode = usageShowRemaining ? "Remaining" : "Used";
   const planType = rateLimits?.planType;
   const workspace = !verified ? "Workspace unverified" : rateLimits?.workspaceName ||
@@ -116,8 +117,11 @@ export function SidebarBottomRail({
           </button>
         </div>
         {rateLimits && <div className="sidebar-usage-workspace" title={workspace}>
-          {workspace}{rateLimits.controllerScope ? " · Autonomous run" : ""}
+          {workspace}{rateLimits.controllerScope ? " · Autonomous run" : runStatus ? " · Browsing workspace" : ""}
         </div>}
+        {verified && rateLimits?.accountEmail && (
+          <div className="sidebar-usage-workspace" title={rateLimits.accountEmail}>{rateLimits.accountEmail}</div>
+        )}
         <div className="sidebar-usage-list">
           <UsageRow
             label={rateLimits?.primary?.windowDurationMins === 300 ? "5-hour" : "Session"}
@@ -137,6 +141,7 @@ export function SidebarBottomRail({
           )}
         </div>
         <div className="sidebar-usage-reset" title={lastRefresh?.toLocaleString()}>{status}</div>
+        {runStatus && <div className="sidebar-usage-reset">{runStatus}</div>}
       </div>
       <div
         className={`sidebar-bottom-actions${showAccountSwitcher ? "" : " is-compact"}`}
@@ -150,12 +155,13 @@ export function SidebarBottomRail({
               activeClassName="is-open"
               onClick={toggleAccountMenu}
               aria-label="Account"
+              title={accountLabel}
             >
               <span className="sidebar-account-trigger-content">
                 <span className="sidebar-account-avatar" aria-hidden>
                   <User size={12} aria-hidden />
                 </span>
-                <span className="sidebar-account-trigger-label">Account</span>
+                <span className="sidebar-account-trigger-label">{accountLabel}</span>
               </span>
             </MenuTrigger>
             {accountMenuOpen && (
