@@ -2647,7 +2647,10 @@ impl Controller {
         if !matches!(server.child.lock().await.try_wait(), Ok(None)) {
             return Err("The Codex child process exited.".into());
         }
-        let scope = if run.spec.existing_thread_id.is_some() || run.execution_owner.is_some() || run.turn_id.is_none() {
+        let scope = if run.spec.existing_thread_id.is_some()
+            || run.execution_owner.is_some()
+            || (run.turn_id.is_none() && run.owner.is_some())
+        {
             let mut launch = self.launch.clone();
             launch.auth_profile = run.execution_profile;
             let home = launch.home()?;
