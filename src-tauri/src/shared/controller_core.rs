@@ -2655,7 +2655,7 @@ impl Controller {
                 Ok(scope) => scope,
                 Err(AttachError::Retry(error)) if is_identity_timeout(&error) => {
                     if run.detail != error {
-                        self.store.diagnostic("identity_check_delayed", Some(&error), Some(&run));
+                        self.store.diagnostic("identity_check_delayed", Some("Codex identity request timed out"), Some(&run));
                         self.save(|record| record.detail = error)?;
                     }
                     return Ok(());
