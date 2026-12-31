@@ -15,6 +15,7 @@ const originalThread = "5cf834db-d7fa-4976-aea5-563bc85fdcec";
 const original = { id: originalThread, path: resolve("value.txt"), cwd: process.cwd(), modelProvider: "openai", ephemeral: false, status: { type: "idle" } };
 let originalThreadActive = false;
 let threadReadUnavailable = false;
+let accountReadUnavailable = false;
 let denyWorkspaceResume = false;
 let failSwitchBack = false;
 let readOnlyWorkspace = false;
@@ -93,6 +94,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond(id, { thread: original, cwd: original.cwd, model: loadedModel, reasoningEffort: loadedEffort, modelProvider: "openai" });
       break;
     case "account/read":
+      if (accountReadUnavailable) break;
       if (params.refreshToken) {
         renewals++;
         if (membershipFailure === "changed") user = "unexpected-user";
@@ -131,6 +133,19 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "fixture/exhaust":
       exhausted = true;
       respond(id, {});
+      break;
+    case "fixture/account-read-unavailable":
+      accountReadUnavailable = params.enabled;
+      respond(id, {});
+      break;
+    case "fixture/finish-turn-at-limit":
+      exhausted = true;
+      originalThreadActive = false;
+      respond(id, {});
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: originalThread, turn: { id: "adopted-turn", status: "completed" } },
+      }) + "\n");
       break;
     case "fixture/deny-workspace-resume":
       denyWorkspaceResume = params.denied;
